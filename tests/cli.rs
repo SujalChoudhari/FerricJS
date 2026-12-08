@@ -1,0 +1,155 @@
+use std::{fs, path::Path, process::Command};
+
+fn shipment() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_shipment"))
+}
+
+#[test]
+fn checks_scripts_without_evaluating_or_writing_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("throw.js"),
+        "throw new Error('not executed');",
+    )
+    .unwrap();
+    let check = shipment()
+        .current_dir(dir.path())
+        .args(["check", "throw.js"])
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn reports_parse_and_toolchain_errors_and_preserves_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.js");
+    let app = dir.path().join("app");
+    fs::write(&input, "let x = ;").unwrap();
+    fs::write(&app, "previous output").unwrap();
+
+    let check = shipment().arg("check").arg(&input).output().unwrap();
+    let diagnostic = String::from_utf8_lossy(&check.stderr);
+    assert!(!check.status.success());
+    assert!(
+        diagnostic.contains("input.js: Boa parse error"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("line 1"), "{diagnostic}");
+
+    fs::write(&input, "console.log('hello');").unwrap();
+    let build = shipment()
+        .env("CARGO", dir.path().join("missing-cargo"))
+        .arg("build")
+        .arg(&input)
+        .arg("-o")
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(!build.status.success());
+    assert!(String::from_utf8_lossy(&build.stderr).contains("could not start Cargo"));
+    assert_eq!(fs::read_to_string(&app).unwrap(), "previous output");
+}
+
+#[test]
+fn parses_reference_fixtures() {
+    let cases = [
+        ("legacy.js", "script", false),
+        ("legacy.js", "module", false),
+        ("html-comment.js", "script", false),
+        ("html-comment.js", "module", false),
+        ("strict.js", "script", true),
+        ("module.mjs", "module", true),
+        ("module.mjs", "script", false),
+    ];
+    for (file, goal, accepted) in cases {
+        let path = Path::new("examples/conformance").join(file);
+        let output = shipment()
+            .args(["check", "--source-type", goal])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            accepted,
+            "{file} as {goal}: {output:?}"
+        );
+    }
+    assert!(
+        shipment()
+            .args(["check", "examples/conformance/module.mjs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn emitted_project_is_documented_and_preserves_existing_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("generated");
+    let emit = || {
+        shipment()
+            .args(["emit-rust", "examples/hello.js", "-o"])
+            .arg(&output)
+            .output()
+            .unwrap()
+    };
+    assert!(emit().status.success());
+    for file in [
+        "README.md",
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/program.js",
+        "src/source-name.txt",
+    ] {
+        assert!(output.join(file).is_file(), "{file}");
+    }
+    assert!(!emit().status.success());
+    assert_eq!(
+        fs::read(output.join("Cargo.lock")).unwrap(),
+        fs::read("Cargo.lock").unwrap()
+    );
+}
+
+#[test]
+fn distinguishes_missing_imports_from_module_packaging_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("entry.mjs");
+    let output = dir.path().join("app");
+    fs::write(&entry, "import './dependency.mjs';").unwrap();
+
+    let build = || {
+        shipment()
+            .arg("build")
+            .arg(&entry)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap()
+    };
+    let missing = build();
+    assert!(!missing.status.success());
+    let diagnostic = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        diagnostic.contains("Boa module loading error"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("dependency.mjs"), "{diagnostic}");
+
+    fs::write(
+        dir.path().join("dependency.mjs"),
+        "throw new Error('must not execute');",
+    )
+    .unwrap();
+    let unsupported = build();
+    assert!(!unsupported.status.success());
+    let diagnostic = String::from_utf8_lossy(&unsupported.stderr);
+    assert!(
+        diagnostic.contains("unsupported build feature"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("must not execute"), "{diagnostic}");
+    assert!(!output.exists());
+}

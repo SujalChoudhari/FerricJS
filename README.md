@@ -30,3 +30,30 @@ cargo build --locked --no-default-features
 ## Where it’s going
 
 The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS will generate Rust functions directly where it can preserve those semantics, with the embedded engine handling broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
+
+## Check compatibility and packaging
+
+Run `cargo test --locked` for CLI integration tests. After `cargo build --locked --bin shipment`, run `bash tests/reference.sh` with Node.js **24.21.0** to compare the syntax fixtures. Run `bash tests/packaging.sh` to compare the two build workflows offline using the Cargo cache from the initial build.
+
+The fixture set covers selected classic, strict, and module syntax cases, and uses [Test262's Annex B coverage](https://github.com/tc39/test262/tree/main/test/annexB) and [Boa's upstream compatibility results](https://github.com/boa-dev/boa#conformance) as references. Boa 0.22.0 rejects two cases that Node accepts in classic scripts, an unbraced function declaration inside a sloppy `if` and an HTML-like line comment. The comparison records that gap explicitly. Boa parse errors identify the engine and retain its location when available. Building a module entry checks its local imports before reporting that module packaging is unavailable.
+
+For an upstream syntax fixture, set `TEST262_ROOT` to a Test262 checkout at revision `169bb1606b2fa39589677883e833eb5ebf210cd9` when running `tests/reference.sh`.
+
+### Try the diagnostics
+
+Run these commands from the repository root after building `shipment`.
+
+```sh
+# Checks a module without running it. Success is silent.
+./target/debug/shipment check examples/conformance/module.mjs
+
+# Boa reports a known legacy syntax limitation with the original line and column.
+./target/debug/shipment check examples/conformance/legacy.js
+
+# This classic script builds, then fails when you run it.
+printf 'throw new Error("intentional failure");\n' > /tmp/ferricjs-runtime-example.js
+./target/debug/shipment build /tmp/ferricjs-runtime-example.js -o /tmp/ferricjs-runtime-example
+/tmp/ferricjs-runtime-example
+```
+
+The last command exits with status 1 and prints the original JavaScript path, error message, and any location Boa provides.

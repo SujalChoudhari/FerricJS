@@ -1,4 +1,5 @@
 use std::{
+    env,
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -76,7 +77,7 @@ fn run(command: Command) -> Result<()> {
             let source = read_classic_script(&input)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
-            write_project(&project, &source)?;
+            write_project(&project, &input, &source)?;
             fs::create_dir(&output).map_err(|error| format!("{}: {error}", output.display()))?;
             if let Err(error) = fs::rename(&project, &output) {
                 let _ = fs::remove_dir(&output);
@@ -88,7 +89,7 @@ fn run(command: Command) -> Result<()> {
             validate_executable_destination(&input, &output)?;
             let source = read_classic_script(&input)?;
             let workspace = tempfile::tempdir()?;
-            write_project(workspace.path(), &source)?;
+            write_project(workspace.path(), &input, &source)?;
             let executable = compile(workspace.path())?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let staged_executable = staging.path().join("program");
@@ -104,8 +105,10 @@ fn run(command: Command) -> Result<()> {
 
 fn read_classic_script(input: &Path) -> Result<String> {
     if SourceType::from_path(input) == SourceType::Module {
+        let source = read_and_check(input, SourceType::Module)?;
+        check_local_imports(input, &source)?;
         return Err(format!(
-            "{}: building ES modules is not supported yet",
+            "{}: unsupported build feature: ES module packaging is not implemented (use shipment check to validate the module)",
             input.display()
         )
         .into());
@@ -114,11 +117,40 @@ fn read_classic_script(input: &Path) -> Result<String> {
     read_and_check(input, SourceType::Script)
 }
 
+fn check_local_imports(input: &Path, source: &str) -> Result<()> {
+    use std::rc::Rc;
+
+    use boa_engine::{
+        Context, JsError, Source,
+        builtins::promise::PromiseState,
+        module::{Module, SimpleModuleLoader},
+    };
+
+    let path = input.canonicalize()?;
+    let loader = SimpleModuleLoader::new(output_parent(&path))?;
+    let context = &mut Context::builder().module_loader(Rc::new(loader)).build()?;
+    let module = Module::parse(Source::from_bytes(source).with_path(&path), None, context)?;
+    let pending = module.load(context);
+    context.run_jobs()?;
+    match pending.state() {
+        PromiseState::Fulfilled(_) => Ok(()),
+        PromiseState::Rejected(error) => Err(format!(
+            "{}: Boa module loading error: {}",
+            input.display(),
+            JsError::from_opaque(error)
+        )
+        .into()),
+        PromiseState::Pending => {
+            Err(format!("{}: Boa module loading did not finish", input.display()).into())
+        }
+    }
+}
+
 fn read_and_check(input: &Path, source_type: SourceType) -> Result<String> {
     let source =
         fs::read_to_string(input).map_err(|error| format!("{}: {error}", input.display()))?;
     ferricjs::check(&source, input, source_type)
-        .map_err(|error| format!("{}: {error}", input.display()))?;
+        .map_err(|error| format!("{}: Boa parse error: {error}", input.display()))?;
     Ok(source)
 }
 
@@ -146,7 +178,7 @@ fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_project(directory: &Path, source: &str) -> Result<()> {
+fn write_project(directory: &Path, input: &Path, source: &str) -> Result<()> {
     let src = directory.join("src");
     fs::create_dir_all(&src)?;
     let manifest = include_str!("../Cargo.toml").replace(
@@ -161,11 +193,20 @@ fn write_project(directory: &Path, source: &str) -> Result<()> {
         include_str!("../templates/launcher.rs"),
     )?;
     fs::write(src.join("program.js"), source)?;
+    fs::write(
+        src.join("source-name.txt"),
+        input.to_string_lossy().as_bytes(),
+    )?;
+    fs::write(
+        directory.join("README.md"),
+        include_str!("../templates/README.md"),
+    )?;
     Ok(())
 }
 
 fn compile(directory: &Path) -> Result<PathBuf> {
-    let output = Process::new("cargo")
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Process::new(&cargo)
         .args([
             "build",
             "--locked",
@@ -175,7 +216,12 @@ fn compile(directory: &Path) -> Result<PathBuf> {
         .current_dir(directory)
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("could not start Cargo: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "could not start Cargo ({}): {error}",
+                Path::new(&cargo).display()
+            )
+        })?;
 
     if !output.status.success() {
         return Err(format!("Cargo build failed ({})", output.status).into());
