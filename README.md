@@ -181,4 +181,8 @@ See the [benchmark method and measurements](benchmarks/RESULTS.md).
 
 `shipment emit-rust input.js -o generated` runs the Boa frontend and FerricJS lowering, then writes a Cargo project. See `generated/src/main.rs` for the translated application and build it with `cargo build --locked --manifest-path generated/Cargo.toml`.
 
-The first inference pass specializes proven numeric locals and consistent named-function signatures. It joins facts across assignments and calls, including recursion. Mixed types still use the general native value representation. Pass `--no-type-specialization` to `emit-rust` or `build` to inspect or run the general lowering directly. The same option is available on `benchmarks/native_algorithms.py`.
+The first inference pass specializes proven numeric and Boolean locals and consistent named-function signatures. It joins facts across assignments and calls, including recursion. Mixed types still use the general native value representation. Pass `--no-type-specialization` to `emit-rust` or `build` to inspect or run the general lowering directly. The same option is available on `benchmarks/native_algorithms.py`.
+
+The array pass recognizes array values in locals and named calls. Proven numeric literals start with packed `f64` storage, and numeric appends and indexed operations can use a typed array handle. A mixed write or a hole switches that same shared array to general storage. The current analysis joins writes conservatively across the function and recognizes literal dead branches. It does not infer bounds for arbitrary indexing or general object shapes.
+
+Run `bash tests/inference.sh` to compare emitted types and runtime behavior against Node, including mixed writes through aliases. Run `python3 benchmarks/type_specialization.py --deployment` for the A/B comparison of optimized typed and general builds, with algorithm-only and full CLI timings. See [the recorded results](benchmarks/TYPE-SPECIALIZATION.md).

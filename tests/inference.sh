@@ -10,6 +10,7 @@ cat > "$scratch/input.js" <<'JS'
 let i = 0;
 let total = 0;
 let mixed = 1;
+let enabled = false;
 while (i < 4) {
     total = total + i;
     if (i === 2) {
@@ -21,12 +22,21 @@ while (i < 4) {
 }
 console.log(total);
 console.log(mixed);
+enabled = !enabled;
+console.log(enabled);
 const zero = -0;
 console.log(zero);
+console.log(0 / 0);
+if (total < 0 && mark() === 1) console.log("unexpected");
+function mark() {
+    console.log("short-circuit broken");
+    return 1;
+}
 JS
 "$shipment" emit-rust "$scratch/input.js" -o "$scratch/typed"
 "$shipment" emit-rust --no-type-specialization "$scratch/input.js" -o "$scratch/general"
 grep -Eq 'let mut v[0-9]+: f64' "$scratch/typed/src/main.rs"
+grep -Eq 'let mut v[0-9]+: bool' "$scratch/typed/src/main.rs"
 if grep -Eq 'let mut v[0-9]+: f64' "$scratch/general/src/main.rs"; then
     echo "Generic lowering unexpectedly specialized a binding" >&2
     exit 1
@@ -48,6 +58,7 @@ function sum(n) {
 function identity(value) {
     return value;
 }
+if (false) sum();
 console.log(sum(6));
 console.log(identity(3));
 console.log(identity("mixed"));
@@ -64,3 +75,52 @@ done
 node "$scratch/recursive.js" > "$scratch/expected-recursive"
 cmp "$scratch/expected-recursive" "$scratch/typed-recursive.out"
 cmp "$scratch/expected-recursive" "$scratch/general-recursive.out"
+
+cat > "$scratch/arrays.js" <<'JS'
+function overwrite(target, key, value) {
+    target[key] = value;
+}
+const values = [1, -0, 3];
+const alias = values;
+console.log(values[1]);
+console.log(values[3] === undefined);
+overwrite({}, 1, 42);
+overwrite(alias, 1, "mixed");
+console.log(values[1]);
+console.log(values === alias);
+values[5] = 9;
+console.log(alias.length);
+console.log(alias[4] === undefined);
+console.log(alias[5]);
+const wrapper = {values: alias};
+const wrapperAlias = wrapper;
+wrapperAlias.values[0] = 12;
+console.log(wrapper.values[0]);
+const sparse = [2, 3];
+const sparseAlias = sparse;
+sparseAlias[4] = 9;
+console.log(sparse.length);
+console.log(sparse[2] === undefined);
+console.log(sparse[-0]);
+console.log(sparse[4]);
+JS
+"$shipment" emit-rust "$scratch/arrays.js" -o "$scratch/arrays"
+grep -F 'runtime::ArrayHandle::packed' "$scratch/arrays/src/main.rs"
+grep -F '.get_numeric(' "$scratch/arrays/src/main.rs"
+for mode in typed general; do
+    flags=()
+    if [[ $mode = general ]]; then flags+=(--no-type-specialization); fi
+    "$shipment" build "${flags[@]}" "$scratch/arrays.js" -o "$scratch/$mode-arrays"
+    "$scratch/$mode-arrays" > "$scratch/$mode-arrays.out"
+done
+node "$scratch/arrays.js" > "$scratch/expected-arrays"
+cmp "$scratch/expected-arrays" "$scratch/typed-arrays.out"
+cmp "$scratch/expected-arrays" "$scratch/general-arrays.out"
+
+"$shipment" emit-rust examples/algorithms/shortest-route.js -o "$scratch/route"
+# Search is the first generated declaration in this source file.
+awk '/^fn / { if (++function_count == 2) exit } function_count'     "$scratch/route/src/main.rs" > "$scratch/search.rs"
+grep -E 'fn f[0-9]+\(.*ArrayHandle.*f64' "$scratch/search.rs"
+grep -F '.get_numeric(' "$scratch/search.rs"
+grep -F '.set_numeric(' "$scratch/search.rs"
+grep -F '.push_number(' "$scratch/route/src/main.rs"

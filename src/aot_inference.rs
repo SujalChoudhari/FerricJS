@@ -1,4 +1,4 @@
-//! Conservative, function-local type facts for native lowering.
+//! Conservative type facts over locals and statically named calls.
 
 use std::{collections::BTreeMap, ops::ControlFlow};
 
@@ -6,6 +6,7 @@ use boa_ast::{
     Expression, Statement, StatementListItem,
     declaration::{Binding, Variable},
     expression::{
+        access::{PropertyAccess, PropertyAccessField},
         literal::LiteralKind,
         operator::{
             assign::{Assign, AssignOp, AssignTarget},
@@ -14,7 +15,7 @@ use boa_ast::{
         },
     },
     function::FunctionDeclaration,
-    statement::Return,
+    statement::{If, Return, iteration::WhileLoop},
     visitor::{VisitWith, Visitor},
 };
 use boa_interner::Sym;
@@ -26,7 +27,11 @@ pub enum Fact {
     #[default]
     Pending,
     Number,
+    Array,
     Boolean,
+    String,
+    Null,
+    Mixed,
     Generic,
 }
 
@@ -35,7 +40,8 @@ impl Fact {
         match (self, other) {
             (Self::Pending, fact) | (fact, Self::Pending) => fact,
             (left, right) if left == right => left,
-            _ => Self::Generic,
+            (Self::Generic, _) | (_, Self::Generic) => Self::Generic,
+            _ => Self::Mixed,
         }
     }
 }
@@ -49,6 +55,26 @@ struct Writes<'a> {
 
 impl<'a> Visitor<'a> for Writes<'a> {
     type BreakTy = ();
+
+    fn visit_if(&mut self, branch: &'a If) -> ControlFlow<Self::BreakTy> {
+        match literal_condition(branch.cond()) {
+            Some(true) => self.visit_statement(branch.body()),
+            Some(false) => {
+                if let Some(otherwise) = branch.else_node() {
+                    self.visit_statement(otherwise)?;
+                }
+                ControlFlow::Continue(())
+            }
+            None => branch.visit_with(self),
+        }
+    }
+
+    fn visit_while_loop(&mut self, body: &'a WhileLoop) -> ControlFlow<Self::BreakTy> {
+        if literal_condition(body.condition()) == Some(false) {
+            return ControlFlow::Continue(());
+        }
+        body.visit_with(self)
+    }
 
     fn visit_function_declaration(
         &mut self,
@@ -91,16 +117,36 @@ impl<'a> Visitor<'a> for Writes<'a> {
     }
 }
 
+pub fn literal_condition(expression: &Expression) -> Option<bool> {
+    match expression {
+        Expression::Literal(literal) => match literal.kind() {
+            LiteralKind::Bool(value) => Some(*value),
+            _ => None,
+        },
+        Expression::Parenthesized(inner) => literal_condition(inner.expression()),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signature {
     pub parameters: Vec<Fact>,
     pub returns: Fact,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Intrinsics {
+    pub length: Option<Sym>,
+    pub number: Option<Sym>,
+    pub infinity: Option<Sym>,
+    pub nan: Option<Sym>,
+}
+
 #[derive(Default)]
 pub struct Facts {
     bindings: BTreeMap<Sym, Fact>,
     returns: BTreeMap<Sym, Fact>,
+    intrinsics: Intrinsics,
 }
 
 pub type Signatures = BTreeMap<Sym, Signature>;
@@ -136,7 +182,11 @@ impl<'a> Body<'a> {
 }
 
 /// Infer over all statically named call sites in this closed script.
-pub fn signatures(items: &[StatementListItem], functions: &[&FunctionDeclaration]) -> Signatures {
+pub fn signatures(
+    items: &[StatementListItem],
+    functions: &[&FunctionDeclaration],
+    intrinsics: Intrinsics,
+) -> Signatures {
     let mut bodies = vec![Body::new(None, Vec::new(), items)];
     for function in functions {
         let parameters = function
@@ -182,7 +232,7 @@ pub fn signatures(items: &[StatementListItem], functions: &[&FunctionDeclaration
                     .zip(&previous[&name].parameters)
                     .filter_map(|(symbol, fact)| symbol.map(|symbol| (symbol, *fact)))
             });
-            let facts = Facts::for_writes(&body.writes, parameters, &previous);
+            let facts = Facts::for_writes(&body.writes, parameters, &previous, intrinsics);
             for (target, args) in &body.writes.calls {
                 if let Some(callee) = signatures.get_mut(target) {
                     for (index, parameter) in callee.parameters.iter_mut().enumerate() {
@@ -212,17 +262,20 @@ impl Facts {
         items: &[StatementListItem],
         parameters: impl Iterator<Item = (Sym, Fact)>,
         signatures: &Signatures,
+        intrinsics: Intrinsics,
     ) -> Self {
         let body = Body::new(None, Vec::new(), items);
-        Self::for_writes(&body.writes, parameters, signatures)
+        Self::for_writes(&body.writes, parameters, signatures, intrinsics)
     }
 
     fn for_writes(
         writes: &Writes<'_>,
         parameters: impl Iterator<Item = (Sym, Fact)>,
         signatures: &Signatures,
+        intrinsics: Intrinsics,
     ) -> Self {
         let mut facts = Self {
+            intrinsics,
             bindings: writes
                 .bindings
                 .keys()
@@ -237,7 +290,7 @@ impl Facts {
             facts.bindings.insert(parameter, fact);
         }
 
-        // Each binding can only go Pending -> one scalar -> Generic. This
+        // A fact widens from Pending through a known type or Mixed to Generic. This
         // worklist-free iteration is deterministic and bounded by lattice height.
         loop {
             let mut changed = false;
@@ -264,9 +317,29 @@ impl Facts {
 
     pub fn expression(&self, expr: &Expression) -> Fact {
         match expr {
-            Expression::Identifier(name) => self.binding(name.sym()),
+            Expression::Identifier(name) => {
+                if [self.intrinsics.infinity, self.intrinsics.nan].contains(&Some(name.sym())) {
+                    Fact::Number
+                } else {
+                    self.binding(name.sym())
+                }
+            }
+            Expression::PropertyAccess(PropertyAccess::Simple(property))
+                if matches!(property.field(), PropertyAccessField::Const(name)
+                    if Some(name.sym()) == self.intrinsics.length) =>
+            {
+                match self.expression(property.target()) {
+                    Fact::Array => Fact::Number,
+                    Fact::Pending => Fact::Pending,
+                    _ => Fact::Generic,
+                }
+            }
+            Expression::ArrayLiteral(_) => Fact::Array,
             Expression::Call(call) => {
                 if let Expression::Identifier(name) = call.function() {
+                    if call.args().len() == 1 && Some(name.sym()) == self.intrinsics.number {
+                        return Fact::Number;
+                    }
                     self.returns
                         .get(&name.sym())
                         .copied()
@@ -279,6 +352,8 @@ impl Facts {
             Expression::Literal(literal) => match literal.kind() {
                 LiteralKind::Int(_) | LiteralKind::Num(_) => Fact::Number,
                 LiteralKind::Bool(_) => Fact::Boolean,
+                LiteralKind::String(_) => Fact::String,
+                LiteralKind::Null => Fact::Null,
                 _ => Fact::Generic,
             },
             Expression::Unary(unary) => match unary.op() {

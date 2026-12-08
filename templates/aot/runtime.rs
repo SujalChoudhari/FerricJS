@@ -17,7 +17,7 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     Text(Rc<[u16]>),
-    Array(Rc<RefCell<Vec<Value>>>),
+    Array(ArrayHandle),
     Object(Rc<RefCell<HashMap<Vec<u16>, Value>>>),
 }
 
@@ -27,7 +27,14 @@ impl Value {
     }
 
     pub fn array(items: Vec<Self>) -> Self {
-        Self::Array(Rc::new(RefCell::new(items)))
+        Self::Array(ArrayHandle::new(ArrayStorage::General(items)))
+    }
+
+    pub fn array_handle(self) -> JsResult<ArrayHandle> {
+        match self {
+            Self::Array(array) => Ok(array),
+            _ => Err("expected array".into()),
+        }
     }
 
     pub fn object() -> Self {
@@ -73,7 +80,7 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
-            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(&a.0, &b.0),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -158,29 +165,145 @@ fn length_key(key: &[u16]) -> bool {
     key.iter().copied().eq("length".encode_utf16())
 }
 
+#[derive(Clone)]
+pub struct ArrayHandle(Rc<RefCell<ArrayStorage>>);
+
+enum ArrayStorage {
+    Packed(Vec<f64>),
+    General(Vec<Value>),
+}
+
+impl ArrayStorage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(values) => values.len(),
+            Self::General(values) => values.len(),
+        }
+    }
+
+    fn generalize(&mut self) -> &mut Vec<Value> {
+        if let Self::Packed(values) = self {
+            let elements = std::mem::take(values)
+                .into_iter()
+                .map(Value::Number)
+                .collect();
+            *self = Self::General(elements);
+        }
+        let Self::General(values) = self else {
+            unreachable!()
+        };
+        values
+    }
+}
+
+fn numeric_index(number: f64) -> Option<usize> {
+    (number >= 0.0 && number < f64::from(u32::MAX) && number.fract() == 0.0)
+        .then_some(number as usize)
+}
+
+impl ArrayHandle {
+    fn new(storage: ArrayStorage) -> Self {
+        Self(Rc::new(RefCell::new(storage)))
+    }
+
+    pub fn packed(values: Vec<f64>) -> Self {
+        Self::new(ArrayStorage::Packed(values))
+    }
+
+    pub fn len(&self) -> f64 {
+        self.0.borrow().len() as f64
+    }
+
+    fn at(&self, index: usize) -> Value {
+        match &*self.0.borrow() {
+            ArrayStorage::Packed(values) => values.get(index).copied().map(Value::Number),
+            ArrayStorage::General(values) => values.get(index).cloned(),
+        }
+        .unwrap_or(Value::Undefined)
+    }
+
+    pub fn get_numeric(&self, key: f64) -> Value {
+        numeric_index(key).map_or(Value::Undefined, |index| self.at(index))
+    }
+
+    pub fn set_numeric(&self, key: f64, value: Value) -> JsResult<Value> {
+        self.set(
+            numeric_index(key).ok_or("array assignment requires an index")?,
+            value,
+        )
+    }
+
+    fn set(&self, index: usize, value: Value) -> JsResult<Value> {
+        let mut storage = self.0.borrow_mut();
+        if let ArrayStorage::Packed(values) = &mut *storage
+            && let Value::Number(number) = value
+            && index <= values.len()
+        {
+            if index == values.len() {
+                values.push(number);
+            } else {
+                values[index] = number;
+            }
+            return Ok(Value::Number(number));
+        }
+        let values = storage.generalize();
+        if index >= values.len() {
+            let additional = index + 1 - values.len();
+            values
+                .try_reserve(additional)
+                .map_err(|error| error.to_string())?;
+            values.resize(index + 1, Value::Undefined);
+        }
+        values[index] = value.clone();
+        Ok(value)
+    }
+
+    pub fn push_number(&self, number: f64) -> Value {
+        let mut storage = self.0.borrow_mut();
+        match &mut *storage {
+            ArrayStorage::Packed(values) => values.push(number),
+            ArrayStorage::General(values) => values.push(Value::Number(number)),
+        }
+        Value::Number(storage.len() as f64)
+    }
+
+    fn push(&self, args: &[Value]) -> Value {
+        let mut storage = self.0.borrow_mut();
+        if let ArrayStorage::Packed(values) = &mut *storage
+            && args.iter().all(|arg| matches!(arg, Value::Number(_)))
+        {
+            values.extend(args.iter().filter_map(|arg| match arg {
+                Value::Number(number) => Some(*number),
+                _ => None,
+            }));
+        } else {
+            storage.generalize().extend_from_slice(args);
+        }
+        Value::Number(storage.len() as f64)
+    }
+
+    fn pop(&self) -> Value {
+        match &mut *self.0.borrow_mut() {
+            ArrayStorage::Packed(values) => values.pop().map(Value::Number),
+            ArrayStorage::General(values) => values.pop(),
+        }
+        .unwrap_or(Value::Undefined)
+    }
+}
+
 pub fn get(target: Value, key: Value) -> JsResult<Value> {
     if let Value::Array(values) = &target
-        && let Value::Number(number) = key
-        && number >= 0.0
-        && number < f64::from(u32::MAX)
-        && number.fract() == 0.0
+        && let Value::Number(key) = key
     {
-        return Ok(values
-            .borrow()
-            .get(number as usize)
-            .cloned()
-            .unwrap_or(Value::Undefined));
+        return Ok(values.get_numeric(key));
     }
     let key = key.primitive_text()?;
     match target {
         Value::Array(values) => {
-            let values = values.borrow();
             if length_key(&key) {
-                return Ok(Value::Number(values.len() as f64));
+                return Ok(Value::Number(values.len()));
             }
-            Ok(index(&key)
-                .and_then(|index| values.get(index).cloned())
-                .unwrap_or(Value::Undefined))
+            Ok(index(&key).map_or(Value::Undefined, |index| values.at(index)))
         }
         Value::Text(text) => {
             if length_key(&key) {
@@ -202,23 +325,12 @@ pub fn get(target: Value, key: Value) -> JsResult<Value> {
 pub fn set(target: Value, key: Value, value: Value) -> JsResult<Value> {
     match target {
         Value::Array(values) => {
-            let index = match key {
-                Value::Number(number)
-                    if number >= 0.0 && number < f64::from(u32::MAX) && number.fract() == 0.0 =>
-                {
-                    number as usize
-                }
-                _ => index(&key.primitive_text()?).ok_or("array assignment requires an index")?,
-            };
-            let mut values = values.borrow_mut();
-            if index >= values.len() {
-                let additional = index + 1 - values.len();
-                values
-                    .try_reserve(additional)
-                    .map_err(|error| error.to_string())?;
-                values.resize(index + 1, Value::Undefined);
+            if let Value::Number(key) = key {
+                return values.set_numeric(key, value);
             }
-            values[index] = value.clone();
+            let index =
+                index(&key.primitive_text()?).ok_or("array assignment requires an index")?;
+            return values.set(index, value);
         }
         Value::Object(values) => {
             let key = key.primitive_text()?;
@@ -234,14 +346,8 @@ pub fn set(target: Value, key: Value, value: Value) -> JsResult<Value> {
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
     match (target, key, args.as_slice()) {
-        (Value::Array(values), "push", args) => {
-            let mut values = values.borrow_mut();
-            values.extend_from_slice(args);
-            Ok(Value::Number(values.len() as f64))
-        }
-        (Value::Array(values), "pop", []) => {
-            Ok(values.borrow_mut().pop().unwrap_or(Value::Undefined))
-        }
+        (Value::Array(values), "push", args) => Ok(values.push(args)),
+        (Value::Array(values), "pop", []) => Ok(values.pop()),
         (Value::Text(text), "trim", []) => {
             let whitespace = |unit: &u16| matches!(*unit, 9..=13 | 32 | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028..=0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff);
             let start = text
@@ -305,4 +411,10 @@ pub fn error_text(value: Value) -> String {
         .primitive_text()
         .map(|text| String::from_utf16_lossy(&text))
         .unwrap_or_else(|reason| reason)
+}
+
+pub fn monotonic_millis() -> Value {
+    use std::{sync::OnceLock, time::Instant};
+    static START: OnceLock<Instant> = OnceLock::new();
+    Value::Number(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0)
 }
