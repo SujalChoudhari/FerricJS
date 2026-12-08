@@ -1,4 +1,5 @@
 mod aot;
+mod native_config;
 mod packaging;
 
 use std::{
@@ -77,7 +78,38 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Check { input, source_type } => {
             let source_type = source_type.map_or_else(|| SourceType::from_path(&input), Into::into);
-            read_and_check(&input, source_type)?;
+            let source = read_and_check(&input, source_type)?;
+            if source_type == SourceType::Module {
+                let config = native_config::Config::load(&input)?;
+                let entry = input.canonicalize()?;
+                let modules = collect_modules(&input, &entry, &source, &config)?;
+                if !config.is_empty() {
+                    let workspace = tempfile::tempdir()?;
+                    write_project(
+                        workspace.path(),
+                        &Program {
+                            entry,
+                            source,
+                            modules,
+                            config,
+                            direct_rust: None,
+                        },
+                    )?;
+                    cargo_command()
+                        .args(["check", "--locked", "--no-default-features"])
+                        .current_dir(workspace.path())
+                        .status()
+                        .and_then(|status| {
+                            if status.success() {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::other(format!(
+                                    "Cargo check failed ({status})"
+                                )))
+                            }
+                        })?;
+                }
+            }
         }
         Command::EmitRust { input, output } => {
             let program = read_program(&input, false)?;
@@ -125,6 +157,7 @@ struct Program {
     source: String,
     modules: Vec<(PathBuf, String)>,
     direct_rust: Option<String>,
+    config: native_config::Config,
 }
 
 impl Program {
@@ -151,13 +184,17 @@ fn read_program(input: &Path, aot_only: bool) -> Result<Program> {
         )
         .into());
     }
-    let (entry, modules) = if source_type == SourceType::Module {
+    let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
-        let modules = packaging::collect(&path, source.clone())
-            .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()))?;
-        (path, modules)
+        let config = native_config::Config::load(input)?;
+        let modules = collect_modules(input, &path, &source, &config)?;
+        (path, modules, config)
     } else {
-        (input.to_owned(), Vec::new())
+        (
+            input.to_owned(),
+            Vec::new(),
+            native_config::Config::default(),
+        )
     };
     if entry.to_str().is_none() || modules.iter().any(|(path, _)| path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
@@ -167,7 +204,18 @@ fn read_program(input: &Path, aot_only: bool) -> Result<Program> {
         source,
         modules,
         direct_rust: direct.ok(),
+        config,
     })
+}
+
+fn collect_modules(
+    input: &Path,
+    entry: &Path,
+    source: &str,
+    config: &native_config::Config,
+) -> Result<Vec<(PathBuf, String)>> {
+    packaging::collect(entry, source.to_owned(), config)
+        .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
 }
 
 fn read_and_check(input: &Path, source_type: SourceType) -> Result<String> {
@@ -222,13 +270,15 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
         return Ok(());
     }
 
-    let manifest = include_str!("../Cargo.toml").replace(
+    let mut manifest = include_str!("../Cargo.toml").replace(
         "name = \"shipment\"",
         &format!("name = \"{GENERATED_BIN}\""),
     );
+    program.config.add_dependencies(&mut manifest)?;
     fs::write(directory.join("Cargo.toml"), manifest)?;
     fs::write(directory.join("Cargo.lock"), include_str!("../Cargo.lock"))?;
     fs::write(src.join("lib.rs"), include_str!("lib.rs"))?;
+    fs::write(src.join("host.rs"), include_str!("host.rs"))?;
     fs::write(
         src.join("main.rs"),
         include_str!("../templates/launcher.rs"),
@@ -250,11 +300,28 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
     }
     embedded.push_str("]\n");
     fs::write(src.join("modules.rs"), embedded)?;
+    let (registration, declarations) = program.config.generate();
+    fs::write(src.join("native_modules.rs"), registration)?;
+    if !program.config.is_empty() {
+        fs::write(directory.join("ferric-native.d.ts"), declarations)?;
+        let status = cargo_command()
+            .arg("generate-lockfile")
+            .current_dir(directory)
+            .status()
+            .map_err(|error| format!("could not start Cargo for native dependencies: {error}"))?;
+        if !status.success() {
+            return Err(format!("Cargo could not lock native dependencies ({status})").into());
+        }
+    }
     fs::write(
         directory.join("README.md"),
         include_str!("../templates/README.md"),
     )?;
     Ok(())
+}
+
+fn cargo_command() -> Process {
+    Process::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
 fn compile(directory: &Path) -> Result<PathBuf> {

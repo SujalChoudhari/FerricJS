@@ -1,20 +1,27 @@
 use std::{path::Path, process::ExitCode, rc::Rc};
 
 use boa_engine::{
-    JsError, JsNativeError, JsResult, Source,
-    builtins::promise::PromiseState,
-    module::{MapModuleLoader, Module},
+    JsError, JsNativeError, JsResult, Source, builtins::promise::PromiseState, module::Module,
 };
 use boa_runtime::{Console, console::DefaultLogger};
-use ferricjs::{Context, evaluate_loaded_module, evaluate_script, run_jobs};
+use ferricjs::{
+    Context, evaluate_loaded_module, evaluate_script,
+    host::{HostModuleLoader, install_standalone},
+    run_jobs,
+};
 
 const SOURCE_NAME: &str = include_str!("source-name.txt");
 const MODULES: &[(&str, &str)] = include!("modules.rs");
+mod native_modules {
+    include!("native_modules.rs");
+}
 
 fn run() -> JsResult<()> {
-    let loader = Rc::new(MapModuleLoader::new());
+    let loader = Rc::new(HostModuleLoader::default());
     let mut context = Context::builder().module_loader(loader.clone()).build()?;
     Console::register_with_logger(DefaultLogger, &mut context)?;
+    install_standalone(&loader, &mut context);
+    native_modules::install(&loader, &mut context);
 
     if MODULES.is_empty() {
         evaluate_script(

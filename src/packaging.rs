@@ -9,11 +9,15 @@ use std::{
 use boa_engine::{
     Context, JsError, JsNativeError, JsResult, Source,
     builtins::promise::PromiseState,
-    module::{Module, ModuleLoader, ModuleRequest, Referrer, resolve_module_specifier},
+    module::{
+        Module, ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer,
+        resolve_module_specifier,
+    },
 };
 
 #[derive(Default)]
 struct RecordingLoader {
+    native: RefCell<BTreeMap<String, Module>>,
     modules: RefCell<BTreeMap<PathBuf, (String, Module)>>,
 }
 
@@ -25,6 +29,16 @@ impl ModuleLoader for RecordingLoader {
         context: &RefCell<&mut Context>,
     ) -> JsResult<Module> {
         let specifier = request.specifier().to_std_string_escaped();
+        if request.attributes().is_empty()
+            && let Some(module) = self.native.borrow().get(&specifier)
+        {
+            return Ok(module.clone());
+        }
+        if specifier.starts_with("ferric:") || specifier.starts_with("rust:") {
+            return Err(JsNativeError::typ()
+                .with_message(format!("unavailable standalone import {specifier:?}"))
+                .into());
+        }
         if !specifier.starts_with("./") && !specifier.starts_with("../")
             || !request.attributes().is_empty()
         {
@@ -63,9 +77,37 @@ impl ModuleLoader for RecordingLoader {
     }
 }
 
-pub fn collect(entry: &Path, source: String) -> JsResult<Vec<(PathBuf, String)>> {
+pub fn collect(
+    entry: &Path,
+    source: String,
+    config: &crate::native_config::Config,
+) -> JsResult<Vec<(PathBuf, String)>> {
     let loader = Rc::new(RecordingLoader::default());
     let context = &mut Context::builder().module_loader(loader.clone()).build()?;
+    let native = ferricjs::host::standalone_exports()
+        .map(|(name, exports)| {
+            (
+                name.to_owned(),
+                exports.into_iter().map(str::to_owned).collect(),
+            )
+        })
+        .chain(config.exports())
+        .map(|(name, exports)| {
+            let names = exports
+                .iter()
+                .map(|export: &String| boa_engine::JsString::from(export.as_str()))
+                .collect::<Vec<_>>();
+            let module = Module::synthetic(
+                &names,
+                SyntheticModuleInitializer::from_copy_closure(|_, _| Ok(())),
+                None,
+                None,
+                context,
+            );
+            (name, module)
+        })
+        .collect();
+    *loader.native.borrow_mut() = native;
     let module = Module::parse(Source::from_bytes(&source).with_path(entry), None, context)?;
     loader
         .modules
