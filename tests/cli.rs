@@ -114,7 +114,7 @@ fn emitted_project_is_documented_and_preserves_existing_directory() {
 }
 
 #[test]
-fn distinguishes_missing_imports_from_module_packaging_limits() {
+fn reports_missing_imports_and_emits_without_running_module_bodies() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("entry.mjs");
     let output = dir.path().join("app");
@@ -143,13 +143,17 @@ fn distinguishes_missing_imports_from_module_packaging_limits() {
         "throw new Error('must not execute');",
     )
     .unwrap();
-    let unsupported = build();
-    assert!(!unsupported.status.success());
-    let diagnostic = String::from_utf8_lossy(&unsupported.stderr);
+    let emit = shipment()
+        .arg("emit-rust")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
     assert!(
-        diagnostic.contains("unsupported build feature"),
-        "{diagnostic}"
+        fs::read_to_string(output.join("src/modules.rs"))
+            .unwrap()
+            .contains("dependency.mjs")
     );
-    assert!(!diagnostic.contains("must not execute"), "{diagnostic}");
-    assert!(!output.exists());
 }

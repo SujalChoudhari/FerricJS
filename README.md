@@ -6,7 +6,7 @@
 
 FerricJS is an early-stage project for turning JavaScript into native executables through Rust. Its command-line tool is called `shipment`.
 
-The starter packages a single classic JavaScript file into a native executable with the [Boa JavaScript engine](https://boajs.dev/) built in. You need Rust and Cargo to build it. The finished executable contains the script and runs without Node.js, Rust, or the original JavaScript file on a compatible system.
+The starter packages a classic script or local ES module graph into a native executable with the [Boa JavaScript engine](https://boajs.dev/) built in. You need Rust and Cargo to build it. The finished executable contains the script and runs without Node.js, Rust, or the original JavaScript file on a compatible system.
 
 ## Try it
 
@@ -29,7 +29,7 @@ cargo build --locked --no-default-features
 ./target/debug/ferricjs-program
 ```
 
-`shipment check` can also parse ES modules, which default to the module parse goal for `.mjs` files. Building module graphs is planned. The standalone runtime supports console output and Promise jobs. Browser APIs such as the DOM and Node.js APIs such as `require` are outside its scope.
+`shipment check` can also parse ES modules, which default to the module parse goal for `.mjs` files. Builds accept local module graphs with explicit relative import specifiers. The standalone runtime supports console output and Promise jobs. Browser APIs such as the DOM and Node.js APIs such as `require` are outside its scope.
 
 ## Where it’s going
 
@@ -39,7 +39,7 @@ The goal is to keep standard JavaScript valid and preserve its behavior. FerricJ
 
 Run `cargo test --locked` for CLI integration tests. After `cargo build --locked --bin shipment`, run `bash tests/reference.sh` with Node.js **24.21.0** to compare the syntax fixtures. Run `bash tests/packaging.sh` to compare the two build workflows offline using the Cargo cache from the initial build.
 
-The fixture set covers selected classic, strict, and module syntax cases, and uses [Test262's Annex B coverage](https://github.com/tc39/test262/tree/main/test/annexB) and [Boa's upstream compatibility results](https://github.com/boa-dev/boa#conformance) as references. Boa 0.22.0 rejects two cases that Node accepts in classic scripts, an unbraced function declaration inside a sloppy `if` and an HTML-like line comment. The comparison records that gap explicitly. Boa parse errors identify the engine and retain its location when available. Building a module entry checks its local imports before reporting that module packaging is unavailable.
+The fixture set covers selected classic, strict, and module syntax cases, and uses [Test262's Annex B coverage](https://github.com/tc39/test262/tree/main/test/annexB) and [Boa's upstream compatibility results](https://github.com/boa-dev/boa#conformance) as references. Boa 0.22.0 rejects two cases that Node accepts in classic scripts, an unbraced function declaration inside a sloppy `if` and an HTML-like line comment. The comparison records that gap explicitly. Boa parse errors identify the engine and retain its location when available. Building a module entry validates and links its local imports before embedding the graph. It executes module bodies only when the executable runs.
 
 For an upstream syntax fixture, set `TEST262_ROOT` to a Test262 checkout at revision `169bb1606b2fa39589677883e833eb5ebf210cd9` when running `tests/reference.sh`.
 
@@ -61,3 +61,17 @@ printf 'throw new Error("intentional failure");\n' > /tmp/ferricjs-runtime-examp
 ```
 
 The last command exits with status 1 and prints the original JavaScript path, error message, and any location Boa provides.
+
+## Build and embed ES modules
+
+```sh
+cargo run --locked --bin shipment -- build examples/modules/main.mjs -o modules-demo
+./modules-demo
+cargo run --locked --example embedded
+```
+
+The module example uses a re-export, a cycle, and a live binding. It prints `counter initialized`, `live binding: 2`, and `promise: 2` on stdout, and `diagnostic: example` on stderr. The runtime loads modules from the embedded graph. An import outside that graph fails rather than reading from disk. Build-time dependencies use explicit relative JavaScript paths. Package names, URL specifiers, and import attributes are outside this preview.
+
+The standalone host uses Boa's console formatting, with errors on stderr and logs on stdout. It drains queued Promise jobs. An uncaught exception, a rejected module entry, or an entry still pending after the queue drains exits with status 1. Detached unhandled Promise rejections produce no message and do not change the exit status in this preview.
+
+The Rust example registers a host callback, runs two scripts in one context, and drives the jobs explicitly. An embedder can configure Boa's module loader on that context. The library returns evaluation errors or a module Promise to the caller.

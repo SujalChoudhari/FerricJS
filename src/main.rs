@@ -1,3 +1,5 @@
+mod packaging;
+
 use std::{
     env,
     error::Error,
@@ -28,13 +30,13 @@ enum Command {
         #[arg(long, value_enum)]
         source_type: Option<ParseGoal>,
     },
-    /// Generate a Cargo project that embeds a classic script.
+    /// Generate a Cargo project that embeds a JavaScript entry.
     EmitRust {
         input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Build a native executable from a classic script.
+    /// Build a native executable from a JavaScript entry.
     Build {
         input: PathBuf,
         #[arg(short, long)]
@@ -74,10 +76,10 @@ fn run(command: Command) -> Result<()> {
             read_and_check(&input, source_type)?;
         }
         Command::EmitRust { input, output } => {
-            let source = read_classic_script(&input)?;
+            let program = read_program(&input)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
-            write_project(&project, &input, &source)?;
+            write_project(&project, &program)?;
             fs::create_dir(&output).map_err(|error| format!("{}: {error}", output.display()))?;
             if let Err(error) = fs::rename(&project, &output) {
                 let _ = fs::remove_dir(&output);
@@ -87,9 +89,12 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Build { input, output } => {
             validate_executable_destination(&input, &output)?;
-            let source = read_classic_script(&input)?;
+            let program = read_program(&input)?;
+            for (module, _) in &program.modules {
+                validate_executable_destination(module, &output)?;
+            }
             let workspace = tempfile::tempdir()?;
-            write_project(workspace.path(), &input, &source)?;
+            write_project(workspace.path(), &program)?;
             let executable = compile(workspace.path())?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let staged_executable = staging.path().join("program");
@@ -103,47 +108,31 @@ fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
-fn read_classic_script(input: &Path) -> Result<String> {
-    if SourceType::from_path(input) == SourceType::Module {
-        let source = read_and_check(input, SourceType::Module)?;
-        check_local_imports(input, &source)?;
-        return Err(format!(
-            "{}: unsupported build feature: ES module packaging is not implemented (use shipment check to validate the module)",
-            input.display()
-        )
-        .into());
-    }
-
-    read_and_check(input, SourceType::Script)
+struct Program {
+    entry: PathBuf,
+    source: String,
+    modules: Vec<(PathBuf, String)>,
 }
 
-fn check_local_imports(input: &Path, source: &str) -> Result<()> {
-    use std::rc::Rc;
-
-    use boa_engine::{
-        Context, JsError, Source,
-        builtins::promise::PromiseState,
-        module::{Module, SimpleModuleLoader},
+fn read_program(input: &Path) -> Result<Program> {
+    let source_type = SourceType::from_path(input);
+    let source = read_and_check(input, source_type)?;
+    let (entry, modules) = if source_type == SourceType::Module {
+        let path = input.canonicalize()?;
+        let modules = packaging::collect(&path, source.clone())
+            .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()))?;
+        (path, modules)
+    } else {
+        (input.to_owned(), Vec::new())
     };
-
-    let path = input.canonicalize()?;
-    let loader = SimpleModuleLoader::new(output_parent(&path))?;
-    let context = &mut Context::builder().module_loader(Rc::new(loader)).build()?;
-    let module = Module::parse(Source::from_bytes(source).with_path(&path), None, context)?;
-    let pending = module.load(context);
-    context.run_jobs()?;
-    match pending.state() {
-        PromiseState::Fulfilled(_) => Ok(()),
-        PromiseState::Rejected(error) => Err(format!(
-            "{}: Boa module loading error: {}",
-            input.display(),
-            JsError::from_opaque(error)
-        )
-        .into()),
-        PromiseState::Pending => {
-            Err(format!("{}: Boa module loading did not finish", input.display()).into())
-        }
+    if entry.to_str().is_none() || modules.iter().any(|(path, _)| path.to_str().is_none()) {
+        return Err("source paths must be valid UTF-8 to package an executable".into());
     }
+    Ok(Program {
+        entry,
+        source,
+        modules,
+    })
 }
 
 fn read_and_check(input: &Path, source_type: SourceType) -> Result<String> {
@@ -178,7 +167,7 @@ fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_project(directory: &Path, input: &Path, source: &str) -> Result<()> {
+fn write_project(directory: &Path, program: &Program) -> Result<()> {
     let src = directory.join("src");
     fs::create_dir_all(&src)?;
     let manifest = include_str!("../Cargo.toml").replace(
@@ -192,11 +181,23 @@ fn write_project(directory: &Path, input: &Path, source: &str) -> Result<()> {
         src.join("main.rs"),
         include_str!("../templates/launcher.rs"),
     )?;
-    fs::write(src.join("program.js"), source)?;
+    fs::write(src.join("program.js"), &program.source)?;
     fs::write(
         src.join("source-name.txt"),
-        input.to_string_lossy().as_bytes(),
+        program.entry.to_string_lossy().as_bytes(),
     )?;
+    let mut embedded = String::from("&[\n");
+    for (path, source) in &program.modules {
+        use std::fmt::Write;
+        writeln!(
+            embedded,
+            "    ({:?}, {:?}),",
+            path.to_string_lossy(),
+            source
+        )?;
+    }
+    embedded.push_str("]\n");
+    fs::write(src.join("modules.rs"), embedded)?;
     fs::write(
         directory.join("README.md"),
         include_str!("../templates/README.md"),
