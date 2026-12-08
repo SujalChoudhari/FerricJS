@@ -10,7 +10,7 @@ The starter packages a classic script or local ES module graph into a native exe
 
 ## Try it
 
-Use a stable Rust toolchain and a system linker. The starter is tested on x86-64 Linux.
+For the supported preview baseline, build on Ubuntu 24.04 x86-64 with Rust and Cargo 1.98.1 and a system C linker. The preview deployment check runs both executable types on a clean Ubuntu 24.04 x86-64 image with glibc 2.39. Build on the baseline if you plan to distribute there.
 
 ```sh
 cargo run --locked --bin shipment -- check examples/hello.js
@@ -33,7 +33,7 @@ cargo build --locked --no-default-features
 
 ## Where it’s going
 
-The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS will generate Rust functions directly where it can preserve those semantics, with the embedded engine handling broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
+The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS generates Rust functions directly for a small numeric subset. The embedded engine handles broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
 
 ## Check compatibility and packaging
 
@@ -75,3 +75,32 @@ The module example uses a re-export, a cycle, and a live binding. It prints `cou
 The standalone host uses Boa's console formatting, with errors on stderr and logs on stdout. It drains queued Promise jobs. An uncaught exception, a rejected module entry, or an entry still pending after the queue drains exits with status 1. Detached unhandled Promise rejections produce no message and do not change the exit status in this preview.
 
 The Rust example registers a host callback, runs two scripts in one context, and drives the jobs explicitly. An embedder can configure Boa's module loader on that context. The library returns evaluation errors or a module Promise to the caller.
+
+## Try direct compilation
+
+```sh
+cargo run --locked --bin shipment -- build examples/aot/numbers.js --aot-only -o numeric-demo
+./numeric-demo
+```
+
+The example logs `2`, `3`, `7`, `NaN`, `Infinity`, and `-0` on separate lines. It demonstrates left-to-right argument evaluation and Boolean short-circuiting. The skipped branch would have logged `9999`.
+
+The direct compiler accepts classic scripts in a small domain: Number constants, arithmetic with `+`, `-`, `*`, `/`, and `%`, numeric comparisons, Boolean `&&` and `||`, blocks, `if`, nonrecursive calls to earlier plain numeric function declarations, and one-argument numeric or Boolean `console.log`. Direct functions require a final numeric return. Bindings use a restricted, non-shadowing subset. Closures, objects, arrays, coercion, and ES modules run through Boa.
+
+Both `build` and `emit-rust` print the execution path they selected. The direct artifact uses Rust and an ECMAScript number formatter. It has no Boa dependency. By default an eligible program compiles directly, and a valid program outside that subset uses Boa. `build --aot-only` reports the blocking construct and leaves any previous output intact.
+
+For an embedded host, keep live Boa object handles in Rust while the host still needs them. Store captured JavaScript values in Boa's trace-aware callback captures. A host chooses the context, module loader, and job checkpoints. The heap fixtures verify that live handles and queued captures survive collection and that unreachable cycles are reclaimed.
+
+## Linux preview checks
+
+With the CLI built and Cargo dependencies cached, run:
+
+```sh
+cargo test --locked
+bash tests/reference.sh
+bash tests/packaging.sh
+bash tests/aot.sh
+bash tests/preview.sh
+```
+
+The reference check uses Node 24.21.0. The deployment check uses Docker. It copies only the two executables into an Ubuntu 24.04 container with networking disabled, checks that the language toolchains are absent, and verifies output. The runtime needs compatible Linux system libraries. The preview establishes Ubuntu 24.04 as the deployment baseline; other platforms and older glibc releases have no verified baseline yet.

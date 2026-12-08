@@ -1,0 +1,26 @@
+name: Linux preview
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.21.0
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+          rustup default 1.98.1
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo build --locked --bin shipment
+      - run: bash tests/reference.sh
+      - run: bash tests/packaging.sh
+      - run: bash tests/aot.sh
+      - run: bash tests/preview.sh
