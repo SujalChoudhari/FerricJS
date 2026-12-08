@@ -1,3 +1,4 @@
+mod aot;
 mod packaging;
 
 use std::{
@@ -39,6 +40,9 @@ enum Command {
     /// Build a native executable from a JavaScript entry.
     Build {
         input: PathBuf,
+        /// Require direct JavaScript-to-Rust compilation.
+        #[arg(long)]
+        aot_only: bool,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -76,7 +80,7 @@ fn run(command: Command) -> Result<()> {
             read_and_check(&input, source_type)?;
         }
         Command::EmitRust { input, output } => {
-            let program = read_program(&input)?;
+            let program = read_program(&input, false)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -85,11 +89,19 @@ fn run(command: Command) -> Result<()> {
                 let _ = fs::remove_dir(&output);
                 return Err(format!("{}: {error}", output.display()).into());
             }
-            println!("Created {} (embedded Boa runtime)", output.display());
+            println!(
+                "Created {} ({})",
+                output.display(),
+                program.execution_path()
+            );
         }
-        Command::Build { input, output } => {
+        Command::Build {
+            input,
+            output,
+            aot_only,
+        } => {
             validate_executable_destination(&input, &output)?;
-            let program = read_program(&input)?;
+            let program = read_program(&input, aot_only)?;
             for (module, _) in &program.modules {
                 validate_executable_destination(module, &output)?;
             }
@@ -101,7 +113,7 @@ fn run(command: Command) -> Result<()> {
             fs::copy(executable, &staged_executable)?;
             fs::rename(staged_executable, &output)
                 .map_err(|error| format!("{}: {error}", output.display()))?;
-            println!("Built {} (embedded Boa runtime)", output.display());
+            println!("Built {} ({})", output.display(), program.execution_path());
         }
     }
 
@@ -112,11 +124,33 @@ struct Program {
     entry: PathBuf,
     source: String,
     modules: Vec<(PathBuf, String)>,
+    direct_rust: Option<String>,
 }
 
-fn read_program(input: &Path) -> Result<Program> {
+impl Program {
+    fn execution_path(&self) -> &'static str {
+        if self.direct_rust.is_some() {
+            "direct Rust compilation"
+        } else {
+            "embedded Boa runtime"
+        }
+    }
+}
+
+fn read_program(input: &Path, aot_only: bool) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
+    let direct = match source_type {
+        SourceType::Script => aot::lower(&source),
+        SourceType::Module => Err("ES modules require the embedded runtime".into()),
+    };
+    if aot_only && let Err(reason) = &direct {
+        return Err(format!(
+            "{}: direct compilation unavailable: {reason}",
+            input.display()
+        )
+        .into());
+    }
     let (entry, modules) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let modules = packaging::collect(&path, source.clone())
@@ -132,6 +166,7 @@ fn read_program(input: &Path) -> Result<Program> {
         entry,
         source,
         modules,
+        direct_rust: direct.ok(),
     })
 }
 
@@ -170,6 +205,23 @@ fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {
 fn write_project(directory: &Path, program: &Program) -> Result<()> {
     let src = directory.join("src");
     fs::create_dir_all(&src)?;
+    if let Some(rust) = &program.direct_rust {
+        fs::write(
+            directory.join("Cargo.toml"),
+            include_str!("../templates/aot/Cargo.toml"),
+        )?;
+        fs::write(
+            directory.join("Cargo.lock"),
+            include_str!("../templates/aot/Cargo.lock"),
+        )?;
+        fs::write(
+            directory.join("README.md"),
+            include_str!("../templates/aot/README.md"),
+        )?;
+        fs::write(src.join("main.rs"), rust)?;
+        return Ok(());
+    }
+
     let manifest = include_str!("../Cargo.toml").replace(
         "name = \"shipment\"",
         &format!("name = \"{GENERATED_BIN}\""),
