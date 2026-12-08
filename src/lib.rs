@@ -1,3 +1,5 @@
+pub mod host;
+
 use std::path::Path;
 
 use boa_engine::{JsResult, JsValue, Source, module::Module, script::Script};

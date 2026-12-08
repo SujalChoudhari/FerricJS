@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:serde_json", "dep:tempfile"]
+cli = ["dep:clap", "dep:serde", "dep:serde_json", "dep:tempfile"]
 
 [dependencies]
 boa_engine = "=0.22.0"
@@ -19,7 +19,9 @@ boa_ast = "=0.22.0"
 boa_interner = "=0.22.0"
 boa_parser = "=0.22.0"
 boa_runtime = "=0.22.0"
+csv = "=1.4.0"
 clap = { version = "4", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 

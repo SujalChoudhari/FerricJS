@@ -1,0 +1,14 @@
+{
+  "crates": {
+    "my_stats": {
+      "path": "my-stats",
+      "package": "my-stats",
+      "exports": {
+        "ratio": { "args": ["number", "number"], "returns": "number" },
+        "label": { "args": ["string", "boolean"], "returns": "string" },
+        "reverse": { "args": ["bytes"], "returns": "bytes" },
+        "positive": { "args": ["number"], "returns": "boolean" }
+      }
+    }
+  }
+}
