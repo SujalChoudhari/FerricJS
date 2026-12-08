@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/ferricjs-logo.png" alt="FerricJS" width="680" />
-</p>
-
 # FerricJS
 
 FerricJS is an early-stage project for turning JavaScript into native executables through Rust. Its command-line tool is called `shipment`.
