@@ -41,7 +41,7 @@ fn reports_parse_and_toolchain_errors_and_preserves_output() {
     fs::write(&input, "console.log('hello');").unwrap();
     let build = shipment()
         .env("CARGO", dir.path().join("missing-cargo"))
-        .arg("build")
+        .args(["build", "--embedded"])
         .arg(&input)
         .arg("-o")
         .arg(&app)
@@ -91,7 +91,7 @@ fn emitted_project_is_documented_and_preserves_existing_directory() {
     let output = dir.path().join("generated");
     let emit = || {
         shipment()
-            .args(["emit-rust", "examples/hello.js", "-o"])
+            .args(["emit-rust", "--embedded", "examples/hello.js", "-o"])
             .arg(&output)
             .output()
             .unwrap()
@@ -122,7 +122,7 @@ fn reports_missing_imports_and_emits_without_running_module_bodies() {
 
     let build = || {
         shipment()
-            .arg("build")
+            .args(["build", "--embedded"])
             .arg(&entry)
             .arg("-o")
             .arg(&output)
@@ -144,7 +144,7 @@ fn reports_missing_imports_and_emits_without_running_module_bodies() {
     )
     .unwrap();
     let emit = shipment()
-        .arg("emit-rust")
+        .args(["emit-rust", "--embedded"])
         .arg(&entry)
         .arg("-o")
         .arg(&output)
