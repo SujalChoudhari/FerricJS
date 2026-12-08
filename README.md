@@ -6,15 +6,22 @@
 
 FerricJS is an early-stage project for turning JavaScript into native executables through Rust. Its command-line tool is called `shipment`.
 
-The starter packages a classic script or local ES module graph into a native executable with the [Boa JavaScript engine](https://boajs.dev/) built in. You need Rust and Cargo to build it. The finished executable contains the script and runs without Node.js, Rust, or the original JavaScript file on a compatible system.
+By default, `shipment` compiles supported JavaScript to Rust and uses Cargo and `rustc` to produce a native executable. The direct binary runs without the original JavaScript files, a JavaScript engine, or the Rust toolchain. The optional `--embedded` mode packages JavaScript with the [Boa engine](https://boajs.dev/) for wider language coverage.
 
 ## Try it
 
 For the supported preview baseline, build on Ubuntu 24.04 x86-64 with Rust and Cargo 1.98.1 and a system C linker. The preview deployment check runs both executable types on a clean Ubuntu 24.04 x86-64 image with glibc 2.39. Build on the baseline if you plan to distribute there.
 
 ```sh
+cargo run --locked --bin shipment -- build examples/aot/numbers.js -o numeric-demo
+./numeric-demo
+```
+
+### Try the embedded compatibility mode
+
+```sh
 cargo run --locked --bin shipment -- check examples/hello.js
-cargo run --locked --bin shipment -- build examples/hello.js -o hello
+cargo run --locked --bin shipment -- build --embedded examples/hello.js -o hello
 ./hello
 ```
 
@@ -23,23 +30,23 @@ The example prints `Hello from JavaScript and Rust!`.
 To see the generated Rust project, use `emit-rust`. Cargo can build it independently.
 
 ```sh
-cargo run --locked --bin shipment -- emit-rust examples/hello.js -o generated-hello
+cargo run --locked --bin shipment -- emit-rust --embedded examples/hello.js -o generated-hello
 cd generated-hello
 cargo build --locked --no-default-features
 ./target/debug/ferricjs-program
 ```
 
-`shipment check` can also parse ES modules, which default to the module parse goal for `.mjs` files. Builds accept local module graphs with explicit relative import specifiers. The standalone runtime supports console output and Promise jobs. Browser APIs such as the DOM and Node.js APIs such as `require` are outside its scope.
+`shipment check` can also parse ES modules, which default to the module parse goal for `.mjs` files. Embedded builds accept local module graphs with explicit relative import specifiers. The standalone runtime supports console output and Promise jobs. Browser APIs such as the DOM and Node.js APIs such as `require` are outside its scope.
 
 ## Where it’s going
 
-The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS generates Rust functions directly for a small numeric subset. The embedded engine handles broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
+The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS generates Rust functions and control flow for a subset of classic JavaScript. The embedded engine handles broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
 
 ## Check compatibility and packaging
 
 Run `cargo test --locked` for CLI integration tests. After `cargo build --locked --bin shipment`, run `bash tests/reference.sh` with Node.js **24.21.0** to compare the syntax fixtures. Run `bash tests/packaging.sh` to compare the two build workflows offline using the Cargo cache from the initial build.
 
-The fixture set covers selected classic, strict, and module syntax cases, and uses [Test262's Annex B coverage](https://github.com/tc39/test262/tree/main/test/annexB) and [Boa's upstream compatibility results](https://github.com/boa-dev/boa#conformance) as references. Boa 0.22.0 rejects two cases that Node accepts in classic scripts, an unbraced function declaration inside a sloppy `if` and an HTML-like line comment. The comparison records that gap explicitly. Boa parse errors identify the engine and retain its location when available. Building a module entry validates and links its local imports before embedding the graph. It executes module bodies only when the executable runs.
+The fixture set covers selected classic, strict, and module syntax cases, and uses [Test262's Annex B coverage](https://github.com/tc39/test262/tree/main/test/annexB) and [Boa's upstream compatibility results](https://github.com/boa-dev/boa#conformance) as references. Boa 0.22.0 rejects two cases that Node accepts in classic scripts, an unbraced function declaration inside a sloppy `if` and an HTML-like line comment. The comparison records that gap explicitly. Boa parse errors identify the engine and retain its location when available. An embedded build of a module entry validates and links its local imports before embedding the graph. It executes module bodies only when the executable runs.
 
 For an upstream syntax fixture, set `TEST262_ROOT` to a Test262 checkout at revision `169bb1606b2fa39589677883e833eb5ebf210cd9` when running `tests/reference.sh`.
 
@@ -56,7 +63,7 @@ Run these commands from the repository root after building `shipment`.
 
 # This classic script builds, then fails when you run it.
 printf 'throw new Error("intentional failure");\n' > /tmp/ferricjs-runtime-example.js
-./target/debug/shipment build /tmp/ferricjs-runtime-example.js -o /tmp/ferricjs-runtime-example
+./target/debug/shipment build --embedded /tmp/ferricjs-runtime-example.js -o /tmp/ferricjs-runtime-example
 /tmp/ferricjs-runtime-example
 ```
 
@@ -65,7 +72,7 @@ The last command exits with status 1 and prints the original JavaScript path, er
 ## Build and embed ES modules
 
 ```sh
-cargo run --locked --bin shipment -- build examples/modules/main.mjs -o modules-demo
+cargo run --locked --bin shipment -- build --embedded examples/modules/main.mjs -o modules-demo
 ./modules-demo
 cargo run --locked --example embedded
 ```
@@ -85,9 +92,9 @@ cargo run --locked --bin shipment -- build examples/aot/numbers.js --aot-only -o
 
 The example logs `2`, `3`, `7`, `NaN`, `Infinity`, and `-0` on separate lines. It demonstrates left-to-right argument evaluation and Boolean short-circuiting. The skipped branch would have logged `9999`.
 
-The direct compiler accepts classic scripts in a small domain: Number constants, arithmetic with `+`, `-`, `*`, `/`, and `%`, numeric comparisons, Boolean `&&` and `||`, blocks, `if`, nonrecursive calls to earlier plain numeric function declarations, and one-argument numeric or Boolean `console.log`. Direct functions require a final numeric return. Bindings use a restricted, non-shadowing subset. Closures, objects, arrays, coercion, and ES modules run through Boa.
+The direct compiler supports a subset of classic scripts with non-shadowing `let` and `const` bindings, named functions and recursion, `while`, conditionals, numeric operations, truthiness and short-circuiting, UTF-16 strings, arrays, and plain objects with own data properties. Arrays support indexed reads and writes, `length`, `push`, and `pop`. Strings support indexed reads, `length`, `trim`, and `split` with a string separator. The direct runtime provides a standalone `readText()` host call that reads the first file argument or stdin when the argument is absent or is `-`.
 
-Both `build` and `emit-rust` print the execution path they selected. The direct artifact uses Rust and an ECMAScript number formatter. It has no Boa dependency. By default an eligible program compiles directly, and a valid program outside that subset uses Boa. `build --aot-only` reports the blocking construct and leaves any previous output intact.
+Both `build` and `emit-rust` print the execution path they selected. The direct artifact uses Rust and an ECMAScript number formatter. It has no Boa dependency. Both commands default to direct compilation. Unsupported syntax is diagnosed before publication, leaving any previous output intact. `build --aot-only` remains an explicit spelling of the default. Choose `--embedded` for features such as closures, ES modules, and the `ferric:` and `rust:` module APIs. The direct runtime uses shared handles to preserve array and object identity. Cycles are not reclaimed by the direct runtime yet, and object prototypes, accessors, and general coercion are outside the tested subset.
 
 For an embedded host, keep live Boa object handles in Rust while the host still needs them. Store captured JavaScript values in Boa's trace-aware callback captures. A host chooses the context, module loader, and job checkpoints. The heap fixtures verify that live handles and queued captures survive collection and that unreachable cycles are reclaimed.
 
@@ -108,7 +115,7 @@ The reference check uses Node 24.21.0. The deployment check uses Docker. It copi
 ## Build a standalone CSV tool
 
 ```sh
-cargo run --locked --bin shipment -- build examples/cli/summary.mjs -o csv-summary
+cargo run --locked --bin shipment -- build --embedded examples/cli/summary.mjs -o csv-summary
 ./csv-summary examples/cli/people.csv
 ./csv-summary < examples/cli/people.csv
 ```
@@ -127,7 +134,7 @@ Each module is imported explicitly in a standalone ES module. I/O and parsing fa
 
 ```sh
 cargo run --locked --bin shipment -- check examples/native/report.mjs
-cargo run --locked --bin shipment -- build examples/native/report.mjs -o native-report
+cargo run --locked --bin shipment -- build --embedded examples/native/report.mjs -o native-report
 ./native-report
 ```
 
@@ -137,7 +144,7 @@ Configure crates in `ferric.json` next to the entry module. Each `crates` key de
 
 The supported Rust function shape is a synchronous public function returning `Result<T, E>` where `E: Display`. The signature names `number`, `boolean`, `string`, and `bytes` correspond to Rust `f64`, `bool`, `String`, and `Vec<u8>`, and to JavaScript Number, Boolean, String, and `Uint8Array`. Argument count and types are checked without coercion. Strings cross as owned UTF-8 and reject unpaired surrogates. Byte arrays are copied in both directions, including only the visible bytes of a view. `Err` becomes a JavaScript exception.
 
-`shipment check` links the JavaScript module graph to validate imports and invokes Cargo check for configured native bindings. `shipment emit-rust` produces `ferric-native.d.ts`, which can be included in an editor's TypeScript project. These imports use the embedded Boa path.
+`shipment check` links the JavaScript module graph to validate imports and invokes Cargo check for configured native bindings. `shipment emit-rust --embedded` produces `ferric-native.d.ts`, which can be included in an editor's TypeScript project. These imports use the embedded Boa path.
 
 ## Embed a host without standalone capabilities
 
@@ -146,3 +153,26 @@ Run `cargo run --locked --example browser_embed` for a minimal browser-style hos
 A browser can use its own Boa module loader for URL resolution under its origin and network policies. Register host functions or modules for APIs such as timers and `fetch`. A host schedules timer callbacks and network completions on its own event loop and drives JavaScript jobs at its chosen checkpoints. Build tooling runs in `shipment`. A browser host can depend on the library with default features disabled.
 
 To exercise the new executables, build `shipment` once and run `bash tests/standalone-host.sh`. The test uses Cargo's local cache.
+
+## Solve and benchmark algorithm problems
+
+Build the command-line tool, then compile each example directly:
+
+```sh
+cargo build --locked --bin shipment
+cat examples/algorithms/burst-balloons.js examples/algorithms/burst-balloons-cli.js > /tmp/burst-balloons.js
+./target/debug/shipment build --release /tmp/burst-balloons.js -o /tmp/burst-balloons
+/tmp/burst-balloons examples/algorithms/balloons.txt
+./target/debug/shipment build --release examples/algorithms/shortest-route.js -o /tmp/shortest-route
+/tmp/shortest-route < examples/algorithms/routes.txt
+```
+
+The examples return **167** for LeetCode 312, Burst Balloons, and **605** for Advent of Code 2015 Day 9, Part 1. The first uses cubic interval DP. The second enumerates routes in factorial time by swapping each chosen city out of the available prefix and updating the distance as it recurses.
+
+Run the correctness checks, timing comparison, and optional clean Linux deployment check with Python 3, Node.js 24.21.0, and Docker:
+
+```sh
+python3 benchmarks/native_algorithms.py --deployment
+```
+
+See the [benchmark method and measurements](benchmarks/RESULTS.md).

@@ -12,7 +12,7 @@ trap cleanup EXIT
 export CARGO_TARGET_DIR=$(dirname "$shipment")/..
 
 "$shipment" build examples/aot/numbers.js --aot-only -o "$scratch/direct"
-"$shipment" build examples/modules/main.mjs -o "$scratch/runtime"
+"$shipment" build --embedded examples/modules/main.mjs -o "$scratch/runtime"
 container=$(docker create --network none ubuntu:24.04 /bin/sh -eu -c '
     for tool in node rustc cargo; do
         if command -v "$tool"; then exit 1; fi

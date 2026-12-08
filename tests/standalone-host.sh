@@ -7,7 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 export CARGO_TARGET_DIR=$(dirname "$shipment")/..
 export CARGO_NET_OFFLINE=true
 
-"$shipment" build examples/cli/summary.mjs -o "$scratch/csv-summary"
+"$shipment" build --embedded examples/cli/summary.mjs -o "$scratch/csv-summary"
 expected='{"columns":["name","age"],"rows":2}'
 [[ $("$scratch/csv-summary" examples/cli/people.csv) == "$expected" ]]
 [[ $(cat examples/cli/people.csv | "$scratch/csv-summary") == "$expected" ]]
@@ -38,7 +38,7 @@ if (readText(file) !== "FerricJS ✓") throw new Error("round-trip failed");
 exit(7);
 throw new Error("exit returned");
 JS
-"$shipment" build "$scratch/io.mjs" -o "$scratch/io"
+"$shipment" build --embedded "$scratch/io.mjs" -o "$scratch/io"
 status=0
 "$scratch/io" "$scratch/written.txt" || status=$?
 [[ $status == 7 ]]
@@ -46,12 +46,12 @@ status=0
 
 cp -r examples/native "$scratch/native"
 "$shipment" check "$scratch/native/report.mjs"
-"$shipment" emit-rust "$scratch/native/report.mjs" -o "$scratch/emitted"
+"$shipment" emit-rust --embedded "$scratch/native/report.mjs" -o "$scratch/emitted"
 grep -F 'export function reverse(arg1: Uint8Array): Uint8Array;' "$scratch/emitted/ferric-native.d.ts"
-"$shipment" build "$scratch/native/report.mjs" -o "$scratch/stats"
+"$shipment" build --embedded "$scratch/native/report.mjs" -o "$scratch/stats"
 
 printf 'import { ratio } from "rust:my_stats"; ratio("x", 1);\n' > "$scratch/native/type.mjs"
-"$shipment" build "$scratch/native/type.mjs" -o "$scratch/type-error"
+"$shipment" build --embedded "$scratch/native/type.mjs" -o "$scratch/type-error"
 if "$scratch/type-error" >"$scratch/output" 2>"$scratch/error"; then
     echo "accepted the wrong native argument type" >&2
     exit 1

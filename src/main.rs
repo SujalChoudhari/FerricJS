@@ -1,4 +1,5 @@
 mod aot;
+mod dynamic_aot;
 mod native_config;
 mod packaging;
 
@@ -32,18 +33,27 @@ enum Command {
         #[arg(long, value_enum)]
         source_type: Option<ParseGoal>,
     },
-    /// Generate a Cargo project that embeds a JavaScript entry.
+    /// Generate a Cargo project from a JavaScript entry.
     EmitRust {
         input: PathBuf,
+        /// Opt into packaging JavaScript with Boa.
+        #[arg(long)]
+        embedded: bool,
         #[arg(short, long)]
         output: PathBuf,
     },
     /// Build a native executable from a JavaScript entry.
     Build {
         input: PathBuf,
-        /// Require direct JavaScript-to-Rust compilation.
-        #[arg(long)]
+        /// Require direct JavaScript-to-Rust compilation (the default).
+        #[arg(long, conflicts_with = "embedded")]
         aot_only: bool,
+        /// Opt into packaging JavaScript with Boa.
+        #[arg(long)]
+        embedded: bool,
+        /// Build an optimized executable.
+        #[arg(long)]
+        release: bool,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -111,8 +121,12 @@ fn run(command: Command) -> Result<()> {
                 }
             }
         }
-        Command::EmitRust { input, output } => {
-            let program = read_program(&input, false)?;
+        Command::EmitRust {
+            input,
+            output,
+            embedded,
+        } => {
+            let program = read_program(&input, embedded)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -130,16 +144,18 @@ fn run(command: Command) -> Result<()> {
         Command::Build {
             input,
             output,
-            aot_only,
+            aot_only: _,
+            embedded,
+            release,
         } => {
             validate_executable_destination(&input, &output)?;
-            let program = read_program(&input, aot_only)?;
+            let program = read_program(&input, embedded)?;
             for (module, _) in &program.modules {
                 validate_executable_destination(module, &output)?;
             }
             let workspace = tempfile::tempdir()?;
             write_project(workspace.path(), &program)?;
-            let executable = compile(workspace.path())?;
+            let executable = compile(workspace.path(), release)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let staged_executable = staging.path().join("program");
             fs::copy(executable, &staged_executable)?;
@@ -170,20 +186,25 @@ impl Program {
     }
 }
 
-fn read_program(input: &Path, aot_only: bool) -> Result<Program> {
+fn read_program(input: &Path, embedded: bool) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
-    let direct = match source_type {
-        SourceType::Script => aot::lower(&source),
-        SourceType::Module => Err("ES modules require the embedded runtime".into()),
-    };
-    if aot_only && let Err(reason) = &direct {
-        return Err(format!(
-            "{}: direct compilation unavailable: {reason}",
-            input.display()
+    let direct_rust = if embedded {
+        None
+    } else {
+        Some(
+            match source_type {
+                SourceType::Script => aot::lower(&source).or_else(|_| dynamic_aot::lower(&source)),
+                SourceType::Module => Err("ES modules require --embedded in this release".into()),
+            }
+            .map_err(|reason| {
+                format!(
+                    "{}: direct compilation unavailable: {reason}",
+                    input.display()
+                )
+            })?,
         )
-        .into());
-    }
+    };
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
@@ -203,7 +224,7 @@ fn read_program(input: &Path, aot_only: bool) -> Result<Program> {
         entry,
         source,
         modules,
-        direct_rust: direct.ok(),
+        direct_rust,
         config,
     })
 }
@@ -267,6 +288,10 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             include_str!("../templates/aot/README.md"),
         )?;
         fs::write(src.join("main.rs"), rust)?;
+        fs::write(
+            src.join("runtime.rs"),
+            include_str!("../templates/aot/runtime.rs"),
+        )?;
         return Ok(());
     }
 
@@ -324,15 +349,19 @@ fn cargo_command() -> Process {
     Process::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-fn compile(directory: &Path) -> Result<PathBuf> {
+fn compile(directory: &Path, release: bool) -> Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Process::new(&cargo)
-        .args([
-            "build",
-            "--locked",
-            "--no-default-features",
-            "--message-format=json-render-diagnostics",
-        ])
+    let mut command = Process::new(&cargo);
+    command.args([
+        "build",
+        "--locked",
+        "--no-default-features",
+        "--message-format=json-render-diagnostics",
+    ]);
+    if release {
+        command.arg("--release");
+    }
+    let output = command
         .current_dir(directory)
         .stderr(Stdio::inherit())
         .output()
