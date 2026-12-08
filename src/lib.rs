@@ -33,3 +33,37 @@ pub fn check(source: &str, path: &Path, source_type: SourceType) -> JsResult<()>
 pub fn evaluate_script(context: &mut Context, source: &str, path: &Path) -> JsResult<JsValue> {
     context.eval(Source::from_bytes(source).with_path(path))
 }
+
+/// Register a native host function on a caller-owned context.
+pub fn register_callback(
+    context: &mut Context,
+    name: boa_engine::JsString,
+    length: usize,
+    function: boa_engine::NativeFunction,
+) -> JsResult<()> {
+    context.register_global_builtin_callable(name, length, function)
+}
+
+/// Start module evaluation using the caller's configured module loader.
+///
+/// The caller controls Promise job execution and observes the returned Promise.
+pub fn evaluate_module(
+    context: &mut Context,
+    source: &str,
+    path: &Path,
+) -> JsResult<boa_engine::object::builtins::JsPromise> {
+    let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
+    Ok(evaluate_loaded_module(context, &module))
+}
+
+pub fn run_jobs(context: &mut Context) -> JsResult<()> {
+    context.run_jobs()
+}
+
+/// Evaluate a module already registered with the host's loader.
+pub fn evaluate_loaded_module(
+    context: &mut Context,
+    module: &Module,
+) -> boa_engine::object::builtins::JsPromise {
+    module.load_link_evaluate(context)
+}

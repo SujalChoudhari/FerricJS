@@ -25,3 +25,25 @@ status=0
 "$scratch/error-app" 2>"$scratch/diagnostic" || status=$?
 [[ $status == 1 ]]
 grep -F 'runtime-error.js: uncaught JavaScript error: Error: intentional failure' "$scratch/diagnostic"
+
+cp -r examples/modules "$scratch/modules"
+"$shipment" build "$scratch/modules/main.mjs" -o "$scratch/modules-app"
+rm -r "$scratch/modules"
+"$scratch/modules-app" >"$scratch/module-out" 2>"$scratch/module-err"
+printf 'counter initialized\nlive binding: 2\npromise: 2\n' > "$scratch/expected-out"
+printf 'diagnostic: example\n' > "$scratch/expected-err"
+cmp "$scratch/expected-out" "$scratch/module-out"
+cmp "$scratch/expected-err" "$scratch/module-err"
+printf 'await Promise.reject(new Error("entry rejected"));\n' > "$scratch/rejected.mjs"
+"$shipment" build "$scratch/rejected.mjs" -o "$scratch/rejected-app"
+status=0
+"$scratch/rejected-app" 2>"$scratch/rejected-err" || status=$?
+[[ $status == 1 ]]
+grep -F 'entry rejected' "$scratch/rejected-err"
+printf 'export const value = 1;\n' > "$scratch/outside.mjs"
+printf 'await import("./outside.mjs");\n' > "$scratch/dynamic.mjs"
+"$shipment" build "$scratch/dynamic.mjs" -o "$scratch/dynamic-app"
+status=0
+"$scratch/dynamic-app" 2>"$scratch/dynamic-err" || status=$?
+[[ $status == 1 ]]
+grep -F 'Module could not be found' "$scratch/dynamic-err"
