@@ -1,4 +1,5 @@
 mod aot;
+mod aot_inference;
 mod dynamic_aot;
 mod native_config;
 mod packaging;
@@ -39,6 +40,9 @@ enum Command {
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
+        /// Disable inference-based native specialization.
+        #[arg(long, conflicts_with = "embedded")]
+        no_type_specialization: bool,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -51,6 +55,9 @@ enum Command {
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
+        /// Disable inference-based native specialization.
+        #[arg(long, conflicts_with = "embedded")]
+        no_type_specialization: bool,
         /// Build an optimized executable.
         #[arg(long)]
         release: bool,
@@ -125,8 +132,9 @@ fn run(command: Command) -> Result<()> {
             input,
             output,
             embedded,
+            no_type_specialization,
         } => {
-            let program = read_program(&input, embedded)?;
+            let program = read_program(&input, embedded, !no_type_specialization)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -147,9 +155,10 @@ fn run(command: Command) -> Result<()> {
             aot_only: _,
             embedded,
             release,
+            no_type_specialization,
         } => {
             validate_executable_destination(&input, &output)?;
-            let program = read_program(&input, embedded)?;
+            let program = read_program(&input, embedded, !no_type_specialization)?;
             for (module, _) in &program.modules {
                 validate_executable_destination(module, &output)?;
             }
@@ -186,7 +195,7 @@ impl Program {
     }
 }
 
-fn read_program(input: &Path, embedded: bool) -> Result<Program> {
+fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
     let direct_rust = if embedded {
@@ -194,7 +203,10 @@ fn read_program(input: &Path, embedded: bool) -> Result<Program> {
     } else {
         Some(
             match source_type {
-                SourceType::Script => aot::lower(&source).or_else(|_| dynamic_aot::lower(&source)),
+                SourceType::Script if specialize => {
+                    aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
+                }
+                SourceType::Script => dynamic_aot::lower(&source, false),
                 SourceType::Module => Err("ES modules require --embedded in this release".into()),
             }
             .map_err(|reason| {

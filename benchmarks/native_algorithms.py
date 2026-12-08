@@ -108,6 +108,7 @@ def main():
     parser.add_argument("--shipment", type=Path, default=ROOT / "target/debug/shipment")
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--no-type-specialization", action="store_true")
     parser.add_argument("--deployment", action="store_true")
     options = parser.parse_args()
     if options.repetitions < 1:
@@ -116,6 +117,7 @@ def main():
     os.environ.setdefault("CARGO_TARGET_DIR", str(shipment.parent.parent))
     if run(["node", "--version"]) != "v24.21.0":
         parser.error("the reference commands require Node.js v24.21.0")
+    inference_options = ["--no-type-specialization"] if options.no_type_specialization else []
     with tempfile.TemporaryDirectory(prefix="ferricjs-bench-") as temporary:
         directory = Path(temporary)
         merged = directory / "burst-balloons.js"
@@ -127,11 +129,11 @@ def main():
         for name, source in sources.items():
             executable = directory / name
             project = directory / f"{name}-rust"
-            run([shipment, "emit-rust", source, "-o", project])
+            run([shipment, "emit-rust", *inference_options, source, "-o", project])
             tree = run(["cargo", "tree", "--locked", "--manifest-path", project / "Cargo.toml"])
             if "boa" in tree.lower():
                 raise RuntimeError(f"{name}: the emitted project depends on Boa")
-            log, duration = timed([shipment, "build", "--release", source, "-o", executable])
+            log, duration = timed([shipment, "build", "--release", *inference_options, source, "-o", executable])
             if "direct Rust compilation" not in log:
                 raise RuntimeError(f"{name}: the compiler selected the wrong execution path")
             builds[name] = duration
@@ -152,7 +154,8 @@ def main():
         )
         print(f"OS: {run(['uname', '-srmo'])}; CPU: {cpu}; libc: {run(['getconf', 'GNU_LIBC_VERSION'])}")
         print(f"Toolchains: {run(['rustc', '--version'])}; {run(['cargo', '--version'])}; Node {run(['node', '--version'])}")
-        print("Build profile: Cargo --release. Build time includes shipment and Cargo with the current cache.")
+        mode = "disabled" if options.no_type_specialization else "enabled"
+        print(f"Build profile: Cargo --release. Type specialization: {mode}. Build time includes shipment and Cargo with the current cache.")
         for name, duration in builds.items():
             print(f"Build {name}: {duration:.2f} ms")
         print(f"Median of {options.repetitions} executions, including startup, stdin parsing, and output.")

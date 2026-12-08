@@ -1,3 +1,5 @@
+use crate::aot_inference::{self, Fact, Facts, Signatures};
+
 use std::{collections::HashMap, fmt::Write};
 
 use boa_ast::{
@@ -22,7 +24,7 @@ use boa_parser::{Parser, Source};
 type Result<T> = std::result::Result<T, String>;
 type Locals = HashMap<Sym, bool>;
 
-pub fn lower(source: &str) -> Result<String> {
+pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
@@ -31,6 +33,10 @@ pub fn lower(source: &str) -> Result<String> {
     let mut compiler = Compiler {
         interner,
         functions: HashMap::new(),
+        facts: Facts::default(),
+        signatures: Signatures::default(),
+        returns_number: false,
+        specialize,
     };
     for item in items {
         if let Some(function) = function(item) {
@@ -46,6 +52,10 @@ pub fn lower(source: &str) -> Result<String> {
         }
     }
 
+    if specialize {
+        let functions = items.iter().filter_map(function).collect::<Vec<_>>();
+        compiler.signatures = aot_inference::signatures(items, &functions);
+    }
     let mut out = String::from(
         "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n",
     );
@@ -54,6 +64,11 @@ pub fn lower(source: &str) -> Result<String> {
             compiler.function(function, &mut out)?;
         }
     }
+    compiler.facts = if specialize {
+        Facts::infer(items, std::iter::empty(), &compiler.signatures)
+    } else {
+        Facts::default()
+    };
     out.push_str("fn run() -> JsResult<Value> {\n");
     let mut locals = Locals::new();
     for item in items {
@@ -79,6 +94,10 @@ fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
 struct Compiler {
     interner: Interner,
     functions: HashMap<Sym, usize>,
+    facts: Facts,
+    specialize: bool,
+    signatures: Signatures,
+    returns_number: bool,
 }
 
 impl Compiler {
@@ -103,9 +122,9 @@ impl Compiler {
         Ok(())
     }
 
-    fn function(&self, function: &FunctionDeclaration, out: &mut String) -> Result<()> {
+    fn function(&mut self, function: &FunctionDeclaration, out: &mut String) -> Result<()> {
         let mut locals = Locals::new();
-        let mut args = Vec::new();
+        let mut parameters = Vec::new();
         for parameter in function.parameters().as_ref() {
             if parameter.init().is_some() || parameter.is_rest_param() {
                 return Err("default and rest parameters are outside the native subset".into());
@@ -114,19 +133,63 @@ impl Compiler {
                 return Err("destructured parameters are outside the native subset".into());
             };
             self.binding(&mut locals, name.sym(), true)?;
-            args.push(format!("mut v{}: Value", name.sym().get()));
+            parameters.push(name.sym());
         }
+        let symbol = function.name().sym();
+        let signature = self.signatures.get(&symbol);
+        let parameter_facts = parameters
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    *name,
+                    signature.map_or(Fact::Generic, |signature| signature.parameters[index]),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.returns_number = signature.is_some_and(|signature| signature.returns == Fact::Number);
+        self.facts = if self.specialize {
+            Facts::infer(
+                function.body().statements(),
+                parameter_facts.iter().copied(),
+                &self.signatures,
+            )
+        } else {
+            Facts::default()
+        };
+        let mut setup = String::new();
+        let args = parameter_facts
+            .iter()
+            .map(|(sym, fact)| {
+                let name = sym.get();
+                if *fact == Fact::Number {
+                    if self.facts.binding(*sym) == Fact::Number {
+                        format!("mut v{name}: f64")
+                    } else {
+                        writeln!(setup, "let mut v{name} = Value::Number(p{name});").unwrap();
+                        format!("p{name}: f64")
+                    }
+                } else {
+                    format!("mut v{name}: Value")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let return_type = if self.returns_number { "f64" } else { "Value" };
         writeln!(
             out,
-            "fn f{}({}) -> JsResult<Value> {{",
-            function.name().sym().get(),
-            args.join(", ")
+            "fn f{}({args}) -> JsResult<{return_type}> {{",
+            symbol.get()
         )
         .unwrap();
+        out.push_str(&setup);
         for item in function.body().statements() {
             self.item(item, &mut locals, true, out)?;
         }
-        out.push_str("Ok(Value::Undefined)\n}\n");
+        if !self.returns_number {
+            out.push_str("Ok(Value::Undefined)\n");
+        }
+        out.push_str("}\n");
         Ok(())
     }
 
@@ -157,14 +220,23 @@ impl Compiler {
                     let Binding::Identifier(name) = variable.binding() else {
                         return Err("destructuring is outside the native subset".into());
                     };
-                    let init = variable
-                        .init()
-                        .map(|expr| self.expression(expr, locals))
-                        .transpose()?
-                        .unwrap_or_else(|| "Value::Undefined".into());
-                    self.binding(locals, name.sym(), mutable)?;
+                    let sym = name.sym();
                     let modifier = if mutable { "mut " } else { "" };
-                    writeln!(out, "let {modifier}v{} = {init};", name.sym().get()).unwrap();
+                    if self.facts.binding(sym) == Fact::Number {
+                        let init = variable
+                            .init()
+                            .ok_or("numeric binding needs an initializer")?;
+                        let rhs = self.number_expression(init, locals)?;
+                        writeln!(out, "let {modifier}v{}: f64 = {rhs};", sym.get()).unwrap();
+                    } else {
+                        let init = variable
+                            .init()
+                            .map(|expr| self.expression(expr, locals))
+                            .transpose()?
+                            .unwrap_or_else(|| "Value::Undefined".into());
+                        writeln!(out, "let {modifier}v{} = {init};", sym.get()).unwrap();
+                    }
+                    self.binding(locals, sym, mutable)?;
                 }
                 Ok(())
             }
@@ -216,6 +288,16 @@ impl Compiler {
                 out.push_str("}\n");
             }
             Statement::Return(return_) if in_function => {
+                if self.returns_number {
+                    let value = return_.target().ok_or("numeric return requires a value")?;
+                    writeln!(
+                        out,
+                        "return Ok({});",
+                        self.number_expression(value, locals)?
+                    )
+                    .unwrap();
+                    return Ok(());
+                }
                 let value = return_
                     .target()
                     .map(|expr| self.expression(expr, locals))
@@ -251,6 +333,88 @@ impl Compiler {
         Ok((target, key))
     }
 
+    fn named_call(
+        &self,
+        call: &boa_ast::expression::Call,
+        locals: &Locals,
+    ) -> Result<Option<(String, bool)>> {
+        let Expression::Identifier(name) = call.function() else {
+            return Ok(None);
+        };
+        let symbol = name.sym();
+        let Some(&arity) = self.functions.get(&symbol) else {
+            return Ok(None);
+        };
+        let signature = self.signatures.get(&symbol);
+        let mut code = String::from("{");
+        for (index, arg) in call.args().iter().enumerate() {
+            let typed = signature
+                .is_some_and(|signature| signature.parameters.get(index) == Some(&Fact::Number));
+            let arg = if typed {
+                self.number_expression(arg, locals)?
+            } else {
+                self.expression(arg, locals)?
+            };
+            write!(code, "let _arg{index} = {arg};").unwrap();
+        }
+        let arguments = (0..arity)
+            .map(|index| {
+                if index < call.args().len() {
+                    format!("_arg{index}")
+                } else {
+                    "Value::Undefined".into()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(code, "f{}({arguments})? }}", symbol.get()).unwrap();
+        Ok(Some((
+            code,
+            signature.is_some_and(|signature| signature.returns == Fact::Number),
+        )))
+    }
+
+    fn number_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        match expr {
+            Expression::Identifier(name)
+                if locals.contains_key(&name.sym())
+                    && self.facts.binding(name.sym()) == Fact::Number =>
+            {
+                return Ok(format!("v{}", name.sym().get()));
+            }
+            Expression::Call(call) if self.facts.expression(expr) == Fact::Number => {
+                if let Some((generated, true)) = self.named_call(call, locals)? {
+                    return Ok(generated);
+                }
+            }
+            Expression::Literal(literal) => {
+                let value = match literal.kind() {
+                    LiteralKind::Int(value) => Some(f64::from(*value)),
+                    LiteralKind::Num(value) => Some(*value),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    return Ok(format!("f64::from_bits({})", value.to_bits()));
+                }
+            }
+            Expression::Parenthesized(inner) => {
+                return self.number_expression(inner.expression(), locals);
+            }
+            Expression::Binary(binary)
+                if let BinaryOp::Arithmetic(operation) = binary.op()
+                    && let Some(operator) = arithmetic(operation)
+                    && self.facts.expression(binary.lhs()) == Fact::Number
+                    && self.facts.expression(binary.rhs()) == Fact::Number =>
+            {
+                let left = self.number_expression(binary.lhs(), locals)?;
+                let right = self.number_expression(binary.rhs(), locals)?;
+                return Ok(format!("({left} {operator} {right})"));
+            }
+            _ => {}
+        }
+        Ok(format!("({}).number()?", self.expression(expr, locals)?))
+    }
+
     fn expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         let unsupported = || at(expr, "expression is outside the native subset");
         Ok(match expr {
@@ -265,7 +429,11 @@ impl Compiler {
             Expression::Identifier(name) => {
                 let symbol = name.sym();
                 if locals.contains_key(&symbol) {
-                    format!("v{}.clone()", symbol.get())
+                    if self.facts.binding(symbol) == Fact::Number {
+                        format!("Value::Number(v{})", symbol.get())
+                    } else {
+                        format!("v{}.clone()", symbol.get())
+                    }
                 } else {
                     match self.name(symbol) {
                         Some("undefined") => "Value::Undefined".into(),
@@ -315,8 +483,16 @@ impl Compiler {
                 let value = self.expression(assign.rhs(), locals)?;
                 match assign.lhs() {
                     AssignTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
-                        let name = name.sym().get();
-                        format!("{{ let value = {value}; v{name} = value.clone(); value }}")
+                        let sym = name.sym();
+                        let name = sym.get();
+                        if self.facts.binding(sym) == Fact::Number {
+                            let rhs = self.number_expression(assign.rhs(), locals)?;
+                            format!(
+                                "{{ let value = {rhs}; v{name} = value; Value::Number(value) }}"
+                            )
+                        } else {
+                            format!("{{ let value = {value}; v{name} = value.clone(); value }}")
+                        }
                     }
                     AssignTarget::Access(property) => {
                         let (target, key) = self.property(property, locals)?;
@@ -340,11 +516,37 @@ impl Compiler {
                 }
             }
             Expression::Binary(binary) => {
+                if self.specialize
+                    && self.facts.expression(binary.lhs()) == Fact::Number
+                    && self.facts.expression(binary.rhs()) == Fact::Number
+                {
+                    let operator = match binary.op() {
+                        BinaryOp::Arithmetic(operation) => {
+                            arithmetic(operation).map(|op| (op, "Number"))
+                        }
+                        BinaryOp::Relational(operation) => {
+                            numeric_comparison(operation).map(|op| (op, "Bool"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((operator, result)) = operator {
+                        let left = self.number_expression(binary.lhs(), locals)?;
+                        let right = self.number_expression(binary.rhs(), locals)?;
+                        return Ok(format!("Value::{result}({left} {operator} {right})"));
+                    }
+                }
                 let left = self.expression(binary.lhs(), locals)?;
                 let right = self.expression(binary.rhs(), locals)?;
                 binary_code(binary.op(), &left, &right).ok_or_else(unsupported)?
             }
             Expression::Call(call) => {
+                if let Some((generated, returns_number)) = self.named_call(call, locals)? {
+                    return Ok(if returns_number {
+                        format!("Value::Number({generated})")
+                    } else {
+                        generated
+                    });
+                }
                 let args = call
                     .args()
                     .iter()
@@ -352,29 +554,9 @@ impl Compiler {
                     .collect::<Result<Vec<_>>>()?;
                 match call.function() {
                     Expression::Identifier(name) => {
-                        let symbol = name.sym();
-                        match (self.name(symbol), args.as_slice()) {
+                        match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
                             (Some("Number"), [arg]) => format!("Value::Number(({arg}).number()?)"),
-                            _ if self.functions.contains_key(&symbol) => {
-                                let arity = self.functions[&symbol];
-                                let mut call = String::from("{");
-                                for (index, arg) in args.iter().enumerate() {
-                                    write!(call, "let _arg{index} = {arg};").unwrap();
-                                }
-                                let args = (0..arity)
-                                    .map(|index| {
-                                        if index < args.len() {
-                                            format!("_arg{index}")
-                                        } else {
-                                            "Value::Undefined".into()
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                write!(call, "f{}({args})? }}", symbol.get()).unwrap();
-                                call
-                            }
                             _ => {
                                 return Err(at(
                                     expr,
@@ -452,6 +634,29 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         BinaryOp::Logical(LogicalOp::Or) => {
             format!("{{ let left = {left}; if left.truthy() {{ left }} else {{ {right} }} }}")
         }
+        _ => return None,
+    })
+}
+
+fn arithmetic(op: ArithmeticOp) -> Option<&'static str> {
+    Some(match op {
+        ArithmeticOp::Add => "+",
+        ArithmeticOp::Sub => "-",
+        ArithmeticOp::Mul => "*",
+        ArithmeticOp::Div => "/",
+        ArithmeticOp::Mod => "%",
+        _ => return None,
+    })
+}
+
+fn numeric_comparison(op: RelationalOp) -> Option<&'static str> {
+    Some(match op {
+        RelationalOp::StrictEqual => "==",
+        RelationalOp::StrictNotEqual => "!=",
+        RelationalOp::LessThan => "<",
+        RelationalOp::LessThanOrEqual => "<=",
+        RelationalOp::GreaterThan => ">",
+        RelationalOp::GreaterThanOrEqual => ">=",
         _ => return None,
     })
 }

@@ -176,3 +176,9 @@ python3 benchmarks/native_algorithms.py --deployment
 ```
 
 See the [benchmark method and measurements](benchmarks/RESULTS.md).
+
+### Inspect generated Rust and type specialization
+
+`shipment emit-rust input.js -o generated` runs the Boa frontend and FerricJS lowering, then writes a Cargo project. See `generated/src/main.rs` for the translated application and build it with `cargo build --locked --manifest-path generated/Cargo.toml`.
+
+The first inference pass specializes proven numeric locals and consistent named-function signatures. It joins facts across assignments and calls, including recursion. Mixed types still use the general native value representation. Pass `--no-type-specialization` to `emit-rust` or `build` to inspect or run the general lowering directly. The same option is available on `benchmarks/native_algorithms.py`.
