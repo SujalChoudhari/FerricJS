@@ -1,0 +1,21 @@
+[package]
+name = "ferricjs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "JavaScript to native executables through Rust"
+
+[[bin]]
+name = "shipment"
+path = "src/main.rs"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:serde_json", "dep:tempfile"]
+
+[dependencies]
+boa_engine = "=0.22.0"
+boa_runtime = "=0.22.0"
+clap = { version = "4", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
