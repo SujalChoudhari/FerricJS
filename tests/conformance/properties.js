@@ -1,0 +1,27 @@
+const object = {};
+object.z = 1;
+object["10"] = 2;
+object["2"] = 3;
+object["01"] = 4;
+object["4294967295"] = 5;
+object.a = 6;
+object.z = 7;
+const alias = object;
+alias["0"] = 8;
+console.log(Object.keys(object).join(","));
+console.log(alias.z);
+
+const sparse = [, undefined, , 9];
+console.log(sparse.length);
+console.log(sparse[0] === undefined);
+console.log(Object.keys(sparse).join(","));
+console.log(sparse.includes(undefined));
+console.log(sparse.indexOf(undefined));
+console.log(sparse.slice(0, 3).join(":"));
+console.log(Object.keys(sparse.slice(0, 3)).join(","));
+sparse[6] = 7;
+console.log(Object.keys(sparse).join(","));
+console.log(Object.keys(new Array(3)).length);
+console.log(new Array(1).includes(undefined));
+console.log(new Array(1).indexOf(undefined));
+console.log(new Array(1).pop() === undefined);
