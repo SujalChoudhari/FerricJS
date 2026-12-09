@@ -1,0 +1,80 @@
+# Direct ECMAScript conformance
+
+Build `shipment` and prepare a clean checkout at the pinned Test262 revision. The
+runner needs Python 3.10 or later and PyYAML. The generated binaries target the
+local Linux host. The focused differential tests use Node.js v24.21.0.
+
+```sh
+cargo build --locked --bin shipment
+python3 -m venv /tmp/ferricjs-conformance-venv
+/tmp/ferricjs-conformance-venv/bin/pip install PyYAML
+git init /tmp/ferricjs-test262
+git -C /tmp/ferricjs-test262 fetch --depth=1 https://github.com/tc39/test262.git d13898713a32f2078d86b3248e03c3dd5bd8fbcd
+git -C /tmp/ferricjs-test262 checkout --detach FETCH_HEAD
+```
+
+Run the complete inventory and write the detailed report. This can take several
+minutes and produce a report of tens of megabytes. The runner validates the
+revision and refuses modified tests and harness files.
+
+```sh
+/tmp/ferricjs-conformance-venv/bin/python tests/conformance/test262.py \
+  /tmp/ferricjs-test262 --jobs 8 --json /tmp/ferricjs-test262-report.json
+```
+
+## What the report measures
+
+- A case variant is a file and parse mode. The default selects the pinned suite's
+  language, built-ins, Annex B, Intl, staging, and harness test trees. Strict,
+  sloppy, raw, and module variants follow the test metadata, and fixtures are
+  omitted as cases. Test262 can include features from ongoing standards work.
+- Parse-negative cases pass only when the native build frontend returns the
+  expected error type during parsing. Those passes are reported separately
+  from successful execution of a direct native binary.
+- Raw cases that can run without a Test262 host build with `--aot-only`.
+  The runner verifies the execution path and runs the artifact with an empty
+  `PATH`. It distinguishes unsupported lowering, unexpected parse or runtime
+  results, timeouts, and failures of the build infrastructure.
+- Cases that require evaluation of the Test262 harness in the same realm,
+  native module linking, typed runtime errors, or a host for async jobs are
+  reported as **unsupported** until those capabilities exist. Their metadata is
+  retained in the detailed result. The runner never substitutes Boa
+  execution for a native case.
+- Native closures and lexical environments, ES module evaluation, and the
+  general prototype and accessor semantics are implementation gaps tracked
+  in [#26](https://github.com/SujalChoudhari/FerricJS/issues/26). DOM and Node
+  APIs belong to separate host compatibility targets.
+- The **core** denominator includes all selected `language` and `built-ins`
+  variants, including known runtime-source groups that are deferred. The
+  **AOT profile** omits those deferred groups. Annex B, Intl, staging, and
+  harness self-tests are inventoried as skipped and sit outside both scores.
+  The per-feature counters overlap because cases can carry multiple tags.
+  These scores describe the selected pinned test variants. The first baseline
+  is dominated by negative parser tests and measures limited runtime coverage.
+
+## Regression checks
+
+For a quick Test262 regression check, use the checked-in list of passing
+hashbang cases. With `--baseline`, losing a previously passing variant fails
+the command. The baseline's revision and selection must match. A full report
+produced with `--json` can also serve as a baseline. Existing language failures
+are reported without failing the run unless a baseline pass is lost.
+Infrastructure errors and timeouts always fail the run.
+
+```sh
+/tmp/ferricjs-conformance-venv/bin/python tests/conformance/test262.py \
+  /tmp/ferricjs-test262 --match 'language/comments/hashbang/*' \
+  --baseline tests/conformance/hashbang-baseline.json
+/tmp/ferricjs-conformance-venv/bin/python -m unittest discover -s tests/conformance
+bash tests/direct-conformance.sh
+bash tests/preview.sh
+```
+
+The Node comparison checks evaluation order, coercion, signed zero, infinities,
+NaN, uncaught primitive throws, and mutation through array and object aliases
+in both compiler modes. It checks that invalid and unsupported JavaScript
+preserve the existing executable and that the generated project has no Boa
+dependency. The deployment check runs the generated binary offline on clean
+Ubuntu 24.04 without Node, Rust, Cargo, or the JavaScript source.
+
+The recorded full inventory is in [baseline.md](baseline.md).

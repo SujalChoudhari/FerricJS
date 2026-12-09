@@ -87,6 +87,7 @@ struct Writes<'a> {
     reassigned: BTreeSet<Sym>,
     mutated_arrays: BTreeSet<Sym>,
     escaped_arrays: BTreeSet<Sym>,
+    aliased_bindings: BTreeSet<Sym>,
     array_method_calls: BTreeMap<Sym, Vec<Sym>>,
     element_writes: BTreeMap<Sym, Vec<&'a Expression>>,
     element_eq_idents: BTreeMap<Sym, Vec<Sym>>,
@@ -143,6 +144,12 @@ impl<'a> Visitor<'a> for Writes<'a> {
                 .entry(name.sym())
                 .or_default()
                 .push(variable.init());
+            if let Some(init) = variable.init()
+                && let Expression::Identifier(source) = unwrap_parens(init)
+            {
+                // Either binding can change elements observed through the other.
+                self.aliased_bindings.extend([name.sym(), source.sym()]);
+            }
             if let Some(init) = variable.init()
                 && let Expression::Conditional(cond) = unwrap_parens(init)
                 && let Expression::Identifier(a) = unwrap_parens(cond.if_true())
@@ -886,6 +893,9 @@ impl Facts {
         if !base.is_array() {
             return base;
         }
+        if writes.aliased_bindings.contains(&sym) {
+            return Fact::Array;
+        }
         // Check if passed to any callee parameter that widened or is not yet proven NumberArray/NumberMatrix.
         for (target, args) in &writes.calls {
             if let Some(sig) = signatures.get(target) {
@@ -1018,6 +1028,7 @@ impl Facts {
                         result.join(expression.map_or(Fact::Generic, |expr| facts.expression(expr)))
                     });
                     if !writes.reassigned.contains(&name)
+                        && !writes.aliased_bindings.contains(&name)
                         && let [Some(init)] = assignments.as_slice()
                         && let Some(tup) = facts.expr_tuple(init)
                     {
@@ -1526,12 +1537,20 @@ impl Facts {
             Expression::Unary(unary) => match unary.op() {
                 UnaryOp::Plus | UnaryOp::Minus => {
                     let tf = self.expression(unary.target());
-                    if tf == Fact::Int {
+                    match tf {
+                        Fact::Pending => Fact::Pending,
                         Fact::Int
-                    } else if tf == Fact::Pending {
-                        Fact::Pending
-                    } else {
-                        Fact::Number
+                            if unary.op() == UnaryOp::Plus
+                                || matches!(
+                                    unwrap_parens(unary.target()),
+                                    Expression::Literal(lit)
+                                        if matches!(lit.kind(), LiteralKind::Int(value) if *value != 0)
+                                ) =>
+                        {
+                            Fact::Int
+                        }
+                        // Negating an integer that could be zero can produce -0.
+                        _ => Fact::Number,
                     }
                 }
                 UnaryOp::Tilde => Fact::Int,

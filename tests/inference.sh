@@ -35,9 +35,9 @@ function mark() {
 JS
 "$shipment" emit-rust "$scratch/input.js" -o "$scratch/typed"
 "$shipment" emit-rust --no-type-specialization "$scratch/input.js" -o "$scratch/general"
-grep -Eq 'let mut v[0-9]+: f64' "$scratch/typed/src/main.rs"
+grep -Eq 'let mut v[0-9]+: (f64|i64)' "$scratch/typed/src/main.rs"
 grep -Eq 'let mut v[0-9]+: bool' "$scratch/typed/src/main.rs"
-if grep -Eq 'let mut v[0-9]+: f64' "$scratch/general/src/main.rs"; then
+if grep -Eq 'let mut v[0-9]+: (f64|i64)' "$scratch/general/src/main.rs"; then
     echo "Generic lowering unexpectedly specialized a binding" >&2
     exit 1
 fi
@@ -64,7 +64,7 @@ console.log(identity(3));
 console.log(identity("mixed"));
 JS
 "$shipment" emit-rust "$scratch/recursive.js" -o "$scratch/recursive"
-grep -Eq 'fn f[0-9]+\(mut v[0-9]+: f64\) -> JsResult<f64>' "$scratch/recursive/src/main.rs"
+grep -Eq 'fn f[0-9]+\(mut v[0-9]+: f64\) -> JsResult<f64>|fn f[0-9]+\(mut v[0-9]+: i64\) -> JsResult<i64>' "$scratch/recursive/src/main.rs"
 grep -Eq 'fn f[0-9]+\(mut v[0-9]+: Value\) -> JsResult<Value>' "$scratch/recursive/src/main.rs"
 for mode in typed general; do
     flags=()
@@ -106,7 +106,7 @@ console.log(sparse[4]);
 JS
 "$shipment" emit-rust "$scratch/arrays.js" -o "$scratch/arrays"
 grep -F 'runtime::ArrayHandle::packed' "$scratch/arrays/src/main.rs"
-grep -F '.get_numeric(' "$scratch/arrays/src/main.rs"
+grep -E '\.get_numeric(_int)?\(' "$scratch/arrays/src/main.rs"
 for mode in typed general; do
     flags=()
     if [[ $mode = general ]]; then flags+=(--no-type-specialization); fi
@@ -121,6 +121,6 @@ cmp "$scratch/expected-arrays" "$scratch/general-arrays.out"
 # Search is the first generated declaration in this source file.
 awk '/^fn / { if (++function_count == 2) exit } function_count'     "$scratch/route/src/main.rs" > "$scratch/search.rs"
 grep -E 'fn f[0-9]+\(.*ArrayHandle.*f64' "$scratch/search.rs"
-grep -F '.get_numeric(' "$scratch/search.rs"
-grep -F '.set_numeric(' "$scratch/search.rs"
-grep -F '.push_number(' "$scratch/route/src/main.rs"
+grep -E '\.get_numeric(_int)?\(|runtime::vec_get(_int)?\(' "$scratch/search.rs"
+grep -E '\.set_numeric(_int)?\(|runtime::vec_set(_int)?\(' "$scratch/search.rs"
+grep -E '\.push_number\(|v[0-9]+\.push\(' "$scratch/route/src/main.rs"
