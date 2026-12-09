@@ -14,7 +14,9 @@ use boa_ast::{
             unary::UnaryOp,
         },
     },
-    function::FunctionDeclaration,
+    function::{
+        ArrowFunction, FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
+    },
     property::PropertyName,
     scope::Scope,
     statement::{Block, Try},
@@ -36,14 +38,32 @@ impl Visitor<'_> for TryFinder {
     }
 }
 
+struct ClosureFinder;
+
+impl Visitor<'_> for ClosureFinder {
+    type BreakTy = ();
+
+    fn visit_arrow_function(&mut self, _: &ArrowFunction) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_function_expression(&mut self, _: &FunctionExpression) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+}
+
 pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let items = script.statements().statements();
+    let shared_bindings = items
+        .iter()
+        .any(|item| item.visit_with(&mut ClosureFinder).is_break());
     // A caught value can have any type, and unwinding can bypass inferred assignments.
     let specialize = specialize
+        && !shared_bindings
         && !items
             .iter()
             .any(|item| item.visit_with(&mut TryFinder).is_break());
@@ -74,7 +94,7 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     };
     let mut compiler = Compiler {
         intrinsics,
-        interner,
+        interner: &interner,
         functions: HashMap::new(),
         facts: Facts::default(),
         signatures: Signatures::default(),
@@ -86,6 +106,7 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         returns_boolean: false,
         loop_depth: 0,
         completion_boundary: None,
+        shared_bindings,
         specialize,
     };
     for item in items {
@@ -141,8 +162,8 @@ fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
     None
 }
 
-struct Compiler {
-    interner: Interner,
+struct Compiler<'a> {
+    interner: &'a Interner,
     functions: HashMap<Sym, usize>,
     facts: Facts,
     intrinsics: Intrinsics,
@@ -156,9 +177,10 @@ struct Compiler {
     returns_boolean: bool,
     loop_depth: usize,
     completion_boundary: Option<usize>,
+    shared_bindings: bool,
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn name(&self, symbol: Sym) -> Option<&str> {
         self.interner.resolve_expect(symbol).utf8()
     }
@@ -249,6 +271,10 @@ impl Compiler {
             .enumerate()
             .map(|(index, (sym, fact))| {
                 let name = sym.get();
+                if self.shared_bindings {
+                    writeln!(setup, "let v{name} = runtime::Binding::new(p{name});").unwrap();
+                    return format!("p{name}: Value");
+                }
                 let vec_mode = signature
                     .and_then(|s| s.param_vec_mode.get(index).copied())
                     .unwrap_or(VecMode::None);
@@ -560,7 +586,12 @@ impl Compiler {
                             .map(|expr| self.expression(expr, locals))
                             .transpose()?
                             .unwrap_or_else(|| "Value::Undefined".into());
-                        writeln!(out, "let {modifier}v{} = {init};", sym.get()).unwrap();
+                        if self.shared_bindings {
+                            writeln!(out, "let mut v{} = runtime::Binding::new({init});", sym.get())
+                                .unwrap();
+                        } else {
+                            writeln!(out, "let {modifier}v{} = {init};", sym.get()).unwrap();
+                        }
                     }
                     self.binding(locals, sym, mutable)?;
                 }
@@ -646,9 +677,19 @@ impl Compiler {
                 use boa_ast::statement::iteration::ForLoopInitializer;
                 out.push_str("{\n");
                 let mut scope = locals.clone();
+                let mut per_iteration = Vec::new();
                 if let Some(init) = loop_.init() {
                     match init {
                         ForLoopInitializer::Lexical(lex) => {
+                            if self.shared_bindings
+                                && let LexicalDeclaration::Let(variables) = lex.declaration()
+                            {
+                                for variable in variables.as_ref() {
+                                    if let Binding::Identifier(name) = variable.binding() {
+                                        per_iteration.push(name.sym().get());
+                                    }
+                                }
+                            }
                             let item = StatementListItem::Declaration(
                                 boa_ast::Declaration::Lexical(lex.declaration().clone()).into(),
                             );
@@ -670,6 +711,9 @@ impl Compiler {
                     Some(cond) => format!("({}).truthy()", self.expression(cond, &scope)?),
                 };
                 out.push_str("let mut _for_first = true;\nloop {\n");
+                for name in per_iteration {
+                    writeln!(out, "v{name} = runtime::Binding::new(v{name}.get());").unwrap();
+                }
                 if let Some(final_expr) = loop_.final_expr() {
                     if self.specialize {
                         if let Expression::Assign(assign) = final_expr
@@ -879,7 +923,11 @@ impl Compiler {
                 return Err("catch binding shadows a native function or built-in".into());
             }
             scope.insert(symbol, true);
-            writeln!(out, "let mut v{} = thrown;", symbol.get()).unwrap();
+            if self.shared_bindings {
+                writeln!(out, "let v{} = runtime::Binding::new(thrown);", symbol.get()).unwrap();
+            } else {
+                writeln!(out, "let mut v{} = thrown;", symbol.get()).unwrap();
+            }
         }
         let boundary = self.completion_boundary.replace(self.loop_depth);
         let result = self.statement_list(
@@ -958,7 +1006,7 @@ impl Compiler {
             let symbol = name.sym();
             if locals.contains_key(&symbol) {
                 let fact = self.facts.binding(symbol);
-                if !matches!(
+                if !self.shared_bindings && !matches!(
                     fact,
                     Fact::Int
                         | Fact::Number
@@ -2076,6 +2124,9 @@ impl Compiler {
             Expression::Identifier(name) => {
                 let symbol = name.sym();
                 if locals.contains_key(&symbol) {
+                    if self.shared_bindings {
+                        return Ok(format!("v{}.get()", symbol.get()));
+                    }
                     let fact = self.facts.binding(symbol);
                     if fact == Fact::Int {
                         format!("Value::Number(v{} as f64)", symbol.get())
@@ -2116,6 +2167,12 @@ impl Compiler {
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
+            }
+            Expression::ArrowFunction(function) => {
+                self.closure(function.parameters(), function.body(), locals)?
+            }
+            Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
+                self.closure(function.parameters(), function.body(), locals)?
             }
             Expression::Parenthesized(inner) => self.expression(inner.expression(), locals)?,
             Expression::ArrayLiteral(array) => {
@@ -2247,6 +2304,10 @@ impl Compiler {
                         {
                             let sym = name.sym();
                             let name = sym.get();
+                            if self.shared_bindings {
+                                let rhs = self.expression(assign.rhs(), locals)?;
+                                return Ok(format!("v{name}.set({rhs})"));
+                            }
                             let fact = self.facts.binding(sym);
                             if fact == Fact::Int {
                                 let rhs = self.int_expression(assign.rhs(), locals)?;
@@ -2332,6 +2393,12 @@ impl Compiler {
                         {
                             let sym = name.sym();
                             let id = sym.get();
+                            if self.shared_bindings {
+                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let value = binary_code(bin_op, &format!("v{id}.get()"), &rhs)
+                                    .ok_or_else(unsupported)?;
+                                return Ok(format!("v{id}.set({value})"));
+                            }
                             if self.facts.binding(sym) == Fact::Int {
                                 if let Some(int_expr) = int_compound_code(
                                     bin_op,
@@ -2496,6 +2563,12 @@ impl Compiler {
                     UpdateTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
                         let sym = name.sym();
                         let id = sym.get();
+                        if self.shared_bindings {
+                            let result = if is_post { "old" } else { "old + delta" };
+                            return Ok(format!(
+                                "{{ let old = v{id}.get().number()?; let delta = {delta}; v{id}.set(Value::Number(old + delta)); Value::Number({result}) }}"
+                            ));
+                        }
                         if self.facts.binding(sym) == Fact::Int {
                             if is_post {
                                 format!(
@@ -2661,7 +2734,12 @@ impl Compiler {
                     .iter()
                     .map(|arg| self.expression(arg, locals))
                     .collect::<Result<Vec<_>>>()?;
-                match call.function() {
+                match unwrap_parens_expr(call.function()) {
+                    Expression::Identifier(name)
+                        if self.shared_bindings && locals.contains_key(&name.sym()) =>
+                    {
+                        format!("v{}.get().call(&[{}])?", name.sym().get(), args.join(", "))
+                    }
                     Expression::Identifier(name) => {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
@@ -2686,6 +2764,10 @@ impl Compiler {
                     }
                     Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
                         let PropertyAccessField::Const(name) = property.field() else {
+                            if self.shared_bindings {
+                                let target = self.expression(call.function(), locals)?;
+                                return Ok(format!("({target}).call(&[{}])?", args.join(", ")));
+                            }
                             return Err(unsupported());
                         };
                         let method = self.name(name.sym()).ok_or_else(unsupported)?;
@@ -2774,9 +2856,16 @@ impl Compiler {
                                 "runtime::method({receiver}, {method:?}, vec![{}])?",
                                 args.join(", ")
                             )
+                        } else if self.shared_bindings {
+                            let target = self.expression(call.function(), locals)?;
+                            format!("({target}).call(&[{}])?", args.join(", "))
                         } else {
                             return Err(at(expr, "method is outside the native subset"));
                         }
+                    }
+                    function if self.shared_bindings => {
+                        let target = self.expression(function, locals)?;
+                        format!("({target}).call(&[{}])?", args.join(", "))
                     }
                     _ => return Err(unsupported()),
                 }
@@ -2798,6 +2887,59 @@ impl Compiler {
             }
             _ => return Err(unsupported()),
         })
+    }
+
+    fn closure(
+        &self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        captures: &Locals,
+    ) -> Result<String> {
+        let mut compiler = Self {
+            interner: self.interner,
+            intrinsics: self.intrinsics,
+            functions: self.functions.clone(),
+            facts: Facts::default(),
+            signatures: Signatures::default(),
+            borrowed_arrays: Default::default(),
+            unboxed_vec_params: Default::default(),
+            returns_int: false,
+            returns_number: false,
+            returns_number_opt: false,
+            returns_boolean: false,
+            loop_depth: 0,
+            completion_boundary: None,
+            specialize: false,
+            shared_bindings: true,
+        };
+        let mut scope = captures.clone();
+        let mut expression = String::from("{\n");
+        let mut ordered_captures: Vec<_> = captures.keys().map(|sym| sym.get()).collect();
+        ordered_captures.sort_unstable();
+        for id in ordered_captures {
+            writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
+        }
+        expression.push_str("Value::function(move |args| {\n");
+        let mut declared = Locals::new();
+        for (index, parameter) in parameters.as_ref().iter().enumerate() {
+            let Binding::Identifier(name) = parameter.variable().binding() else {
+                return Err("destructured closure parameters are outside the native subset".into());
+            };
+            if parameter.init().is_some() || parameter.is_rest_param() {
+                return Err("default and rest closure parameters are outside the native subset".into());
+            }
+            compiler.binding(&mut declared, name.sym(), true)?;
+            scope.insert(name.sym(), true);
+            writeln!(
+                expression,
+                "let v{} = runtime::Binding::new(args.get({index}).cloned().unwrap_or(Value::Undefined));",
+                name.sym().get()
+            )
+            .unwrap();
+        }
+        compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
+        expression.push_str("Ok(Value::Undefined)\n})\n}");
+        Ok(expression)
     }
 }
 
@@ -2885,7 +3027,7 @@ fn unwrap_parens_expr(mut expr: &Expression) -> &Expression {
     expr
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn string_concat_parts<'a>(&self, expr: &'a Expression) -> Option<Vec<&'a Expression>> {
         self.string_concat_parts_min(expr, 3)
     }
