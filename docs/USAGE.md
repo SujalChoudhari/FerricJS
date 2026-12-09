@@ -19,8 +19,8 @@ cargo build --locked --bin shipment
   ```
 - **Build a native executable (direct AOT compilation, default)**:
   ```sh
-  ./target/debug/shipment build --release input.js -o my-app
-  ./my-app
+  shipment build input.js
+  ./input
   ```
 - **Build without type specialization (general native `Value` lowering)**:
   ```sh
@@ -37,7 +37,7 @@ cargo build --locked --bin shipment
 
 ## 2. Direct AOT JavaScript Subset
 
-The default direct compiler (`--aot-only`) produces standalone Rust binaries with **zero Boa engine dependency**:
+The default direct compiler produces standalone Rust binaries with **zero Boa engine dependency**:
 
 - **Bindings & Control Flow**: `let`, `const`, named functions and recursion, `for`, `while`, `break`, `continue`, `if`/`else`, ternary `?:`, short-circuiting `&&`/`||`.
 - **Operators**: arithmetic (`+`, `-`, `*`, `/`, `%`, `**`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`), `++`/`--` (locals and array elements), compound assignments (`+=`, `-=`, `*=`, `%=`, `|=`, `^=`, `&=`, etc.).

@@ -10,12 +10,14 @@ By default, `shipment` compiles supported JavaScript to Rust and uses Cargo and 
 
 ## Try it
 
-For the supported preview baseline, build on Ubuntu 24.04 x86-64 with Rust and Cargo 1.98.1 and a system C linker. The preview deployment check runs both executable types on a clean Ubuntu 24.04 x86-64 image with glibc 2.39. Build on the baseline if you plan to distribute there.
+Download `shipment` from the [GitHub releases page](https://github.com/SujalChoudhari/FerricJS/releases). The Linux preview uses Ubuntu 24.04 x86-64 with glibc 2.39. Building applications with `shipment` requires Rust and Cargo 1.98.1 and a system C linker.
 
 ```sh
-cargo run --locked --bin shipment -- build examples/aot/numbers.js -o numeric-demo
-./numeric-demo
+shipment build examples/aot/numbers.js
+./numbers
 ```
+
+Build from source with `cargo build --locked --bin shipment`. See the [Linux release guide](docs/RELEASE.md) for checksum verification and the release gate.
 
 ### Try the embedded compatibility mode
 
