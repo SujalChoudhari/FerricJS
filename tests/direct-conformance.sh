@@ -50,6 +50,7 @@ for mode in specialized general; do
     compare completion "$mode"
     compare closures "$mode"
     compare function-bindings "$mode"
+    compare parameter-initializers "$mode"
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"

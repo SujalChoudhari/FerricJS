@@ -52,10 +52,12 @@ Native function declarations, arrow functions, and anonymous function expression
 bindings, including later declarations in the same scope. Reading those
 bindings before initialization throws a catchable ReferenceError. Closures share mutable captures, and a lexical
 `for` loop creates a new captured binding for each iteration. These programs
-use the general native lowering. Named function expressions, block-level function declarations, default and rest parameters, and dynamic receivers
-remain outside
-this subset. Explicit throws preserve their JavaScript values across calls and
-can be handled by native `try`, `catch`, and `finally`.
+use the general native lowering. Simple identifier parameters support default
+expressions and rest arrays. Defaults are evaluated left to right when their
+arguments are missing or `undefined`. Named function expressions, block-level
+function declarations, destructured parameters, and dynamic receivers remain
+outside this subset. Explicit throws preserve their JavaScript values across
+calls and can be handled by native `try`, `catch`, and `finally`.
 
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and
