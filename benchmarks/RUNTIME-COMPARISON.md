@@ -95,3 +95,22 @@ python3 benchmarks/type_specialization.py --repetitions 3 --deployment
 
 The runtime runner uses the same JavaScript input adapter for Node, Bun,
 and Deno. Deno receives read permission for the repository checkout.
+
+## Repeat run after native modules and async functions
+
+The compiler at `9c9cb1b` again built all 45 workloads directly and matched
+all 90 fixture answers against Node v24.21.0, Bun 1.4.5, and Deno 2.9.6. The
+repeat used the checksummed compiler with SHA-256
+`b4dedc2c8a4e63b88ad6a0cc323b025d540d34cf0d3b7bbd46fab9b8ca63c708`.
+There were no build, answer, or timing errors. Three samples per workload
+gave the following counts.
+
+| Runtime | AoC solver wins | AoC end-to-end wins | Algorithm solver wins | Algorithm end-to-end wins |
+| --- | ---: | ---: | ---: | ---: |
+| Node | 5/15 | 11/15 | 28/30 | 30/30 |
+| Bun | 4/15 | 9/15 | 26/30 | 30/30 |
+| Deno | 4/15 | 11/15 | 27/30 | 30/30 |
+
+The newer async and module fixtures also produced identical output on
+FerricJS, Node, Bun, and Deno. Those fixtures exercise Promise ordering and
+cyclic modules independently of the performance battery.
