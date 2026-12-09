@@ -20,7 +20,7 @@ const GENERATED_BIN: &str = "ferricjs-program";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Build standalone JavaScript programs through Rust")]
+#[command(name = "shipment", version, about = "Build standalone JavaScript programs through Rust")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -25,8 +25,11 @@ for check in reference aot inference direct-conformance packaging standalone-hos
     bash "tests/$check.sh" "$shipment"
 done
 
-version=$("$shipment" --version)
-version=${version#shipment }
+read -r command version extra < <("$shipment" --version)
+if [[ $command != shipment || ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$ || -n $extra ]]; then
+    echo 'shipment did not report a valid release version.' >&2
+    exit 1
+fi
 base="shipment-$version-x86_64-unknown-linux-gnu"
 mkdir -p "$output"
 scratch=$(mktemp -d)

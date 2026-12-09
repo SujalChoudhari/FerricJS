@@ -32,6 +32,11 @@ fn build_defaults_to_entry_stem_and_keeps_compatibility_flag() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--output"));
     assert!(!help.contains("--aot-only"));
+    let version = shipment().arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim_end(),
+        concat!("shipment ", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
