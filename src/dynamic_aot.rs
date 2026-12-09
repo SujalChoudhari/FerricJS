@@ -26,7 +26,7 @@ use boa_ast::{
     operations::var_declared_names,
     property::PropertyName,
     scope::Scope,
-    statement::{Block, Try},
+    statement::{Block, Switch, Try},
     visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, Sym};
@@ -35,7 +35,7 @@ use boa_parser::{Parser, Source};
 type Result<T> = std::result::Result<T, String>;
 type Locals = HashMap<Sym, bool>;
 pub const RUST_PREAMBLE: &str =
-    "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n";
+    "#![allow(unused_parens, unused_variables, unused_mut, unused_labels, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n";
 pub const RUST_MAIN: &str =
     "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
 
@@ -246,10 +246,22 @@ struct Compiler<'a> {
     returns_number: bool,
     returns_number_opt: bool,
     returns_boolean: bool,
-    loop_depth: usize,
+    control_targets: Vec<ControlTarget>,
     completion_boundary: Option<usize>,
     shared_bindings: bool,
     asynchronous: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlTarget {
+    Loop,
+    Switch,
+}
+
+#[derive(Clone, Copy)]
+enum Transfer {
+    Break,
+    Continue,
 }
 
 impl<'a> Compiler<'a> {
@@ -291,7 +303,7 @@ impl<'a> Compiler<'a> {
             returns_number: false,
             returns_number_opt: false,
             returns_boolean: false,
-            loop_depth: 0,
+            control_targets: Vec::new(),
             completion_boundary: None,
             shared_bindings,
             asynchronous: false,
@@ -879,9 +891,21 @@ impl<'a> Compiler<'a> {
                 } else {
                     format!("({}).truthy()", self.expression(loop_.condition(), locals)?)
                 };
-                writeln!(out, "while {cond_code} {{").unwrap();
+                writeln!(out, "'js_target{}: while {cond_code} {{", self.control_targets.len())
+                    .unwrap();
                 self.loop_body(loop_.body(), locals, in_function, out)?;
                 out.push_str("}\n");
+            }
+            Statement::DoWhileLoop(loop_) => {
+                let condition = self.expression(loop_.cond(), locals)?;
+                writeln!(
+                    out,
+                    "{{\nlet mut first = true;\n'js_target{}: loop {{\nif !first && !({condition}).truthy() {{ break; }}\nfirst = false;",
+                    self.control_targets.len(),
+                )
+                .unwrap();
+                self.loop_body(loop_.body(), locals, in_function, out)?;
+                out.push_str("}\n}\n");
             }
             Statement::ForLoop(loop_) => {
                 use boa_ast::statement::iteration::ForLoopInitializer;
@@ -924,7 +948,12 @@ impl<'a> Compiler<'a> {
                     }
                     Some(cond) => format!("({}).truthy()", self.expression(cond, &scope)?),
                 };
-                out.push_str("let mut _for_first = true;\nloop {\n");
+                writeln!(
+                    out,
+                    "let mut _for_first = true;\n'js_target{}: loop {{",
+                    self.control_targets.len(),
+                )
+                .unwrap();
                 for name in per_iteration {
                     writeln!(out, "v{name} = runtime::Binding::new(v{name}.get()?);").unwrap();
                 }
@@ -976,10 +1005,13 @@ impl<'a> Compiler<'a> {
                 out.push_str("}\n}\n");
             }
             Statement::Break(brk) if brk.label().is_none() => {
-                out.push_str(&self.loop_transfer("Break", "break"));
+                out.push_str(&self.transfer(Transfer::Break).ok_or("break needs a target")?);
             }
             Statement::Continue(cont) if cont.label().is_none() => {
-                out.push_str(&self.loop_transfer("Continue", "continue"));
+                out.push_str(&self.transfer(Transfer::Continue).ok_or("continue needs a loop")?);
+            }
+            Statement::Switch(switch) if self.shared_bindings => {
+                self.switch_statement(switch, locals, in_function, out)?;
             }
             Statement::Try(try_) => {
                 self.try_statement(try_, locals, in_function, out)?;
@@ -1107,18 +1139,71 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
-        self.loop_depth += 1;
+        self.control_targets.push(ControlTarget::Loop);
         let result = self.statement(body, locals, in_function, out);
-        self.loop_depth -= 1;
+        self.control_targets.pop();
         result
     }
 
-    fn loop_transfer(&self, transfer: &str, statement: &str) -> String {
-        if self.completion_boundary == Some(self.loop_depth) {
-            format!("return Ok(runtime::Completion::{transfer});\n")
+    fn transfer(&self, transfer: Transfer) -> Option<String> {
+        let (index, _) = self.control_targets.iter().enumerate().rev().find(|(_, target)| {
+            matches!(transfer, Transfer::Break) || **target == ControlTarget::Loop
+        })?;
+        let (variant, keyword) = match transfer {
+            Transfer::Break => ("Break", "break"),
+            Transfer::Continue => ("Continue", "continue"),
+        };
+        if self.completion_boundary.is_some_and(|boundary| index < boundary) {
+            Some(format!("return Ok(runtime::Completion::{variant});\n"))
         } else {
-            format!("{statement};\n")
+            Some(format!("{keyword} 'js_target{index};\n"))
         }
+    }
+
+    fn switch_statement(
+        &mut self,
+        switch: &Switch,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        let value = self.expression(switch.val(), locals)?;
+        let label = self.control_targets.len();
+        writeln!(out, "{{\nlet switch_value = {value};").unwrap();
+        let items = switch.cases().iter().flat_map(|case| case.body().statements())
+            .cloned().collect::<Vec<_>>();
+        if items.iter().any(|item| general_function(item).is_some()) {
+            return Err("case-level function declarations are outside the native subset".into());
+        }
+        let mut scope = locals.clone();
+        self.declare_shared_scope(&items, &mut scope, out)?;
+        out.push_str("let mut selected = None;\n");
+        let mut default = switch.cases().len();
+        for (index, case) in switch.cases().iter().enumerate() {
+            if let Some(condition) = case.condition() {
+                let condition = self.expression(condition, &scope)?;
+                writeln!(
+                    out,
+                    "if selected.is_none() && switch_value.equals(&({condition})) {{ selected = Some({index}); }}"
+                )
+                .unwrap();
+            } else {
+                default = index;
+            }
+        }
+        writeln!(out, "let selected = selected.unwrap_or({default});\n'js_target{label}: {{")
+            .unwrap();
+        self.control_targets.push(ControlTarget::Switch);
+        for (index, case) in switch.cases().iter().enumerate() {
+            writeln!(out, "if selected <= {index} {{").unwrap();
+            for item in case.body().statements() {
+                self.item(item, &mut scope, in_function, out)?;
+            }
+            out.push_str("}\n");
+        }
+        self.control_targets.pop();
+        out.push_str("}\n}\n");
+        Ok(())
     }
 
     fn completion_block(
@@ -1153,7 +1238,7 @@ impl<'a> Compiler<'a> {
                 writeln!(out, "let mut v{} = thrown;", symbol.get()).unwrap();
             }
         }
-        let boundary = self.completion_boundary.replace(self.loop_depth);
+        let boundary = self.completion_boundary.replace(self.control_targets.len());
         let result = self.statement_list(
             block.statement_list().statements(),
             &mut scope,
@@ -1203,19 +1288,9 @@ impl<'a> Compiler<'a> {
             "unreachable!()"
         };
         writeln!(out, "runtime::Completion::Return(value) => {return_code},").unwrap();
-        if self.loop_depth == 0 {
-            out.push_str(
-                "runtime::Completion::Break | runtime::Completion::Continue => unreachable!(),\n",
-            );
-        } else {
-            for (transfer, statement) in [("Break", "break"), ("Continue", "continue")] {
-                let transfer_code = self.loop_transfer(transfer, statement);
-                writeln!(
-                    out,
-                    "runtime::Completion::{transfer} => {{ {transfer_code} }},"
-                )
-                .unwrap();
-            }
+        for (variant, transfer) in [("Break", Transfer::Break), ("Continue", Transfer::Continue)] {
+            let transfer_code = self.transfer(transfer).unwrap_or_else(|| "unreachable!();".into());
+            writeln!(out, "runtime::Completion::{variant} => {{ {transfer_code} }},").unwrap();
         }
         out.push_str("}\n}\n");
         Ok(())
@@ -3173,7 +3248,7 @@ impl<'a> Compiler<'a> {
             returns_number: false,
             returns_number_opt: false,
             returns_boolean: false,
-            loop_depth: 0,
+            control_targets: Vec::new(),
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
