@@ -47,6 +47,7 @@ compare() {
 
 for mode in specialized general; do
     compare values "$mode"
+    compare completion "$mode"
     compare throw "$mode"
 done
 
