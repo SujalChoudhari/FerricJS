@@ -30,7 +30,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for full ES modules, closures, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for ES modules, async functions, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -47,6 +47,14 @@ The default direct compiler produces standalone Rust binaries with **zero Boa en
   - Array methods: `push`, `pop`, `shift`, `slice`, `fill`, `join`, `reverse`, `indexOf`, `includes`
   - String methods: `length`, `trim`, `split`, `charCodeAt`, `charAt`, `slice`, `substring`, `indexOf`, `startsWith`, `endsWith`, `includes`, `replaceAll`
   - Host helpers: `readText()` (reads first CLI file path or stdin), `performance.now()`, `console.log(...)`
+
+Native arrow functions and anonymous function expressions can capture bindings
+that are already in scope. Closures share mutable captures, and a lexical
+`for` loop creates a new captured binding for each iteration. These programs
+use the general native lowering. Named function expressions, later-declared
+captures, default and rest parameters, and dynamic receivers remain outside
+this subset. Explicit throws preserve their JavaScript values across calls and
+can be handled by native `try`, `catch`, and `finally`.
 
 ## 3. Standalone Embedded Modules & Rust Crate FFI
 

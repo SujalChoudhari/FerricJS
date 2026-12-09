@@ -49,6 +49,26 @@ pub enum Completion {
     Continue,
 }
 
+#[derive(Clone)]
+pub struct Binding(Rc<RefCell<Value>>);
+
+impl Binding {
+    pub fn new(value: Value) -> Self {
+        Self(Rc::new(RefCell::new(value)))
+    }
+
+    pub fn get(&self) -> Value {
+        self.0.borrow().clone()
+    }
+
+    pub fn set(&self, value: Value) -> Value {
+        *self.0.borrow_mut() = value.clone();
+        value
+    }
+}
+
+type Callable = dyn Fn(&[Value]) -> JsResult<Value>;
+
 #[derive(Clone, Default)]
 pub struct FxBuildHasher;
 
@@ -137,9 +157,21 @@ pub enum Value {
     Text(JsText),
     Array(ArrayHandle),
     Object(Rc<RefCell<HashMap<JsText, Value, FxBuildHasher>>>),
+    Function(Rc<Callable>),
 }
 
 impl Value {
+    pub fn function(body: impl Fn(&[Value]) -> JsResult<Value> + 'static) -> Self {
+        Self::Function(Rc::new(body))
+    }
+
+    pub fn call(self, args: &[Value]) -> JsResult<Value> {
+        match self {
+            Self::Function(body) => body(args),
+            _ => Err("attempted to call a non-function".into()),
+        }
+    }
+
     #[inline]
     pub fn static_text(text: &'static [u16]) -> Self {
         Self::Text(JsText::Static(text))
@@ -244,6 +276,7 @@ impl Value {
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(&a.0, &b.0),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
+            (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
