@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from random import Random
 
 ROOT = Path(__file__).resolve().parent
 FIXTURES = ROOT / "fixtures"
@@ -164,7 +165,7 @@ def gen_2019_18():
 
 
 def gen_2020_20():
-    # Generate a 3x3 (small) and 6x6 (stress) valid jigsaw with sea monsters embedded
+    # Generate a 3x3 (small) and 5x5 (stress) jigsaw with sea monsters embedded.
     def make_jigsaw(side, tile_n, seed):
         inner = tile_n - 2
         img_n = side * inner
@@ -182,9 +183,24 @@ def gen_2020_20():
                     for dc, ch in enumerate(row):
                         if ch == "#":
                             img[mr0 + dr][mc0 + dc] = True
-        # Create shared borders
-        h_borders = [[[((br * 31 + bc * 17 + i + seed) & 1) == 1 for i in range(tile_n)] for bc in range(side)] for br in range(side + 1)]
-        v_borders = [[[((br * 19 + bc * 29 + i + seed) & 1) == 1 for i in range(tile_n)] for bc in range(side + 1)] for br in range(side)]
+        # Adjacent borders share corner pixels. Distinct edges (including
+        # reversals) keep the tiles from being assembled into unrelated images.
+        rng = Random(seed)
+        corners = [[bool(rng.randrange(2)) for _ in range(side + 1)] for _ in range(side + 1)]
+        used_edges = set()
+
+        def edge(start, stop):
+            while True:
+                bits = (start, *(bool(rng.randrange(2)) for _ in range(tile_n - 2)), stop)
+                canonical = min(bits, bits[::-1])
+                if canonical not in used_edges:
+                    used_edges.add(canonical)
+                    return bits
+
+        h_borders = [[edge(corners[r][c], corners[r][c + 1]) for c in range(side)]
+                     for r in range(side + 1)]
+        v_borders = [[edge(corners[r][c], corners[r + 1][c]) for c in range(side + 1)]
+                     for r in range(side)]
 
         tiles = []
         tid = 1001

@@ -44,6 +44,44 @@ function heapPop(heap) {
     return top;
 }
 
+function reachableKeys(grid, start, mask, poiR, poiC, keyBit, dr, dc) {
+    const rows = grid.length;
+    const cols = grid[0].length;
+    const visited = new Array(rows * cols).fill(0);
+    const qR = [poiR[start]];
+    const qC = [poiC[start]];
+    const qD = [0];
+    const nextKeys = [];
+    visited[poiR[start] * cols + poiC[start]] = 1;
+    let head = 0;
+    while (head < qR.length) {
+        const r = qR[head];
+        const c = qC[head];
+        const distance = qD[head] + 1;
+        head++;
+        for (let i = 0; i < 4; i++) {
+            const nr = r + dr[i];
+            const nc = c + dc[i];
+            if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+            const ch = grid[nr][nc];
+            const position = nr * cols + nc;
+            if (ch === 35 || visited[position] !== 0) continue;
+            if (ch >= 65 && ch <= 90 && (mask & (1 << (ch - 65))) === 0) continue;
+            visited[position] = 1;
+            if (ch >= 97 && ch <= 122 && (mask & (1 << (ch - 97))) === 0) {
+                const key = ch - 97;
+                nextKeys.push([key, keyBit[key], distance]);
+                // Passing through a new key changes the key mask.
+                continue;
+            }
+            qR.push(nr);
+            qC.push(nc);
+            qD.push(distance);
+        }
+    }
+    return nextKeys;
+}
+
 function solve(origGrid) {
     const rows = origGrid.length;
     const cols = origGrid[0].length;
@@ -87,7 +125,6 @@ function solve(origGrid) {
     const keyBit = new Array(26).fill(-1);
     let rIdx = 0;
     let allKeysMask = 0;
-    const keyNodes = [];
 
     for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
@@ -102,53 +139,13 @@ function solve(origGrid) {
                 keyBit[k] = poiR.length;
                 poiR.push(r);
                 poiC.push(c);
-                keyNodes.push(k);
             }
         }
     }
 
-    const numPois = poiR.length;
-    const edges = [];
+    const reachable = {};
     const dr = [-1, 1, 0, 0];
     const dc = [0, 0, -1, 1];
-
-    for (let p = 0; p < numPois; p++) {
-        const list = [];
-        const dist = new Array(rows * cols).fill(-1);
-        const qR = [poiR[p]];
-        const qC = [poiC[p]];
-        const qM = [0];
-        dist[poiR[p] * cols + poiC[p]] = 0;
-        let head = 0;
-        while (head < qR.length) {
-            const r = qR[head];
-            const c = qC[head];
-            const req = qM[head];
-            const d = dist[r * cols + c];
-            head++;
-            for (let k = 0; k < 4; k++) {
-                const nr = r + dr[k];
-                const nc = c + dc[k];
-                if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
-                const ch = grid[nr][nc];
-                if (ch === 35) continue;
-                const pos = nr * cols + nc;
-                if (dist[pos] !== -1) continue;
-                dist[pos] = d + 1;
-                let nReq = req;
-                if (ch >= 65 && ch <= 90) {
-                    nReq |= 1 << (ch - 65);
-                } else if (ch >= 97 && ch <= 122) {
-                    const keyIdx = ch - 97;
-                    list.push([keyIdx, keyBit[keyIdx], d + 1, req]);
-                }
-                qR.push(nr);
-                qC.push(nc);
-                qM.push(nReq);
-            }
-        }
-        edges.push(list);
-    }
 
     const heap = [[0, 0, 1, 2, 3, 0]];
     const seen = {};
@@ -168,12 +165,14 @@ function solve(origGrid) {
 
         for (let r = 0; r < 4; r++) {
             const pos = cur[1 + r];
-            const list = edges[pos];
+            const routeKey = pos + ":" + mask;
+            if (reachable[routeKey] === undefined) {
+                reachable[routeKey] = reachableKeys(grid, pos, mask, poiR, poiC, keyBit, dr, dc);
+            }
+            const list = reachable[routeKey];
             for (let i = 0; i < list.length; i++) {
                 const e = list[i];
                 const keyIdx = e[0];
-                if ((mask & (1 << keyIdx)) !== 0) continue;
-                if ((e[3] & mask) !== e[3]) continue;
                 const nMask = mask | (1 << keyIdx);
                 const np0 = r === 0 ? e[1] : p0;
                 const np1 = r === 1 ? e[1] : p1;

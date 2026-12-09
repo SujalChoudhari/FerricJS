@@ -2,6 +2,8 @@
 
 This report documents the 15-problem Advent of Code benchmark suite (`benchmarks/aoc/`) and the 30-problem algorithmic/DP suite (`benchmarks/suite30/`), alongside the Shortest Route and Burst Balloons regression baselines (`benchmarks/type_specialization.py`).
 
+See the [cross-runtime follow-up](RUNTIME-COMPARISON.md) for Bun and Deno, independent answer checks, and corrections to the maze solver and jigsaw fixtures. The tables below record the original run.
+
 ## Environment & Reproduction
 
 - **Target**: x86-64 Linux (`glibc 2.39`, `AMD EPYC 9354P 32-Core Processor`)
