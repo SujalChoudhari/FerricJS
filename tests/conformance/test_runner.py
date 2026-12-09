@@ -74,6 +74,32 @@ class Test262RunnerTests(unittest.TestCase):
             self.assertEqual(result.status, "infrastructure_error")
             self.assertFalse(result.executed)
 
+    def test_module_resolution_stages_source_and_fixtures(self):
+        args = SimpleNamespace(shipment="shipment", build_timeout=1)
+        case = Case("language/entry.js", "module", (), (), False, "resolution", "SyntaxError")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "language"
+            fixture.mkdir()
+            (fixture / "entry.js").write_text(
+                'import {missing} from "./dep_FIXTURE.js";', encoding="utf-8"
+            )
+            (fixture / "dep_FIXTURE.js").write_text("export const present = 1;", encoding="utf-8")
+
+            def rejected(argv, **options):
+                entry = argv[2]
+                self.assertEqual(argv[1], "emit-rust")
+                self.assertEqual(entry.resolve().name, "entry.js")
+                self.assertTrue((entry.parent / "dep_FIXTURE.js").is_file())
+                return subprocess.CompletedProcess(
+                    argv, 1, "", f"shipment: {entry}: Boa module loading error: SyntaxError: missing"
+                )
+
+            with patch("test262.invoke", side_effect=rejected):
+                result = run_case(case, root, args, {})
+            self.assertEqual(result.status, "passed")
+            self.assertFalse(result.executed)
+
     def test_blocked_cases_stay_visible(self):
         metadata = "/*---\nflags: [module, async]\nincludes: [compareArray.js]\n---*/"
         (module,) = cases_for("language/module-code/test.js", metadata)

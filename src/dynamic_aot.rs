@@ -32,6 +32,51 @@ use boa_parser::{Parser, Source};
 
 type Result<T> = std::result::Result<T, String>;
 type Locals = HashMap<Sym, bool>;
+pub const RUST_PREAMBLE: &str =
+    "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n";
+pub const RUST_MAIN: &str =
+    "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => std::process::ExitCode::SUCCESS,\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
+
+pub enum ModuleStatement {
+    Item(StatementListItem),
+    Default(Expression),
+}
+
+pub fn lower_module_body(
+    interner: &Interner,
+    items: &[ModuleStatement],
+    bindings: &[(Sym, usize, bool)],
+) -> Result<(String, String)> {
+    let mut compiler = Compiler::new(interner, false, true);
+    let mut locals = Locals::new();
+    let mut initialize = String::new();
+    for &(symbol, slot, mutable) in bindings {
+        if symbol != Sym::DEFAULT_EXPORT && compiler.reserved(symbol) {
+            return Err("module binding shadows a native built-in".into());
+        }
+        locals.insert(symbol, mutable);
+        writeln!(initialize, "let v{} = bindings[{slot}].clone();", symbol.get()).unwrap();
+    }
+    let mut evaluate = initialize.clone();
+    for item in items {
+        match item {
+            ModuleStatement::Item(item) => {
+                if let Some(declaration) = function(item) {
+                    let value = compiler.closure(declaration.parameters(), declaration.body(), &locals)?;
+                    writeln!(initialize, "v{}.initialize({value});", declaration.name().sym().get()).unwrap();
+                } else {
+                    compiler.item(item, &mut locals, false, &mut evaluate)?;
+                }
+            }
+            ModuleStatement::Default(value) => {
+                let value = compiler.expression(value, &locals)?;
+                writeln!(evaluate, "v{}.initialize({value});", Sym::DEFAULT_EXPORT.get()).unwrap();
+            }
+        }
+    }
+    Ok((initialize, evaluate))
+}
+
 
 struct TryFinder;
 
@@ -98,48 +143,8 @@ fn lower_items(
     shared_bindings: bool,
 ) -> Result<String> {
     let specialize = specialize && !shared_bindings;
-    let intrinsics = Intrinsics {
-        length: interner.get("length"),
-        number: interner.get("Number"),
-        infinity: interner.get("Infinity"),
-        nan: interner.get("NaN"),
-        undefined: interner.get("undefined"),
-        array: interner.get("Array"),
-        fill: interner.get("fill"),
-        slice: interner.get("slice"),
-        split: interner.get("split"),
-        push: interner.get("push"),
-        pop: interner.get("pop"),
-        parse_int: interner.get("parseInt"),
-        math: interner.get("Math"),
-        object: interner.get("Object"),
-        keys: interner.get("keys"),
-        char_code_at: interner.get("charCodeAt"),
-        trim: interner.get("trim"),
-        char_at: interner.get("charAt"),
-        index_of: interner.get("indexOf"),
-        last_index_of: interner.get("lastIndexOf"),
-        substring: interner.get("substring"),
-        string: interner.get("String"),
-        from_char_code: interner.get("fromCharCode"),
-    };
-    let mut compiler = Compiler {
-        intrinsics,
-        interner,
-        functions: HashMap::new(),
-        facts: Facts::default(),
-        signatures: Signatures::default(),
-        borrowed_arrays: std::collections::HashSet::new(),
-        unboxed_vec_params: HashMap::new(),
-        returns_int: false,
-        returns_number: false,
-        returns_number_opt: false,
-        returns_boolean: false,
-        loop_depth: 0,
-        completion_boundary: None,
-        shared_bindings,
-        specialize,
-    };
+    let mut compiler = Compiler::new(interner, specialize, shared_bindings);
+    let intrinsics = compiler.intrinsics;
     if !shared_bindings {
         for item in items {
             if let Some(function) = function(item) {
@@ -160,9 +165,7 @@ fn lower_items(
         let functions = items.iter().filter_map(function).collect::<Vec<_>>();
         compiler.signatures = aot_inference::signatures(items, &functions, intrinsics);
     }
-    let mut out = String::from(
-        "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n",
-    );
+    let mut out = String::from(RUST_PREAMBLE);
     if !shared_bindings {
         for item in items {
             if let Some(function) = function(item) {
@@ -183,9 +186,8 @@ fn lower_items(
             compiler.item(item, &mut locals, false, &mut out)?;
         }
     }
-    out.push_str(
-        "Ok(Value::Undefined)\n}\nfn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => std::process::ExitCode::SUCCESS,\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n",
-    );
+    out.push_str("Ok(Value::Undefined)\n}\n");
+    out.push_str(RUST_MAIN);
     Ok(out)
 }
 
@@ -216,7 +218,52 @@ struct Compiler<'a> {
     shared_bindings: bool,
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    fn new(interner: &'a Interner, specialize: bool, shared_bindings: bool) -> Self {
+        let intrinsics = Intrinsics {
+            length: interner.get("length"),
+            number: interner.get("Number"),
+            infinity: interner.get("Infinity"),
+            nan: interner.get("NaN"),
+            undefined: interner.get("undefined"),
+            array: interner.get("Array"),
+            fill: interner.get("fill"),
+            slice: interner.get("slice"),
+            split: interner.get("split"),
+            push: interner.get("push"),
+            pop: interner.get("pop"),
+            parse_int: interner.get("parseInt"),
+            math: interner.get("Math"),
+            object: interner.get("Object"),
+            keys: interner.get("keys"),
+            char_code_at: interner.get("charCodeAt"),
+            trim: interner.get("trim"),
+            char_at: interner.get("charAt"),
+            index_of: interner.get("indexOf"),
+            last_index_of: interner.get("lastIndexOf"),
+            substring: interner.get("substring"),
+            string: interner.get("String"),
+            from_char_code: interner.get("fromCharCode"),
+        };
+        Self {
+            intrinsics,
+            interner,
+            functions: HashMap::new(),
+            facts: Facts::default(),
+            signatures: Signatures::default(),
+            borrowed_arrays: std::collections::HashSet::new(),
+            unboxed_vec_params: HashMap::new(),
+            returns_int: false,
+            returns_number: false,
+            returns_number_opt: false,
+            returns_boolean: false,
+            loop_depth: 0,
+            completion_boundary: None,
+            shared_bindings,
+            specialize,
+        }
+    }
+
     fn name(&self, symbol: Sym) -> Option<&str> {
         self.interner.resolve_expect(symbol).utf8()
     }
