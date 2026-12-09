@@ -1,6 +1,7 @@
 mod aot;
 mod aot_inference;
 mod dynamic_aot;
+mod module_aot;
 mod native_config;
 mod packaging;
 
@@ -200,25 +201,6 @@ impl Program {
 fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
-    let direct_rust = if embedded {
-        None
-    } else {
-        Some(
-            match source_type {
-                SourceType::Script if specialize => {
-                    aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
-                }
-                SourceType::Script => dynamic_aot::lower(&source, false),
-                SourceType::Module => Err("ES modules are outside the native subset".into()),
-            }
-            .map_err(|reason| {
-                format!(
-                    "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
-                    input.display()
-                )
-            })?,
-        )
-    };
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
@@ -234,6 +216,25 @@ fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Progra
     if entry.to_str().is_none() || modules.iter().any(|(path, _)| path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
     }
+    let direct_rust = if embedded {
+        None
+    } else {
+        Some(
+            match source_type {
+                SourceType::Script if specialize => {
+                    aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
+                }
+                SourceType::Script => dynamic_aot::lower(&source, false),
+                SourceType::Module => module_aot::lower(&entry, &modules),
+            }
+            .map_err(|reason| {
+                format!(
+                    "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
+                    input.display()
+                )
+            })?,
+        )
+    };
     Ok(Program {
         entry,
         source,

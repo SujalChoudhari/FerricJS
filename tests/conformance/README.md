@@ -30,18 +30,19 @@ revision and refuses modified tests and harness files.
   omitted as cases. Test262 can include features from ongoing standards work.
 - Parse-negative cases pass only when the native build frontend returns the
   expected error type during parsing. Those passes are reported separately
-  from successful execution of a direct native binary.
+  from successful execution of a direct native binary. Module-resolution negatives
+  are checked separately.
 - Raw cases that can run without a Test262 host build with `--aot-only`.
   The runner verifies the execution path and runs the artifact with an empty
   `PATH`. It distinguishes unsupported lowering, unexpected parse or runtime
   results, timeouts, and failures of the build infrastructure.
 - Cases that require evaluation of the Test262 harness in the same realm,
-  native module linking, typed runtime errors, or a host for async jobs are
+  typed runtime errors, or a host for async jobs are
   reported as **unsupported** until those capabilities exist. Their metadata is
   retained in the detailed result. The runner never substitutes Boa
   execution for a native case.
-- Native closures and lexical environments, ES module evaluation, and the
-  general prototype and accessor semantics are implementation gaps tracked
+- Broader lexical semantics, asynchronous ES module evaluation, and general
+  prototype and accessor semantics are implementation gaps tracked
   in [#26](https://github.com/SujalChoudhari/FerricJS/issues/26). DOM and Node
   APIs belong to separate host compatibility targets.
 - The **core** denominator includes all selected `language` and `built-ins`

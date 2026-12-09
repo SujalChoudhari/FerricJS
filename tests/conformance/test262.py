@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -120,34 +121,56 @@ def diagnostic(stderr, source, kind):
 def build_case(case, source_path, args, env):
     with tempfile.TemporaryDirectory(prefix="ferricjs-test262-") as directory:
         cwd = Path(directory)
-        entry = cwd / ("case.mjs" if case.variant in {"module", "raw-module"} else "case.js")
         original = source_path.read_bytes()
+        module = case.variant in {"module", "raw-module"}
+        entry = cwd / (source_path.name if module else "case.js")
         entry.write_bytes(b'"use strict";\n' + original if case.variant == "strict" else original)
+        if module and case.phase != "parse":
+            for fixture in source_path.parent.rglob("*"):
+                if fixture != source_path and fixture.suffix in {".js", ".mjs", ".json"} and fixture.is_file():
+                    destination = cwd / fixture.relative_to(source_path.parent)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(fixture, destination)
+        if module and entry.suffix != ".mjs":
+            # Preserve the actual filename when a fixture imports the entry
+            # back through a cycle. The alias only selects the module goal.
+            alias = cwd / (entry.name + ".mjs")
+            alias.symlink_to(entry.name)
+            entry = alias
         output = cwd / "program"
 
         # Parse negatives need no harness evaluation. emit-rust exercises the
         # same direct frontend as build without invoking Cargo if parsing succeeds.
-        parse_only = case.phase == "parse"
-        command = "emit-rust" if parse_only else "build"
+        frontend_only = case.phase in {"parse", "resolution"}
+        command = "emit-rust" if frontend_only else "build"
         argv = [args.shipment, command, entry, "-o", output]
-        if not parse_only:
+        if not frontend_only:
             argv.append("--aot-only")
         # Cargo publishes a fixed binary name. Isolate targets so parallel
         # tests cannot replace another build's artifact before shipment copies it.
         build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
         build = invoke(argv, cwd=cwd, timeout=args.build_timeout, env=build_env)
         syntax_error = diagnostic(build.stderr, entry, "Boa parse error")
+        resolution_error = diagnostic(build.stderr, entry, "Boa module loading error")
         unsupported = diagnostic(build.stderr, entry, "direct compilation unavailable")
 
         if syntax_error is not None:
             match = ERROR_TYPE.match(syntax_error)
             actual = match.group(1) if match else None
-            if parse_only and actual == case.error_type:
+            if case.phase == "parse" and actual == case.error_type:
                 return Result(case, "passed", "expected parse rejection", syntax_error)
             return Result(case, "failed", "unexpected parse diagnostic", syntax_error)
+        if resolution_error is not None:
+            if "unsupported standalone import" in resolution_error:
+                return Result(case, "unsupported", "standalone module loader contract", resolution_error)
+            match = ERROR_TYPE.match(resolution_error)
+            actual = match.group(1) if match else None
+            if case.phase == "resolution" and actual == case.error_type:
+                return Result(case, "passed", "expected module resolution rejection", resolution_error)
+            return Result(case, "failed", "unexpected module resolution diagnostic", resolution_error)
         if unsupported is not None:
-            if parse_only:
-                return Result(case, "failed", "parser accepted a parse-negative case", unsupported)
+            if frontend_only:
+                return Result(case, "failed", f"unexpected acceptance during {case.phase}", unsupported)
             return Result(case, "unsupported", "direct lowering", unsupported)
         if build.returncode:
             return Result(case, "infrastructure_error", "build failed",
@@ -155,8 +178,8 @@ def build_case(case, source_path, args, env):
         if f"({DIRECT})" not in build.stdout or not output.exists():
             return Result(case, "infrastructure_error", "missing direct build artifact",
                           build.stdout.strip()[-1500:])
-        if parse_only:
-            return Result(case, "failed", "parser accepted a parse-negative case")
+        if frontend_only:
+            return Result(case, "failed", f"unexpected acceptance during {case.phase}")
 
         run_env = dict(env, PATH="")
         try:
@@ -178,14 +201,12 @@ def run_case(case, root, args, env):
     exclusion = outside_profile(case)
     if exclusion:
         return Result(case, "skipped", exclusion)
-    if case.phase != "parse":
-        if case.variant in {"module", "raw-module"}:
-            return Result(case, "unsupported", "native module linking and Test262 host")
+    if case.phase not in {"parse", "resolution"}:
         if case.phase is not None:
             return Result(case, "unsupported", f"native {case.phase} error type reporting")
-        if case.async_test and case.variant != "raw":
+        if case.async_test and case.variant not in {"raw", "raw-module"}:
             return Result(case, "unsupported", "Test262 async harness and job completion")
-        if case.includes or case.variant != "raw":
+        if case.includes or case.variant not in {"raw", "raw-module"}:
             return Result(case, "unsupported", "Test262 realm and harness evaluation")
     try:
         return build_case(case, root / case.path, args, env)
@@ -218,6 +239,9 @@ def summarize(results):
         "counts": {status: totals[status] for status in COUNTS},
         "passed_parse_negatives": sum(
             result.status == "passed" and result.case.phase == "parse" for result in results
+        ),
+        "passed_resolution_negatives": sum(
+            result.status == "passed" and result.case.phase == "resolution" for result in results
         ),
         "executed_binaries": sum(result.executed for result in results),
         "passed_binaries": sum(result.status == "passed" and result.executed for result in results),

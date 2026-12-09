@@ -30,7 +30,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for ES modules, async functions, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for async functions, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -56,6 +56,12 @@ use the general native lowering. Named function expressions, block-level functio
 remain outside
 this subset. Explicit throws preserve their JavaScript values across calls and
 can be handled by native `try`, `catch`, and `finally`.
+
+A `.mjs` entry can also use direct compilation with static relative imports.
+The compiler links live named and default bindings, star re-exports, and
+namespace objects before evaluating the modules. This preserves synchronous
+dependency order and supports cycles. Top-level await and dynamic import
+still require embedded mode.
 
 ## 3. Standalone Embedded Modules & Rust Crate FFI
 

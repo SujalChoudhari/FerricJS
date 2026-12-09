@@ -186,9 +186,14 @@ pub enum Value {
     Object(Rc<RefCell<HashMap<JsText, Value, FxBuildHasher>>>),
     Function(Rc<Callable>),
     Error(Rc<ErrorObject>),
+    Namespace(Rc<Vec<(JsText, Binding)>>),
 }
 
 impl Value {
+    pub fn namespace(exports: Vec<(JsText, Binding)>) -> Self {
+        Self::Namespace(Rc::new(exports))
+    }
+
     pub fn error(name: &'static str, message: impl Into<String>) -> Self {
         Self::Error(Rc::new(ErrorObject { name, message: message.into() }))
     }
@@ -310,6 +315,7 @@ impl Value {
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
+            (Self::Namespace(a), Self::Namespace(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -807,6 +813,10 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             .get(key.as_slice())
             .cloned()
             .unwrap_or(Value::Undefined)),
+        Value::Namespace(exports) => exports
+            .iter()
+            .find(|(name, _)| name.as_ref() == key.as_slice())
+            .map_or(Ok(Value::Undefined), |(_, binding)| binding.get()),
         _ => Err("property read requires an array, string, or object".into()),
     }
 }
@@ -814,6 +824,10 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 #[inline]
 pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
     match target {
+        Value::Namespace(_) => return Err(JsError::Thrown(Value::error(
+            "TypeError",
+            "module namespace properties are read-only",
+        ))),
         Value::Array(values) => {
             if let Value::Number(key) = key {
                 return values.set_numeric(*key, value);
@@ -1219,6 +1233,15 @@ pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
 
 pub fn object_keys(target: Value) -> JsResult<Value> {
     match target {
+        Value::Namespace(exports) => Ok(Value::array(
+            exports
+                .iter()
+                .map(|(name, binding)| {
+                    binding.get()?;
+                    Ok(Value::Text(name.clone()))
+                })
+                .collect::<JsResult<Vec<_>>>()?,
+        )),
         Value::Object(map) => {
             let keys = map
                 .borrow()
