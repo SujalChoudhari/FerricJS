@@ -238,6 +238,18 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn type_of(&self) -> Self {
+        let name = match self {
+            Self::Undefined | Self::Hole => "undefined",
+            Self::Bool(_) => "boolean",
+            Self::Number(_) => "number",
+            Self::Text(_) => "string",
+            Self::Function(_) => "function",
+            _ => "object",
+        };
+        Self::text_vec(name.encode_utf16().collect())
+    }
+
     pub fn namespace(exports: Vec<(JsText, Binding)>) -> Self {
         Self::Namespace(Rc::new(exports))
     }

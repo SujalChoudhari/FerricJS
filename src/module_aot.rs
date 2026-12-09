@@ -5,11 +5,11 @@ use std::{
 };
 
 use boa_ast::{
-    Declaration, ModuleItem, StatementListItem,
+    Declaration, ModuleItem, Statement, StatementListItem,
     declaration::{
         ExportDeclaration, ExportEntry, ImportName, LexicalDeclaration, ReExportImportName,
     },
-    operations::bound_names,
+    operations::{bound_names, var_declared_names},
     scope::Scope,
 };
 use boa_interner::{Interner, Sym};
@@ -35,6 +35,7 @@ struct Plan {
     statements: Vec<ModuleStatement>,
     dependencies: Vec<usize>,
     local: BTreeMap<Sym, (usize, bool)>,
+    var_symbols: BTreeSet<Sym>,
     imports: BTreeMap<Sym, Import>,
     exports: HashMap<ExportName, Export>,
     stars: Vec<usize>,
@@ -150,6 +151,9 @@ fn parse_plan(
                     statements.push(ModuleStatement::Default(expression.clone()));
                     continue;
                 }
+                ExportDeclaration::VarStatement(declaration) => {
+                    StatementListItem::Statement(Statement::Var(declaration.clone()).into())
+                }
                 _ => return Err("export is outside the native subset".into()),
             },
         };
@@ -167,6 +171,10 @@ fn parse_plan(
         }
         statements.push(ModuleStatement::Item(item));
     }
+    let var_symbols: BTreeSet<_> = var_declared_names(&module).into_iter().collect();
+    for &symbol in &var_symbols {
+        slot(symbol, true);
+    }
     let namespace = *next_slot;
     *next_slot += 1;
     Ok(Plan {
@@ -174,6 +182,7 @@ fn parse_plan(
         statements,
         dependencies,
         local,
+        var_symbols,
         imports,
         exports,
         stars,
@@ -349,6 +358,12 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
             }
         }
         output.push_str("]));\n");
+    }
+    for index in &order {
+        for symbol in &plans[*index].var_symbols {
+            let (slot, _) = plans[*index].local[symbol];
+            writeln!(output, "bindings[{slot}].initialize(Value::Undefined);").unwrap();
+        }
     }
     for index in &order {
         writeln!(output, "init{index}(&bindings)?;").unwrap();

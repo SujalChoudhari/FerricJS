@@ -21,3 +21,6 @@ try {
 
 import {asyncCounter} from "./counter.mjs";
 asyncCounter().then(value => console.log("async:" + value));
+
+import {ready} from "./counter.mjs";
+console.log(ready);

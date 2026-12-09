@@ -12,3 +12,5 @@ export default "entry";
 export async function asyncCounter() {
     return await counter;
 }
+
+export var ready = "initialized";

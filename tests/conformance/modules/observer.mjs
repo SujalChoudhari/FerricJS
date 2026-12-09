@@ -10,3 +10,6 @@ try {
 export function observe() {
     return counter;
 }
+
+import {ready} from "./counter.mjs";
+console.log(typeof ready);
