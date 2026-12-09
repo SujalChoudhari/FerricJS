@@ -44,3 +44,34 @@ for (let i = 0; i < 3; i++) {
     saved.push(() => i);
 }
 console.log(saved[0]() + ":" + saved[2]());
+
+function lateCapture() {
+    const read = () => later;
+    try {
+        read();
+    } catch (error) {
+        console.log(error.name);
+    }
+    let later = 17;
+    return read;
+}
+console.log(lateCapture()());
+
+const fixed = 19;
+try {
+    fixed = 20;
+} catch (error) {
+    console.log(error.name);
+}
+console.log(fixed);
+{
+    const fixed = 23;
+    const get = () => fixed;
+    console.log(get());
+}
+try {
+    const missing = 0;
+    missing();
+} catch (error) {
+    console.log(error.name);
+}
