@@ -132,7 +132,10 @@ def build_case(case, source_path, args, env):
         argv = [args.shipment, command, entry, "-o", output]
         if not parse_only:
             argv.append("--aot-only")
-        build = invoke(argv, cwd=cwd, timeout=args.build_timeout, env=env)
+        # Cargo publishes a fixed binary name. Isolate targets so parallel
+        # tests cannot replace another build's artifact before shipment copies it.
+        build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
+        build = invoke(argv, cwd=cwd, timeout=args.build_timeout, env=build_env)
         syntax_error = diagnostic(build.stderr, entry, "Boa parse error")
         unsupported = diagnostic(build.stderr, entry, "direct compilation unavailable")
 
@@ -290,8 +293,6 @@ def main():
         parser.error("no Test262 cases selected")
 
     env = dict(os.environ)
-    # Avoid rebuilds of the generated runtime dependency for each independent program.
-    env["CARGO_TARGET_DIR"] = str(args.shipment.parent / "test262-target")
     with ThreadPoolExecutor(max_workers=args.jobs) as workers:
         results = list(workers.map(lambda case: run_case(case, root, args, env), selected))
 

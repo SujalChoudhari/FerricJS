@@ -9,7 +9,7 @@ node=$(command -v node)
 }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-export CARGO_TARGET_DIR="$(dirname "$shipment")/.."
+export CARGO_TARGET_DIR="$scratch/target"
 
 compare() {
     local fixture=$1 mode=$2 node_status=0 native_status=0

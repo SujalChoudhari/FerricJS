@@ -59,6 +59,7 @@ class Test262RunnerTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, "Test262:AsyncTestComplete\n", "")
                 self.assertIn("--aot-only", argv)
                 self.assertEqual(argv[2].read_bytes(), original)
+                self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), argv[2].parent / "target")
                 argv[4].touch()
                 return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
 
