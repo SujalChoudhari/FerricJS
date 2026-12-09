@@ -53,3 +53,11 @@ profile pass rate was **9.490%** (8,694 of 91,614 variants).
 The follow-up object-rest syntax check passed the six formerly failing
 trailing-comma variants. It validates the assignment, for-in, and for-of
 forms, while keeping trailing commas in object spread expressions legal.
+
+The full rerun with both fixes passed the regression gate. Of 103,454
+variants, 8,700 passed, 82,913 were unsupported, 11,840 were skipped, and
+one failed. There were zero timeouts or infrastructure errors. The AOT
+profile pass rate was **9.496%** (8,700 of 91,614 variants). The passes
+include 8,672 parse-negative variants, 23 resolution-negative variants,
+and five native executions. The remaining failure uses `import defer`
+and expected a resolution error, but the frontend rejected its syntax.
