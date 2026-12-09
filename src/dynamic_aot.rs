@@ -3272,6 +3272,11 @@ impl<'a> Compiler<'a> {
         let mut expression = String::from("{\n");
         let mut names = ReferencedNames::default();
         let _ = body.visit_with(&mut names);
+        for parameter in parameters.as_ref() {
+            if let Some(initializer) = parameter.init() {
+                let _ = names.visit_expression(initializer);
+            }
+        }
         let captured = names.0.iter()
             .filter(|symbol| captures.contains_key(symbol))
             .map(|symbol| symbol.get())
@@ -3290,23 +3295,56 @@ impl<'a> Compiler<'a> {
             let Binding::Identifier(name) = parameter.variable().binding() else {
                 return Err("destructured closure parameters are outside the native subset".into());
             };
-            if parameter.init().is_some() || parameter.is_rest_param() {
-                return Err("default and rest closure parameters are outside the native subset".into());
-            }
             compiler.binding(&mut declared, name.sym(), true)?;
             scope.insert(name.sym(), true);
+            let argument = if parameter.is_rest_param() {
+                format!("Value::array(args.get({index}..).unwrap_or_default().to_vec())")
+            } else {
+                format!("args.get({index}).cloned().unwrap_or(Value::Undefined)")
+            };
+            writeln!(expression, "let arg{index} = {argument};").unwrap();
             writeln!(
                 expression,
-                "let v{} = runtime::Binding::new(args.get({index}).cloned().unwrap_or(Value::Undefined));",
-                name.sym().get()
+                "let v{} = runtime::Binding::uninitialized();",
+                name.sym().get(),
             )
             .unwrap();
         }
         if asynchronous {
             expression.push_str("Ok(runtime::promise::spawn(async move {\n");
         }
+        let mut has_initializers = false;
+        for (index, parameter) in parameters.as_ref().iter().enumerate() {
+            let Binding::Identifier(name) = parameter.variable().binding() else {
+                unreachable!("non-identifier parameters were rejected before emission");
+            };
+            let id = name.sym().get();
+            if let Some(initializer) = parameter.init() {
+                has_initializers = true;
+                let initializer = compiler.expression(initializer, &scope)?;
+                writeln!(
+                    expression,
+                    "if matches!(arg{index}, Value::Undefined) {{ v{id}.initialize({initializer}); }} else {{ v{id}.initialize(arg{index}); }}",
+                )
+                .unwrap();
+            } else {
+                writeln!(expression, "v{id}.initialize(arg{index});").unwrap();
+            }
+        }
+        let var_names = var_declared_names(body);
+        if has_initializers {
+            // Parameter-initializer closures retain the parameter environment, even
+            // when the body declares a var with the same name.
+            for symbol in &var_names {
+                if declared.contains_key(symbol) {
+                    let id = symbol.get();
+                    writeln!(expression, "let v{id} = runtime::Binding::new(v{id}.get()?);")
+                        .unwrap();
+                }
+            }
+        }
         compiler.declare_var_scope(
-            var_declared_names(body),
+            var_names,
             body.statements(),
             &declared,
             &mut scope,
