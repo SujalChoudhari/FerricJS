@@ -53,6 +53,7 @@ for mode in specialized general; do
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"
+    compare prototypes "$mode"
     compare async "$mode"
     compare throw "$mode"
 done

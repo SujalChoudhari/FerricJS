@@ -63,6 +63,11 @@ namespace objects before evaluating the modules. This preserves synchronous
 dependency order and supports cycles. Top-level await and dynamic import
 still require embedded mode.
 
+Ordinary objects support inherited data-property reads, `Object.create`,
+`Object.getPrototypeOf`, `Object.setPrototypeOf`, and own-property checks.
+Explicit prototype objects must be ordinary objects or null. Accessors and
+the full set of built-in prototypes remain outside the direct subset.
+
 Direct builds support async function declarations, async arrows, and
 anonymous async function expressions. Calling one runs the body to its first
 `await` or completion. Resumptions and Promise callbacks run in FIFO jobs.
