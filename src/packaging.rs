@@ -7,7 +7,7 @@ use std::{
 };
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsResult, Source,
+    Context, JsError, JsNativeError, JsResult,
     builtins::promise::PromiseState,
     module::{
         Module, ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer,
@@ -62,14 +62,10 @@ impl ModuleLoader for RecordingLoader {
                 referrer.path().unwrap_or(Path::new("<entry>")).display()
             ))
         })?;
-        let module = Module::parse(
-            Source::from_bytes(&source).with_path(&path),
-            None,
-            &mut context.borrow_mut(),
-        )
-        .map_err(|error| {
-            JsNativeError::syntax().with_message(format!("{}: {error}", path.display()))
-        })?;
+        let module =
+            ferricjs::parse_module(&mut context.borrow_mut(), &source, &path).map_err(|error| {
+                JsNativeError::syntax().with_message(format!("{}: {error}", path.display()))
+            })?;
         self.modules
             .borrow_mut()
             .insert(path, (source, module.clone()));
@@ -108,7 +104,7 @@ pub fn collect(
         })
         .collect();
     *loader.native.borrow_mut() = native;
-    let module = Module::parse(Source::from_bytes(&source).with_path(entry), None, context)?;
+    let module = ferricjs::parse_module(context, &source, entry)?;
     loader
         .modules
         .borrow_mut()

@@ -1,3 +1,4 @@
+mod early_errors;
 pub mod host;
 
 use std::path::Path;
@@ -23,13 +24,25 @@ impl SourceType {
 }
 
 pub fn check(source: &str, path: &Path, source_type: SourceType) -> JsResult<()> {
-    let source = Source::from_bytes(source).with_path(path);
     let mut context = Context::default();
-
     match source_type {
-        SourceType::Script => Script::parse(source, None, &mut context).map(|_| ()),
-        SourceType::Module => Module::parse(source, None, &mut context).map(|_| ()),
+        SourceType::Script => {
+            Script::parse(
+                Source::from_bytes(source).with_path(path),
+                None,
+                &mut context,
+            )?;
+            early_errors::check(source, path, source_type)
+        }
+        SourceType::Module => parse_module(&mut context, source, path).map(|_| ()),
     }
+}
+
+/// Parse a module in the caller's context and apply FerricJS early errors.
+pub fn parse_module(context: &mut Context, source: &str, path: &Path) -> JsResult<Module> {
+    let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
+    early_errors::check(source, path, SourceType::Module)?;
+    Ok(module)
 }
 
 pub fn evaluate_script(context: &mut Context, source: &str, path: &Path) -> JsResult<JsValue> {
@@ -54,7 +67,7 @@ pub fn evaluate_module(
     source: &str,
     path: &Path,
 ) -> JsResult<boa_engine::object::builtins::JsPromise> {
-    let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
+    let module = parse_module(context, source, path)?;
     Ok(evaluate_loaded_module(context, &module))
 }
 
