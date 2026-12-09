@@ -33,6 +33,7 @@ impl From<&str> for JsError {
 impl fmt::Display for JsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Thrown(Value::Error(error)) => write!(formatter, "{}: {}", error.name, error.message),
             Self::Thrown(value) => match value.primitive_text() {
                 Ok(text) => formatter.write_str(&String::from_utf16_lossy(&text)),
                 Err(error) => error.fmt(formatter),
@@ -50,25 +51,51 @@ pub enum Completion {
 }
 
 #[derive(Clone)]
-pub struct Binding(Rc<RefCell<Value>>);
+pub struct Binding(Rc<RefCell<Option<Value>>>);
 
 impl Binding {
     pub fn new(value: Value) -> Self {
-        Self(Rc::new(RefCell::new(value)))
+        Self(Rc::new(RefCell::new(Some(value))))
     }
 
-    pub fn get(&self) -> Value {
-        self.0.borrow().clone()
+    pub fn uninitialized() -> Self {
+        Self(Rc::default())
     }
 
-    pub fn set(&self, value: Value) -> Value {
-        *self.0.borrow_mut() = value.clone();
-        value
+    pub fn initialize(&self, value: Value) {
+        *self.0.borrow_mut() = Some(value);
+    }
+
+    fn before_initialization() -> JsError {
+        JsError::Thrown(Value::error(
+            "ReferenceError",
+            "Cannot access a lexical binding before initialization",
+        ))
+    }
+
+    pub fn get(&self) -> JsResult<Value> {
+        self.0.borrow().clone().ok_or_else(Self::before_initialization)
+    }
+
+    pub fn set(&self, value: Value, mutable: bool) -> JsResult<Value> {
+        let mut slot = self.0.borrow_mut();
+        if slot.is_none() {
+            return Err(Self::before_initialization());
+        }
+        if !mutable {
+            return Err(JsError::Thrown(Value::error("TypeError", "assignment to a constant binding")));
+        }
+        *slot = Some(value.clone());
+        Ok(value)
     }
 }
 
 type Callable = dyn Fn(&[Value]) -> JsResult<Value>;
 
+pub struct ErrorObject {
+    name: &'static str,
+    message: String,
+}
 #[derive(Clone, Default)]
 pub struct FxBuildHasher;
 
@@ -158,9 +185,14 @@ pub enum Value {
     Array(ArrayHandle),
     Object(Rc<RefCell<HashMap<JsText, Value, FxBuildHasher>>>),
     Function(Rc<Callable>),
+    Error(Rc<ErrorObject>),
 }
 
 impl Value {
+    pub fn error(name: &'static str, message: impl Into<String>) -> Self {
+        Self::Error(Rc::new(ErrorObject { name, message: message.into() }))
+    }
+
     pub fn function(body: impl Fn(&[Value]) -> JsResult<Value> + 'static) -> Self {
         Self::Function(Rc::new(body))
     }
@@ -168,7 +200,7 @@ impl Value {
     pub fn call(self, args: &[Value]) -> JsResult<Value> {
         match self {
             Self::Function(body) => body(args),
-            _ => Err("attempted to call a non-function".into()),
+            _ => Err(JsError::Thrown(Self::error("TypeError", "value is not a function"))),
         }
     }
 
@@ -277,6 +309,7 @@ impl Value {
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(&a.0, &b.0),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
+            (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -742,6 +775,19 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
     }
     let key = key.primitive_text()?;
     match target {
+        Value::Error(error) => {
+            const NAME: &[u16] = &[110, 97, 109, 101];
+            const MESSAGE: &[u16] = &[109, 101, 115, 115, 97, 103, 101];
+            Ok(match key.as_slice() {
+                NAME => Value::text_vec(error.name.encode_utf16().collect()),
+                MESSAGE => Value::text_vec(error.message.encode_utf16().collect()),
+                _ => Value::Undefined,
+            })
+        }
+        Value::Null | Value::Undefined => Err(JsError::Thrown(Value::error(
+            "TypeError",
+            "cannot read a property of null or undefined",
+        ))),
         Value::Array(values) => {
             if length_key(&key) {
                 return Ok(Value::Number(values.len()));

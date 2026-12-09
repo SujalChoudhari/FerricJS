@@ -58,15 +58,11 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         .parse_script(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let items = script.statements().statements();
-    let shared_bindings = items
-        .iter()
-        .any(|item| item.visit_with(&mut ClosureFinder).is_break());
-    // A caught value can have any type, and unwinding can bypass inferred assignments.
-    let specialize = specialize
-        && !shared_bindings
-        && !items
-            .iter()
-            .any(|item| item.visit_with(&mut TryFinder).is_break());
+    // Closures can mutate captured bindings, and unwinding can bypass assignments.
+    let shared_bindings = items.iter().any(|item| {
+        item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
+    });
+    let specialize = specialize && !shared_bindings;
     let intrinsics = Intrinsics {
         length: interner.get("length"),
         number: interner.get("Number"),
@@ -142,6 +138,7 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     };
     out.push_str("fn run() -> JsResult<Value> {\n");
     let mut locals = Locals::new();
+    compiler.declare_shared_scope(items, &mut locals, &mut out)?;
     for item in items {
         if function(item).is_none() {
             compiler.item(item, &mut locals, false, &mut out)?;
@@ -396,6 +393,7 @@ impl Compiler<'_> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
+        self.declare_shared_scope(items, locals, out)?;
         let mut idx = 0;
         while idx < items.len() {
             if self.specialize
@@ -456,6 +454,41 @@ impl Compiler<'_> {
             self.item(&items[idx], locals, in_function, out)?;
             idx += 1;
         }
+        Ok(())
+    }
+
+    fn declare_shared_scope(
+        &self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        out: &mut String,
+    ) -> Result<()> {
+        if !self.shared_bindings {
+            return Ok(());
+        }
+        let mut declarations = Locals::new();
+        for item in items {
+            let StatementListItem::Declaration(declaration) = item else {
+                continue;
+            };
+            let Declaration::Lexical(lexical) = declaration.as_ref() else {
+                continue;
+            };
+            let (variables, mutable) = match lexical {
+                LexicalDeclaration::Let(variables) => (variables, true),
+                LexicalDeclaration::Const(variables) => (variables, false),
+                _ => return Err("unsupported lexical declaration".into()),
+            };
+            for variable in variables.as_ref() {
+                let Binding::Identifier(name) = variable.binding() else {
+                    return Err("destructuring is outside the native subset".into());
+                };
+                self.binding(&mut declarations, name.sym(), mutable)?;
+                writeln!(out, "let mut v{} = runtime::Binding::uninitialized();", name.sym().get())
+                    .unwrap();
+            }
+        }
+        locals.extend(declarations);
         Ok(())
     }
 
@@ -587,13 +620,15 @@ impl Compiler<'_> {
                             .transpose()?
                             .unwrap_or_else(|| "Value::Undefined".into());
                         if self.shared_bindings {
-                            writeln!(out, "let mut v{} = runtime::Binding::new({init});", sym.get())
+                            writeln!(out, "v{}.initialize({init});", sym.get())
                                 .unwrap();
                         } else {
                             writeln!(out, "let {modifier}v{} = {init};", sym.get()).unwrap();
                         }
                     }
-                    self.binding(locals, sym, mutable)?;
+                    if !self.shared_bindings {
+                        self.binding(locals, sym, mutable)?;
+                    }
                 }
                 Ok(())
             }
@@ -693,6 +728,7 @@ impl Compiler<'_> {
                             let item = StatementListItem::Declaration(
                                 boa_ast::Declaration::Lexical(lex.declaration().clone()).into(),
                             );
+                            self.declare_shared_scope(std::slice::from_ref(&item), &mut scope, out)?;
                             self.item(&item, &mut scope, in_function, out)?;
                         }
                         ForLoopInitializer::Expression(expr) => {
@@ -712,7 +748,7 @@ impl Compiler<'_> {
                 };
                 out.push_str("let mut _for_first = true;\nloop {\n");
                 for name in per_iteration {
-                    writeln!(out, "v{name} = runtime::Binding::new(v{name}.get());").unwrap();
+                    writeln!(out, "v{name} = runtime::Binding::new(v{name}.get()?);").unwrap();
                 }
                 if let Some(final_expr) = loop_.final_expr() {
                     if self.specialize {
@@ -2125,7 +2161,7 @@ impl Compiler<'_> {
                 let symbol = name.sym();
                 if locals.contains_key(&symbol) {
                     if self.shared_bindings {
-                        return Ok(format!("v{}.get()", symbol.get()));
+                        return Ok(format!("v{}.get()?", symbol.get()));
                     }
                     let fact = self.facts.binding(symbol);
                     if fact == Fact::Int {
@@ -2300,13 +2336,14 @@ impl Compiler<'_> {
                 if assign.op() == AssignOp::Assign {
                     match assign.lhs() {
                         AssignTarget::Identifier(name)
-                            if locals.get(&name.sym()) == Some(&true) =>
+                            if self.can_assign_binding(locals, name.sym()) =>
                         {
                             let sym = name.sym();
                             let name = sym.get();
                             if self.shared_bindings {
                                 let rhs = self.expression(assign.rhs(), locals)?;
-                                return Ok(format!("v{name}.set({rhs})"));
+                                let mutable = locals[&sym];
+                                return Ok(format!("v{name}.set({rhs}, {mutable})?"));
                             }
                             let fact = self.facts.binding(sym);
                             if fact == Fact::Int {
@@ -2389,15 +2426,16 @@ impl Compiler<'_> {
                     let bin_op = compound_to_binary(assign.op()).ok_or_else(unsupported)?;
                     match assign.lhs() {
                         AssignTarget::Identifier(name)
-                            if locals.get(&name.sym()) == Some(&true) =>
+                            if self.can_assign_binding(locals, name.sym()) =>
                         {
                             let sym = name.sym();
                             let id = sym.get();
                             if self.shared_bindings {
                                 let rhs = self.expression(assign.rhs(), locals)?;
-                                let value = binary_code(bin_op, &format!("v{id}.get()"), &rhs)
+                                let value = binary_code(bin_op, &format!("v{id}.get()?"), &rhs)
                                     .ok_or_else(unsupported)?;
-                                return Ok(format!("v{id}.set({value})"));
+                                let mutable = locals[&sym];
+                                return Ok(format!("v{id}.set({value}, {mutable})?"));
                             }
                             if self.facts.binding(sym) == Fact::Int {
                                 if let Some(int_expr) = int_compound_code(
@@ -2560,13 +2598,14 @@ impl Compiler<'_> {
                     UpdateOp::IncrementPost | UpdateOp::DecrementPost
                 );
                 match update.target() {
-                    UpdateTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
+                    UpdateTarget::Identifier(name) if self.can_assign_binding(locals, name.sym()) => {
                         let sym = name.sym();
                         let id = sym.get();
                         if self.shared_bindings {
                             let result = if is_post { "old" } else { "old + delta" };
+                            let mutable = locals[&sym];
                             return Ok(format!(
-                                "{{ let old = v{id}.get().number()?; let delta = {delta}; v{id}.set(Value::Number(old + delta)); Value::Number({result}) }}"
+                                "{{ let old = v{id}.get()?.number()?; let delta = {delta}; v{id}.set(Value::Number(old + delta), {mutable})?; Value::Number({result}) }}"
                             ));
                         }
                         if self.facts.binding(sym) == Fact::Int {
@@ -2738,7 +2777,7 @@ impl Compiler<'_> {
                     Expression::Identifier(name)
                         if self.shared_bindings && locals.contains_key(&name.sym()) =>
                     {
-                        format!("v{}.get().call(&[{}])?", name.sym().get(), args.join(", "))
+                        format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
                     }
                     Expression::Identifier(name) => {
                         match (self.name(name.sym()), args.as_slice()) {
@@ -2887,6 +2926,10 @@ impl Compiler<'_> {
             }
             _ => return Err(unsupported()),
         })
+    }
+
+    fn can_assign_binding(&self, locals: &Locals, symbol: Sym) -> bool {
+        locals.get(&symbol).is_some_and(|mutable| *mutable || self.shared_bindings)
     }
 
     fn closure(

@@ -54,3 +54,16 @@ try {
 } catch {
     console.log("optional catch binding");
 }
+
+try {
+    console.log(uninitialized);
+    const uninitialized = 1;
+} catch (error) {
+    console.log(error.name);
+}
+try {
+    const empty = null;
+    console.log(empty.property);
+} catch (error) {
+    console.log(error.name);
+}
