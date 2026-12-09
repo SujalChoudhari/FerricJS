@@ -8,3 +8,7 @@ export function increment() {
     counter++;
 }
 export default "entry";
+
+export async function asyncCounter() {
+    return await counter;
+}

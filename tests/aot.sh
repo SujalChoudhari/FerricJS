@@ -23,14 +23,14 @@ cmp "$scratch/emitted.out" "$scratch/direct.out"
 node examples/aot/numbers.js > "$scratch/reference.out"
 cmp "$scratch/reference.out" "$scratch/direct.out"
 
-printf 'const unused = async () => 0;\n' > "$scratch/runtime.js"
+printf 'const unused = function * () { yield 0; };\n' > "$scratch/runtime.js"
 cat examples/aot/numbers.js >> "$scratch/runtime.js"
 "$shipment" build --embedded "$scratch/runtime.js" -o "$scratch/runtime" | grep -F 'embedded Boa runtime'
 "$scratch/runtime" > "$scratch/runtime.out"
 cmp "$scratch/runtime.out" "$scratch/direct.out"
 
 if "$shipment" build "$scratch/runtime.js" --aot-only -o "$scratch/direct" 2>"$scratch/aot-error"; then
-    echo 'Direct-only build unexpectedly accepted an async arrow function' >&2
+    echo 'Direct-only build unexpectedly accepted a generator function' >&2
     exit 1
 fi
 grep -E 'line 1, col [0-9]+: expression is outside the native subset' "$scratch/aot-error"

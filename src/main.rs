@@ -319,6 +319,10 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             src.join("runtime.rs"),
             include_str!("../templates/aot/runtime.rs"),
         )?;
+        fs::write(
+            src.join("promise.rs"),
+            include_str!("../templates/aot/promise.rs"),
+        )?;
         return Ok(());
     }
 

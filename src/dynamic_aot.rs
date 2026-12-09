@@ -20,7 +20,8 @@ use boa_ast::{
         },
     },
     function::{
-        ArrowFunction, FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
+        ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
+        FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
     },
     property::PropertyName,
     scope::Scope,
@@ -35,7 +36,7 @@ type Locals = HashMap<Sym, bool>;
 pub const RUST_PREAMBLE: &str =
     "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n";
 pub const RUST_MAIN: &str =
-    "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => std::process::ExitCode::SUCCESS,\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
+    "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
 
 pub enum ModuleStatement {
     Item(StatementListItem),
@@ -61,9 +62,9 @@ pub fn lower_module_body(
     for item in items {
         match item {
             ModuleStatement::Item(item) => {
-                if let Some(declaration) = function(item) {
-                    let value = compiler.closure(declaration.parameters(), declaration.body(), &locals)?;
-                    writeln!(initialize, "v{}.initialize({value});", declaration.name().sym().get()).unwrap();
+                if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
+                    let value = compiler.closure(parameters, body, &locals, asynchronous)?;
+                    writeln!(initialize, "v{}.initialize({value});", symbol.get()).unwrap();
                 } else {
                     compiler.item(item, &mut locals, false, &mut evaluate)?;
                 }
@@ -98,6 +99,18 @@ impl Visitor<'_> for ClosureFinder {
     }
 
     fn visit_function_expression(&mut self, _: &FunctionExpression) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_async_arrow_function(&mut self, _: &AsyncArrowFunction) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_async_function_expression(&mut self, _: &AsyncFunctionExpression) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_async_function_declaration(&mut self, _: &AsyncFunctionDeclaration) -> ControlFlow<()> {
         ControlFlow::Break(())
     }
 }
@@ -200,6 +213,21 @@ fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
     None
 }
 
+fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterList, &FunctionBody, bool)> {
+    let StatementListItem::Declaration(declaration) = item else {
+        return None;
+    };
+    match declaration.as_ref() {
+        Declaration::FunctionDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), false))
+        }
+        Declaration::AsyncFunctionDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), true))
+        }
+        _ => None,
+    }
+}
+
 struct Compiler<'a> {
     interner: &'a Interner,
     functions: HashMap<Sym, usize>,
@@ -216,6 +244,7 @@ struct Compiler<'a> {
     loop_depth: usize,
     completion_boundary: Option<usize>,
     shared_bindings: bool,
+    asynchronous: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -260,6 +289,7 @@ impl<'a> Compiler<'a> {
             loop_depth: 0,
             completion_boundary: None,
             shared_bindings,
+            asynchronous: false,
             specialize,
         }
     }
@@ -285,6 +315,7 @@ impl<'a> Compiler<'a> {
                     | "NaN"
                     | "Error"
                     | "performance"
+                    | "Promise"
             )
         )
     }
@@ -554,8 +585,7 @@ impl<'a> Compiler<'a> {
         }
         let mut declarations = Locals::new();
         for item in items {
-            if let Some(function) = function(item) {
-                let symbol = function.name().sym();
+            if let Some((symbol, _, _, _)) = general_function(item) {
                 self.binding(&mut declarations, symbol, true)?;
                 writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
                     .unwrap();
@@ -582,9 +612,9 @@ impl<'a> Compiler<'a> {
             }
         }
         locals.extend(declarations);
-        for declaration in items.iter().filter_map(function) {
-            let value = self.closure(declaration.parameters(), declaration.body(), locals)?;
-            writeln!(out, "v{}.initialize({value});", declaration.name().sym().get()).unwrap();
+        for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
+            let value = self.closure(parameters, body, locals, asynchronous)?;
+            writeln!(out, "v{}.initialize({value});", symbol.get()).unwrap();
         }
         Ok(())
     }
@@ -601,7 +631,7 @@ impl<'a> Compiler<'a> {
                 self.statement(statement, locals, in_function, out)
             }
             StatementListItem::Declaration(declaration) => {
-                if self.shared_bindings && matches!(declaration.as_ref(), Declaration::FunctionDeclaration(_)) {
+                if self.shared_bindings && general_function(item).is_some() {
                     return Ok(());
                 }
                 let Declaration::Lexical(declaration) = declaration.as_ref() else {
@@ -907,7 +937,7 @@ impl<'a> Compiler<'a> {
                 self.try_statement(try_, locals, in_function, out)?;
             }
             Statement::Block(block) => {
-                if self.shared_bindings && block.statement_list().statements().iter().any(|item| function(item).is_some()) {
+                if self.shared_bindings && block.statement_list().statements().iter().any(|item| general_function(item).is_some()) {
                     return Err("block-level function declarations are outside the native subset".into());
                 }
                 out.push_str("{\n");
@@ -1051,10 +1081,14 @@ impl<'a> Compiler<'a> {
         parameter: Option<&Binding>,
         out: &mut String,
     ) -> Result<()> {
-        if self.shared_bindings && block.statement_list().statements().iter().any(|item| function(item).is_some()) {
+        if self.shared_bindings && block.statement_list().statements().iter().any(|item| general_function(item).is_some()) {
             return Err("block-level function declarations are outside the native subset".into());
         }
-        out.push_str("(|| -> JsResult<runtime::Completion> {\n");
+        if self.asynchronous {
+            out.push_str("(async {\n");
+        } else {
+            out.push_str("(|| -> JsResult<runtime::Completion> {\n");
+        }
         let mut scope = locals.clone();
         if let Some(parameter) = parameter {
             let Binding::Identifier(name) = parameter else {
@@ -1080,7 +1114,11 @@ impl<'a> Compiler<'a> {
         );
         self.completion_boundary = boundary;
         result?;
-        out.push_str("Ok(runtime::Completion::Normal)\n})()");
+        if self.asynchronous {
+            out.push_str("Ok::<_, runtime::JsError>(runtime::Completion::Normal)\n}).await");
+        } else {
+            out.push_str("Ok(runtime::Completion::Normal)\n})()");
+        }
         Ok(())
     }
 
@@ -2311,10 +2349,20 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expression::ArrowFunction(function) => {
-                self.closure(function.parameters(), function.body(), locals)?
+                self.closure(function.parameters(), function.body(), locals, false)?
             }
             Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals)?
+                self.closure(function.parameters(), function.body(), locals, false)?
+            }
+            Expression::AsyncArrowFunction(function) => {
+                self.closure(function.parameters(), function.body(), locals, true)?
+            }
+            Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
+                self.closure(function.parameters(), function.body(), locals, true)?
+            }
+            Expression::Await(await_) if self.asynchronous => {
+                let operand = self.expression(await_.target(), locals)?;
+                format!("runtime::promise::await_value({operand}).await?")
             }
             Expression::Parenthesized(inner) => self.expression(inner.expression(), locals)?,
             Expression::ArrayLiteral(array) => {
@@ -2938,6 +2986,14 @@ impl<'a> Compiler<'a> {
                                 "Value::text(&[runtime::to_u32(({}).number()?) as u16])",
                                 args[0]
                             )
+                        } else if target_name == Some("Promise")
+                            && matches!(method, "resolve" | "reject")
+                        {
+                            let helper = if method == "resolve" { "resolved" } else { "rejected" };
+                            format!(
+                                "runtime::promise::{helper}([{}].first().cloned().unwrap_or(Value::Undefined))",
+                                args.join(", ")
+                            )
                         } else if target_name == Some("Math") {
                             math_call(method, &args).ok_or_else(unsupported)?
                         } else if self.specialize
@@ -2993,6 +3049,8 @@ impl<'a> Compiler<'a> {
                                 | "fill"
                                 | "join"
                                 | "reverse"
+                                | "then"
+                                | "catch"
                         ) {
                             let receiver = self.expression(property.target(), locals)?;
                             format!(
@@ -3024,6 +3082,16 @@ impl<'a> Compiler<'a> {
                         .map(|arg| self.expression(arg, locals))
                         .collect::<Result<Vec<_>>>()?;
                     format!("runtime::array_new(vec![{}])?", args.join(", "))
+                } else if let Expression::Identifier(name) = call.function()
+                    && self.name(name.sym()) == Some("Promise")
+                    && !locals.contains_key(&name.sym())
+                {
+                    let args = call.args().iter().map(|arg| self.expression(arg, locals))
+                        .collect::<Result<Vec<_>>>()?;
+                    format!(
+                        "runtime::promise::construct([{}].first().cloned().unwrap_or(Value::Undefined))?",
+                        args.join(", ")
+                    )
                 } else {
                     return Err(unsupported());
                 }
@@ -3041,6 +3109,7 @@ impl<'a> Compiler<'a> {
         parameters: &FormalParameterList,
         body: &FunctionBody,
         captures: &Locals,
+        asynchronous: bool,
     ) -> Result<String> {
         let mut compiler = Self {
             interner: self.interner,
@@ -3058,16 +3127,25 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
+            asynchronous,
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");
         let mut names = ReferencedNames::default();
         let _ = body.visit_with(&mut names);
-        for symbol in names.0.iter().filter(|symbol| captures.contains_key(symbol)) {
-            let id = symbol.get();
+        let captured = names.0.iter()
+            .filter(|symbol| captures.contains_key(symbol))
+            .map(|symbol| symbol.get())
+            .collect::<Vec<_>>();
+        for id in &captured {
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
         expression.push_str("Value::function(move |args| {\n");
+        if asynchronous {
+            for id in &captured {
+                writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
+            }
+        }
         let mut declared = Locals::new();
         for (index, parameter) in parameters.as_ref().iter().enumerate() {
             let Binding::Identifier(name) = parameter.variable().binding() else {
@@ -3085,8 +3163,15 @@ impl<'a> Compiler<'a> {
             )
             .unwrap();
         }
+        if asynchronous {
+            expression.push_str("Ok(runtime::promise::spawn(async move {\n");
+        }
         compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
-        expression.push_str("Ok(Value::Undefined)\n})\n}");
+        expression.push_str("Ok(Value::Undefined)\n");
+        if asynchronous {
+            expression.push_str("}))\n");
+        }
+        expression.push_str("})\n}");
         Ok(expression)
     }
 }

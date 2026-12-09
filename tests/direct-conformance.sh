@@ -51,13 +51,14 @@ for mode in specialized general; do
     compare closures "$mode"
     compare function-bindings "$mode"
     compare properties "$mode"
+    compare async "$mode"
     compare throw "$mode"
 done
 
 cp "$scratch/direct" "$scratch/original"
-printf '\nconst arrow = async () => 1;\n' > "$scratch/unsupported.js"
+printf '\nconst generator = function * () { yield 1; };\n' > "$scratch/unsupported.js"
 if "$shipment" build "$scratch/unsupported.js" --aot-only -o "$scratch/direct" 2> "$scratch/error"; then
-    echo 'Native build unexpectedly accepted an async arrow function.' >&2
+    echo 'Native build unexpectedly accepted a generator function.' >&2
     exit 1
 fi
 grep -E 'unsupported\.js: direct compilation unavailable: line 2, col [0-9]+' "$scratch/error"

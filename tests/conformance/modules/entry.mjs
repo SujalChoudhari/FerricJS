@@ -18,3 +18,6 @@ try {
 } catch (error) {
     console.log(error.name);
 }
+
+import {asyncCounter} from "./counter.mjs";
+asyncCounter().then(value => console.log("async:" + value));

@@ -30,7 +30,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for async functions, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for top-level await, dynamic import, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -62,6 +62,14 @@ The compiler links live named and default bindings, star re-exports, and
 namespace objects before evaluating the modules. This preserves synchronous
 dependency order and supports cycles. Top-level await and dynamic import
 still require embedded mode.
+
+Direct builds support async function declarations, async arrows, and
+anonymous async function expressions. Calling one runs the body to its first
+`await` or completion. Resumptions and Promise callbacks run in FIFO jobs.
+The standalone driver drains those jobs after the entry finishes. The native
+Promise subset includes construction, `resolve`, `reject`, `then`, and
+`catch`. Host rejection reporting and browser event integration remain
+outside this direct subset.
 
 ## 3. Standalone Embedded Modules & Rust Crate FFI
 

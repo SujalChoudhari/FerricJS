@@ -140,6 +140,11 @@ fn parse_plan(
                         Declaration::FunctionDeclaration(function.clone()).into(),
                     )
                 }
+                ExportDeclaration::DefaultAsyncFunctionDeclaration(function) => {
+                    StatementListItem::Declaration(
+                        Declaration::AsyncFunctionDeclaration(function.clone()).into(),
+                    )
+                }
                 ExportDeclaration::DefaultAssignmentExpression(expression) => {
                     slot(Sym::DEFAULT_EXPORT, false);
                     statements.push(ModuleStatement::Default(expression.clone()));
@@ -152,7 +157,8 @@ fn parse_plan(
             let mutable = match declaration.as_ref() {
                 Declaration::Lexical(LexicalDeclaration::Const(_)) => false,
                 Declaration::Lexical(LexicalDeclaration::Let(_))
-                | Declaration::FunctionDeclaration(_) => true,
+                | Declaration::FunctionDeclaration(_)
+                | Declaration::AsyncFunctionDeclaration(_) => true,
                 _ => return Err("module declaration is outside the native subset".into()),
             };
             for symbol in bound_names(declaration.as_ref()) {

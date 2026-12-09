@@ -11,8 +11,12 @@ use std::{
     rc::Rc,
 };
 
+#[path = "promise.rs"]
+pub mod promise;
+
 pub type JsResult<T> = Result<T, JsError>;
 
+#[derive(Clone)]
 pub enum JsError {
     Thrown(Value),
     Runtime(String),
@@ -230,6 +234,7 @@ pub enum Value {
     Function(Rc<Callable>),
     Error(Rc<ErrorObject>),
     Namespace(Rc<Vec<(JsText, Binding)>>),
+    Promise(promise::PromiseHandle),
 }
 
 impl Value {
@@ -359,6 +364,7 @@ impl Value {
             (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             (Self::Namespace(a), Self::Namespace(b)) => Rc::ptr_eq(a, b),
+            (Self::Promise(a), Self::Promise(b)) => a.same(b),
             _ => false,
         }
     }
@@ -902,6 +908,18 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
 }
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
+    if let Value::Promise(promise) = target {
+        let first = args.first().cloned().unwrap_or(Value::Undefined);
+        return match key {
+            "then" => Ok(promise.then(first, args.get(1).cloned().unwrap_or(Value::Undefined))),
+            "catch" => Ok(promise.then(Value::Undefined, first)),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "unsupported Promise method"))),
+        };
+    }
+    if matches!(key, "then" | "catch") && matches!(target, Value::Object(_) | Value::Namespace(_)) {
+        let name = Value::text_vec(key.encode_utf16().collect());
+        return get(&target, &name)?.call(&args);
+    }
     match (target, key, args.as_slice()) {
         (Value::Array(values), "push", args) => Ok(values.push(args)),
         (Value::Array(values), "pop", []) => Ok(values.pop()),
