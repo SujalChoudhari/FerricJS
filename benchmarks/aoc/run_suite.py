@@ -95,6 +95,9 @@ def main():
     os.environ.setdefault("CARGO_TARGET_DIR", str(shipment.parent.parent))
 
     manifest = json.loads(args.manifest.read_text())
+    oracle_answers = {}
+    if args.manifest.resolve() == AOC_DIR / "manifest.json":
+        oracle_answers = json.loads((AOC_DIR / "answers.json").read_text())
     slugs = sorted(manifest.keys())
     if args.only:
         wanted = set(args.only.split(","))
@@ -121,7 +124,12 @@ def main():
             # 1. Correctness check on small & stress against Node
             for kind, fix in (("small", small_fix), ("stress", stress_fix)):
                 node_out, _, _ = run_cmd(["node", NODE_REF, solver, fix], timeout=60)
-                expected = node_out.strip().splitlines()[0]
+                reference = node_out.strip().splitlines()[0]
+                expected = oracle_answers.get(slug, {}).get(kind, reference)
+                if reference != expected:
+                    raise RuntimeError(
+                        f"{slug} ({kind}): Node returned {reference!r}, oracle expected {expected!r}"
+                    )
                 nat_out, _, _ = run_cmd([typed_exe, fix], timeout=60)
                 actual = nat_out.strip().splitlines()[0]
                 if actual != expected:
@@ -139,6 +147,7 @@ def main():
             )
 
             general_stats = None
+            general_error = None
             if not args.skip_general:
                 try:
                     gen_exe, _, _ = build_workload(
@@ -149,8 +158,8 @@ def main():
                         ["--no-type-specialization"],
                     )
                     general_stats = measure_cmd([gen_exe, stress_fix], expected, args.repetitions)
-                except RuntimeError:
-                    general_stats = None
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    general_error = str(error)
 
             row = {
                 "slug": slug,
@@ -162,6 +171,13 @@ def main():
                 "node_solver_ms": node_stats["solver_median"],
                 "node_cli_ms": node_stats["cli_median"],
                 "general_solver_ms": general_stats["solver_median"] if general_stats else None,
+                "general_cli_ms": general_stats["cli_median"] if general_stats else None,
+                "general_error": general_error,
+                "solver_samples_ms": {
+                    "typed": typed_stats["samples"],
+                    "node": node_stats["samples"],
+                    "general": general_stats["samples"] if general_stats else [],
+                },
             }
             results.append(row)
             ratio = row["node_solver_ms"] / max(row["typed_solver_ms"], 1e-6)
