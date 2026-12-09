@@ -1,0 +1,184 @@
+{
+  "schema": 1,
+  "test262_revision": "d13898713a32f2078d86b3248e03c3dd5bd8fbcd",
+  "selection": [
+    "language/comments/hashbang/*"
+  ],
+  "results": [
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-bang-041.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-bang-u0021.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-bang-u21.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-bang-x21.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-hash-043.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-hash-u0023.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-hash-u23.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-hash-x23.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/escaped-hashbang.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/function-body.js",
+        "variant": "sloppy"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/function-body.js",
+        "variant": "strict"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/line-terminator-carriage-return.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/line-terminator-line-separator.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/line-terminator-paragraph-separator.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/multi-line-comment.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/not-empty.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-directive-prologue-sc.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-directive-prologue.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-empty-statement.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-hashbang.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-line-comment.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-multi-line-comment.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/preceding-whitespace.js",
+        "variant": "raw"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/statement-block.js",
+        "variant": "sloppy"
+      },
+      "status": "passed"
+    },
+    {
+      "case": {
+        "path": "language/comments/hashbang/statement-block.js",
+        "variant": "strict"
+      },
+      "status": "passed"
+    }
+  ]
+}

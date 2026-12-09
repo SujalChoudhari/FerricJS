@@ -1,0 +1,91 @@
+from pathlib import Path
+from types import SimpleNamespace
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test262 import Case, cases_for, run_case, summarize
+
+
+class Test262RunnerTests(unittest.TestCase):
+    def test_source_variants(self):
+        self.assertEqual(
+            [case.variant for case in cases_for("language/test.js", "/*---\n---*/")],
+            ["sloppy", "strict"],
+        )
+        for flags, variant in [
+            ("onlyStrict", "strict"), ("noStrict", "sloppy"),
+            ("raw", "raw"), ("module", "module"), ("raw, module", "raw-module"),
+        ]:
+            (case,) = cases_for("language/test.js", f"/*---\nflags: [{flags}]\n---*/")
+            self.assertEqual(case.variant, variant)
+
+    def test_phase_and_error_type_must_match(self):
+        args = SimpleNamespace(shipment="shipment", build_timeout=1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "language").mkdir()
+            (root / "language/test.js").write_text("let = ;", encoding="utf-8")
+            (case,) = cases_for(
+                "language/test.js",
+                "/*---\nflags: [onlyStrict]\nnegative: {phase: parse, type: SyntaxError}\n---*/",
+            )
+
+            def rejected(argv, **options):
+                self.assertEqual(argv[1], "emit-rust")
+                self.assertTrue(argv[2].read_bytes().startswith(b'"use strict";\n'))
+                return subprocess.CompletedProcess(
+                    argv, 1, "", f"shipment: {argv[2]}: Boa parse error: SyntaxError: test"
+                )
+
+            with patch("test262.invoke", side_effect=rejected):
+                self.assertEqual(run_case(case, root, args, {}).status, "passed")
+            with patch("test262.invoke", return_value=subprocess.CompletedProcess([], 1, "", "oops")):
+                self.assertEqual(run_case(case, root, args, {}).status, "infrastructure_error")
+
+    def test_raw_binary_execution_checks_execution_mode(self):
+        args = SimpleNamespace(shipment="shipment", build_timeout=1, run_timeout=1)
+        case = Case("language/test.js", "raw", (), (), True, None, None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "language").mkdir()
+            original = b"// raw source\r\n"
+            (root / "language/test.js").write_bytes(original)
+
+            def invoke(argv, **options):
+                if len(argv) == 1:
+                    self.assertEqual(options["env"]["PATH"], "")
+                    return subprocess.CompletedProcess(argv, 0, "Test262:AsyncTestComplete\n", "")
+                self.assertIn("--aot-only", argv)
+                self.assertEqual(argv[2].read_bytes(), original)
+                argv[4].touch()
+                return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
+
+            with patch("test262.invoke", side_effect=invoke):
+                result = run_case(case, root, args, {})
+            self.assertEqual(result.status, "passed")
+            self.assertTrue(result.executed)
+
+            fallback = subprocess.CompletedProcess([], 0, "Built (embedded Boa runtime)", "")
+            with patch("test262.invoke", return_value=fallback):
+                result = run_case(case, root, args, {})
+            self.assertEqual(result.status, "infrastructure_error")
+            self.assertFalse(result.executed)
+
+    def test_blocked_cases_stay_visible(self):
+        metadata = "/*---\nflags: [module, async]\nincludes: [compareArray.js]\n---*/"
+        (module,) = cases_for("language/module-code/test.js", metadata)
+        (deferred,) = cases_for("language/eval-code/test.js", metadata)
+        root = Path(".")
+        results = [run_case(case, root, None, {}) for case in (module, deferred)]
+        self.assertEqual([result.status for result in results], ["unsupported", "skipped"])
+        self.assertEqual(module.includes, ("compareArray.js",))
+        summary = summarize(results)
+        self.assertEqual(summary["aot_profile_variants"], 1)
+        self.assertEqual(summary["core_selected_variants"], 2)
+        self.assertEqual(summary["selected_variants"], sum(summary["counts"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
