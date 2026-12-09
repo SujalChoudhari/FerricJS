@@ -26,3 +26,14 @@ One raw case was rejected by native lowering. The 20 failures are cases
 where the parser accepted invalid syntax involving destructuring or
 `using` declarations. Track runtime and lowering work in
 [#26](https://github.com/SujalChoudhari/FerricJS/issues/26).
+
+## Recheck after synchronous module linking
+
+The same 103,454 variants at the same Test262 revision passed the regression
+gate after native synchronous module support landed. The runner recorded
+8,652 expected parse rejections, 23 expected module-resolution rejections,
+and five successful native executions. It recorded 82,913 unsupported
+variants, 21 failures, 11,840 skips, and zero timeouts or infrastructure
+errors. The core pass rate was **9.413%** and the AOT profile pass rate was
+**9.475%**. This run primarily measures the frontend. Most positive variants
+still require a conforming Test262 harness host.

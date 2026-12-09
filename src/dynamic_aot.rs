@@ -2534,6 +2534,14 @@ impl<'a> Compiler<'a> {
                 code
             }
             Expression::PropertyAccess(property) => {
+                if let PropertyAccess::Simple(property) = property
+                    && let Expression::Identifier(object) = property.target()
+                    && self.name(object.sym()) == Some("Object")
+                    && let PropertyAccessField::Const(name) = property.field()
+                    && self.name(name.sym()) == Some("prototype")
+                {
+                    return Ok("runtime::object_prototype()".into());
+                }
                 if self.specialize
                     && let Some((receiver, row, col)) = self.matrix_number_access(property, locals)?
                 {
@@ -3098,11 +3106,17 @@ impl<'a> Compiler<'a> {
                             && args.is_empty()
                         {
                             "runtime::monotonic_millis()".into()
-                        } else if target_name == Some("Object")
-                            && method == "keys"
-                            && args.len() == 1
-                        {
-                            format!("runtime::object_keys({})?", args[0])
+                        } else if target_name == Some("Object") {
+                            match (method, args.as_slice()) {
+                                ("keys", [object]) => format!("runtime::object_keys({object})?"),
+                                ("create", [prototype]) => format!("runtime::object_create({prototype})?"),
+                                ("getPrototypeOf", [object]) => format!("runtime::get_prototype_of({object})?"),
+                                ("setPrototypeOf", [object, prototype]) => {
+                                    format!("runtime::set_prototype_of({object}, {prototype})?")
+                                }
+                                ("hasOwn", [object, key]) => format!("runtime::has_own({object}, {key})?"),
+                                _ => return Err(at(expr, "Object method is outside the native subset")),
+                            }
                         } else if target_name == Some("String")
                             && method == "fromCharCode"
                             && args.len() == 1
@@ -3351,6 +3365,9 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         }
         BinaryOp::Relational(RelationalOp::StrictNotEqual) => {
             format!("Value::Bool(!({left}).equals(&({right})))")
+        }
+        BinaryOp::Relational(RelationalOp::In) => {
+            format!("runtime::has_property({left}, {right})?")
         }
         BinaryOp::Logical(LogicalOp::And) => {
             format!("{{ let left = {left}; if left.truthy() {{ {right} }} else {{ left }} }}")

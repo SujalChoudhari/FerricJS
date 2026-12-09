@@ -115,6 +115,13 @@ impl BuildHasher for FxBuildHasher {
 pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
+    prototype: Option<ObjectHandle>,
+}
+
+type ObjectHandle = Rc<RefCell<ObjectStorage>>;
+
+thread_local! {
+    static OBJECT_PROTOTYPE: ObjectHandle = Rc::default();
 }
 
 impl ObjectStorage {
@@ -230,7 +237,7 @@ pub enum Value {
     Number(f64),
     Text(JsText),
     Array(ArrayHandle),
-    Object(Rc<RefCell<ObjectStorage>>),
+    Object(ObjectHandle),
     Function(Rc<Callable>),
     Error(Rc<ErrorObject>),
     Namespace(Rc<Vec<(JsText, Binding)>>),
@@ -296,7 +303,10 @@ impl Value {
     }
 
     pub fn object() -> Self {
-        Self::Object(Rc::default())
+        OBJECT_PROTOTYPE.with(|prototype| Self::Object(Rc::new(RefCell::new(ObjectStorage {
+            prototype: Some(prototype.clone()),
+            ..ObjectStorage::default()
+        }))))
     }
 
     pub fn truthy(&self) -> bool {
@@ -844,11 +854,7 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
     if let Value::Object(values) = target
         && let Value::Text(text) = key
     {
-        return Ok(values
-            .borrow()
-            .get(text.as_ref())
-            .cloned()
-            .unwrap_or(Value::Undefined));
+        return Ok(object_lookup(values, text.as_ref()).unwrap_or(Value::Undefined));
     }
     let key = key.primitive_text()?;
     match target {
@@ -879,17 +885,116 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
                 .and_then(|index| text.get(index))
                 .map_or(Value::Undefined, |unit| Value::text(&[*unit])))
         }
-        Value::Object(values) => Ok(values
-            .borrow()
-            .get(key.as_slice())
-            .cloned()
-            .unwrap_or(Value::Undefined)),
+        Value::Object(values) => Ok(object_lookup(values, &key).unwrap_or(Value::Undefined)),
         Value::Namespace(exports) => exports
             .iter()
             .find(|(name, _)| name.as_ref() == key.as_slice())
             .map_or(Ok(Value::Undefined), |(_, binding)| binding.get()),
         _ => Err("property read requires an array, string, or object".into()),
     }
+}
+
+fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
+    let current = object.borrow();
+    if let Some(value) = current.get(key) {
+        return Some(value.clone());
+    }
+    let mut prototype = current.prototype.clone();
+    drop(current);
+    while let Some(object) = prototype {
+        let current = object.borrow();
+        if let Some(value) = current.get(key) {
+            return Some(value.clone());
+        }
+        prototype = current.prototype.clone();
+    }
+    None
+}
+
+pub fn object_prototype() -> Value {
+    OBJECT_PROTOTYPE.with(|prototype| Value::Object(prototype.clone()))
+}
+
+fn prototype_value(value: Value) -> JsResult<Option<ObjectHandle>> {
+    match value {
+        Value::Object(object) => Ok(Some(object)),
+        Value::Null => Ok(None),
+        _ => Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object or null prototype"))),
+    }
+}
+
+pub fn object_create(prototype: Value) -> JsResult<Value> {
+    Ok(Value::Object(Rc::new(RefCell::new(ObjectStorage {
+        prototype: prototype_value(prototype)?,
+        ..ObjectStorage::default()
+    }))))
+}
+
+pub fn get_prototype_of(value: Value) -> JsResult<Value> {
+    match value {
+        Value::Object(object) => Ok(object.borrow().prototype.clone().map_or(Value::Null, Value::Object)),
+        Value::Namespace(_) => Ok(Value::Null),
+        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),
+        _ => Err("prototype lookup for this value is outside the native subset".into()),
+    }
+}
+
+pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
+    let prototype = prototype_value(prototype)?;
+    let Value::Object(object) = &target else {
+        return Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object")));
+    };
+    if OBJECT_PROTOTYPE.with(|root| Rc::ptr_eq(object, root)) && prototype.is_some() {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot change Object.prototype's prototype")));
+    }
+    let mut parent = prototype.clone();
+    while let Some(current) = parent {
+        if Rc::ptr_eq(object, &current) {
+            return Err(JsError::Thrown(Value::error("TypeError", "cyclic object prototype")));
+        }
+        parent = current.borrow().prototype.clone();
+    }
+    object.borrow_mut().prototype = prototype;
+    Ok(target)
+}
+
+fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
+    match target {
+        Value::Object(object) => Ok(object.borrow().get(key).is_some()),
+        Value::Array(array) => {
+            if length_key(key) {
+                return Ok(true);
+            }
+            let present = index(key).is_some_and(|index| match &*array.0.borrow() {
+                ArrayStorage::Packed(values) => index < values.len(),
+                ArrayStorage::General(values) => matches!(values.get(index), Some(value) if !matches!(value, Value::Hole)),
+            });
+            Ok(present)
+        }
+        Value::Text(text) => Ok(length_key(key) || index(key).is_some_and(|index| index < text.len())),
+        Value::Namespace(exports) => match exports.iter().find(|(name, _)| name.as_ref() == key) {
+            Some((_, binding)) => binding.get().map(|_| true),
+            None => Ok(false),
+        },
+        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+        Value::Number(_) | Value::Bool(_) => Ok(false),
+        _ => Err("own property checks for this value are outside the native subset".into()),
+    }
+}
+
+pub fn has_own(target: Value, key: Value) -> JsResult<Value> {
+    Ok(Value::Bool(owns_key(&target, &key.primitive_text()?)?))
+}
+
+pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
+    let key = key.primitive_text()?;
+    let found = match target {
+        Value::Object(object) => object_lookup(&object, &key).is_some(),
+        Value::Array(_) => owns_key(&target, &key)?,
+        Value::Namespace(exports) => exports.iter().any(|(name, _)| name.as_ref() == key.as_slice()),
+        _ => return Err(JsError::Thrown(Value::error("TypeError", "in requires an object"))),
+    };
+    Ok(Value::Bool(found))
 }
 
 #[inline]
