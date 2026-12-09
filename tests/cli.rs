@@ -5,6 +5,41 @@ fn shipment() -> Command {
 }
 
 #[test]
+fn build_defaults_to_entry_stem_and_keeps_compatibility_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("sources")).unwrap();
+    fs::write(dir.path().join("sources/demo.js"), "let invalid = ;").unwrap();
+    fs::write(dir.path().join("demo"), "previous output").unwrap();
+    let output = shipment()
+        .current_dir(dir.path())
+        .args(["build", "sources/demo.js", "--aot-only"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Boa parse error"));
+    assert_eq!(fs::read_to_string(dir.path().join("demo")).unwrap(), "previous output");
+
+    fs::remove_file(dir.path().join("demo")).unwrap();
+    fs::create_dir(dir.path().join("demo")).unwrap();
+    let output = shipment()
+        .current_dir(dir.path())
+        .args(["build", "sources/demo.js"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("demo: expected a regular file"));
+
+    let help = shipment().args(["build", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--output"));
+    assert!(!help.contains("--aot-only"));
+    let version = shipment().arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim_end(),
+        concat!("shipment ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn checks_scripts_without_evaluating_or_writing_artifacts() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

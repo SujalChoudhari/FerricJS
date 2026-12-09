@@ -20,7 +20,7 @@ const GENERATED_BIN: &str = "ferricjs-program";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Build standalone JavaScript programs through Rust")]
+#[command(name = "shipment", version, about = "Build standalone JavaScript programs through Rust")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -50,7 +50,7 @@ enum Command {
     Build {
         input: PathBuf,
         /// Require direct JavaScript-to-Rust compilation (the default).
-        #[arg(long, conflicts_with = "embedded")]
+        #[arg(long, hide = true, conflicts_with = "embedded")]
         aot_only: bool,
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
@@ -61,8 +61,9 @@ enum Command {
         /// Build an optimized executable.
         #[arg(long)]
         release: bool,
-        #[arg(short, long)]
-        output: PathBuf,
+        /// Output path (defaults to the entry filename without its extension).
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -157,6 +158,7 @@ fn run(command: Command) -> Result<()> {
             release,
             no_type_specialization,
         } => {
+            let output = output.map_or_else(|| default_executable_path(&input), Ok)?;
             validate_executable_destination(&input, &output)?;
             let program = read_program(&input, embedded, !no_type_specialization)?;
             for (module, _) in &program.modules {
@@ -207,11 +209,11 @@ fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Progra
                     aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
                 }
                 SourceType::Script => dynamic_aot::lower(&source, false),
-                SourceType::Module => Err("ES modules require --embedded in this release".into()),
+                SourceType::Module => Err("ES modules are outside the native subset".into()),
             }
             .map_err(|reason| {
                 format!(
-                    "{}: direct compilation unavailable: {reason}",
+                    "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
                     input.display()
                 )
             })?,
@@ -264,6 +266,18 @@ fn output_parent(output: &Path) -> &Path {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+fn default_executable_path(input: &Path) -> Result<PathBuf> {
+    let name = input
+        .file_stem()
+        .ok_or("the input must have a filename; use --output to specify the executable path")?;
+    let output = PathBuf::from(name);
+    if input.extension().is_none() {
+        Ok(output.with_extension("out"))
+    } else {
+        Ok(output)
+    }
 }
 
 fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {

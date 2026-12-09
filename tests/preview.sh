@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-shipment=$(realpath "${1:-target/debug/shipment}")
 scratch=$(mktemp -d)
 container=
 cleanup() {
@@ -9,10 +8,21 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-export CARGO_TARGET_DIR=$(dirname "$shipment")/..
-
-"$shipment" build examples/aot/numbers.js --aot-only -o "$scratch/direct"
-"$shipment" build --embedded examples/modules/main.mjs -o "$scratch/runtime"
+if [[ $# == 2 ]]; then
+    direct=$(realpath "$1")
+    embedded=$(realpath "$2")
+else
+    shipment=$(realpath "${1:-target/debug/shipment}")
+    export CARGO_TARGET_DIR=$(dirname "$shipment")/..
+    direct="$scratch/numbers"
+    embedded="$scratch/main"
+    (
+        sample_source="$PWD/examples"
+        cd "$scratch"
+        "$shipment" build "$sample_source/aot/numbers.js"
+        "$shipment" build --embedded "$sample_source/modules/main.mjs"
+    )
+fi
 container=$(docker create --network none ubuntu:24.04 /bin/sh -eu -c '
     for tool in node rustc cargo; do
         if command -v "$tool"; then exit 1; fi
@@ -24,7 +34,7 @@ container=$(docker create --network none ubuntu:24.04 /bin/sh -eu -c '
     printf "diagnostic: example\n" | cmp - /tmp/runtime-err
     ldd --version | head -n 1
 ')
-docker cp "$scratch/direct" "$container:/direct"
-docker cp "$scratch/runtime" "$container:/runtime"
+docker cp "$direct" "$container:/direct"
+docker cp "$embedded" "$container:/runtime"
 docker start --attach "$container"
 [[ $(docker inspect --format "{{.State.ExitCode}}" "$container") == 0 ]]
