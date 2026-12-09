@@ -48,11 +48,11 @@ The default direct compiler produces standalone Rust binaries with **zero Boa en
   - String methods: `length`, `trim`, `split`, `charCodeAt`, `charAt`, `slice`, `substring`, `indexOf`, `startsWith`, `endsWith`, `includes`, `replaceAll`
   - Host helpers: `readText()` (reads first CLI file path or stdin), `performance.now()`, `console.log(...)`
 
-Native arrow functions and anonymous function expressions can capture lexical
+Native function declarations, arrow functions, and anonymous function expressions can capture lexical
 bindings, including later declarations in the same scope. Reading those
 bindings before initialization throws a catchable ReferenceError. Closures share mutable captures, and a lexical
 `for` loop creates a new captured binding for each iteration. These programs
-use the general native lowering. Named function expressions, default and rest parameters, and dynamic receivers
+use the general native lowering. Named function expressions, block-level function declarations, default and rest parameters, and dynamic receivers
 remain outside
 this subset. Explicit throws preserve their JavaScript values across calls and
 can be handled by native `try`, `catch`, and `finally`.

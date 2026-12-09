@@ -1,11 +1,16 @@
 use crate::aot_inference::{self, Fact, Facts, Intrinsics, Signatures, VecMode};
 
-use std::{collections::HashMap, fmt::Write, ops::ControlFlow};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Write,
+    ops::ControlFlow,
+};
 
 use boa_ast::{
     Declaration, Expression, Spanned, Statement, StatementListItem,
     declaration::{Binding, LexicalDeclaration},
     expression::{
+        Identifier,
         access::{PropertyAccess, PropertyAccessField},
         literal::{LiteralKind, PropertyDefinition},
         operator::{
@@ -52,6 +57,18 @@ impl Visitor<'_> for ClosureFinder {
     }
 }
 
+#[derive(Default)]
+struct ReferencedNames(BTreeSet<Sym>);
+
+impl Visitor<'_> for ReferencedNames {
+    type BreakTy = std::convert::Infallible;
+
+    fn visit_identifier(&mut self, name: &Identifier) -> ControlFlow<Self::BreakTy> {
+        self.0.insert(name.sym());
+        ControlFlow::Continue(())
+    }
+}
+
 pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
@@ -62,6 +79,24 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let shared_bindings = items.iter().any(|item| {
         item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
     });
+    let lowered = lower_items(items, &interner, specialize, shared_bindings);
+    if shared_bindings {
+        lowered
+    } else {
+        // Direct calls keep their specialized signatures. A function used as
+        // a value requires the general calling convention and lexical slots.
+        lowered.or_else(|original| {
+            lower_items(items, &interner, false, true).map_err(|_| original)
+        })
+    }
+}
+
+fn lower_items(
+    items: &[StatementListItem],
+    interner: &Interner,
+    specialize: bool,
+    shared_bindings: bool,
+) -> Result<String> {
     let specialize = specialize && !shared_bindings;
     let intrinsics = Intrinsics {
         length: interner.get("length"),
@@ -90,7 +125,7 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     };
     let mut compiler = Compiler {
         intrinsics,
-        interner: &interner,
+        interner,
         functions: HashMap::new(),
         facts: Facts::default(),
         signatures: Signatures::default(),
@@ -105,16 +140,18 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         shared_bindings,
         specialize,
     };
-    for item in items {
-        if let Some(function) = function(item) {
-            let name = function.name().sym();
-            if compiler.reserved(name)
-                || compiler
-                    .functions
-                    .insert(name, function.parameters().as_ref().len())
-                    .is_some()
-            {
-                return Err("direct functions require distinct non-host names".into());
+    if !shared_bindings {
+        for item in items {
+            if let Some(function) = function(item) {
+                let name = function.name().sym();
+                if compiler.reserved(name)
+                    || compiler
+                        .functions
+                        .insert(name, function.parameters().as_ref().len())
+                        .is_some()
+                {
+                    return Err("direct functions require distinct non-host names".into());
+                }
             }
         }
     }
@@ -126,9 +163,11 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let mut out = String::from(
         "#![allow(unused_parens, unused_variables, unused_mut, unreachable_code, dead_code)]\nmod runtime;\nuse runtime::{JsResult, Value};\n",
     );
-    for item in items {
-        if let Some(function) = function(item) {
-            compiler.function(function, &mut out)?;
+    if !shared_bindings {
+        for item in items {
+            if let Some(function) = function(item) {
+                compiler.function(function, &mut out)?;
+            }
         }
     }
     compiler.facts = if specialize {
@@ -468,6 +507,13 @@ impl Compiler<'_> {
         }
         let mut declarations = Locals::new();
         for item in items {
+            if let Some(function) = function(item) {
+                let symbol = function.name().sym();
+                self.binding(&mut declarations, symbol, true)?;
+                writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
+                    .unwrap();
+                continue;
+            }
             let StatementListItem::Declaration(declaration) = item else {
                 continue;
             };
@@ -489,6 +535,10 @@ impl Compiler<'_> {
             }
         }
         locals.extend(declarations);
+        for declaration in items.iter().filter_map(function) {
+            let value = self.closure(declaration.parameters(), declaration.body(), locals)?;
+            writeln!(out, "v{}.initialize({value});", declaration.name().sym().get()).unwrap();
+        }
         Ok(())
     }
 
@@ -504,6 +554,9 @@ impl Compiler<'_> {
                 self.statement(statement, locals, in_function, out)
             }
             StatementListItem::Declaration(declaration) => {
+                if self.shared_bindings && matches!(declaration.as_ref(), Declaration::FunctionDeclaration(_)) {
+                    return Ok(());
+                }
                 let Declaration::Lexical(declaration) = declaration.as_ref() else {
                     return Err(
                         "only top-level functions and lexical declarations can compile directly"
@@ -807,6 +860,9 @@ impl Compiler<'_> {
                 self.try_statement(try_, locals, in_function, out)?;
             }
             Statement::Block(block) => {
+                if self.shared_bindings && block.statement_list().statements().iter().any(|item| function(item).is_some()) {
+                    return Err("block-level function declarations are outside the native subset".into());
+                }
                 out.push_str("{\n");
                 let mut scope = locals.clone();
                 self.statement_list(block.statement_list().statements(), &mut scope, in_function, out)?;
@@ -948,6 +1004,9 @@ impl Compiler<'_> {
         parameter: Option<&Binding>,
         out: &mut String,
     ) -> Result<()> {
+        if self.shared_bindings && block.statement_list().statements().iter().any(|item| function(item).is_some()) {
+            return Err("block-level function declarations are outside the native subset".into());
+        }
         out.push_str("(|| -> JsResult<runtime::Completion> {\n");
         let mut scope = locals.clone();
         if let Some(parameter) = parameter {
@@ -2957,9 +3016,10 @@ impl Compiler<'_> {
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");
-        let mut ordered_captures: Vec<_> = captures.keys().map(|sym| sym.get()).collect();
-        ordered_captures.sort_unstable();
-        for id in ordered_captures {
+        let mut names = ReferencedNames::default();
+        let _ = body.visit_with(&mut names);
+        for symbol in names.0.iter().filter(|symbol| captures.contains_key(symbol)) {
+            let id = symbol.get();
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
         expression.push_str("Value::function(move |args| {\n");
