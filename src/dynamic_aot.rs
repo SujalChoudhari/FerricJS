@@ -2339,11 +2339,9 @@ impl<'a> Compiler<'a> {
                 let values = array
                     .as_ref()
                     .iter()
-                    .map(|element| {
-                        let element = element.as_ref().ok_or_else(|| {
-                            at(expr, "sparse array literals are outside the native subset")
-                        })?;
-                        self.expression(element, locals)
+                    .map(|element| match element {
+                        Some(element) => self.expression(element, locals),
+                        None => Ok("Value::Hole".into()),
                     })
                     .collect::<Result<Vec<_>>>()?;
                 format!("Value::array(vec![{}])", values.join(", "))

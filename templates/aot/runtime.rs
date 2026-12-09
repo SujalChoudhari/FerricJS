@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt,
     hash::{BuildHasher, Hash, Hasher},
     io::{self, Read},
@@ -107,6 +107,48 @@ impl BuildHasher for FxBuildHasher {
     }
 }
 
+#[derive(Default)]
+pub struct ObjectStorage {
+    values: HashMap<JsText, Value, FxBuildHasher>,
+    insertion_order: Vec<JsText>,
+}
+
+impl ObjectStorage {
+    fn get(&self, key: &[u16]) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    fn insert(&mut self, key: JsText, value: Value) {
+        match self.values.entry(key) {
+            Entry::Occupied(mut slot) => {
+                slot.insert(value);
+            }
+            Entry::Vacant(slot) => {
+                self.insertion_order.push(slot.key().clone());
+                slot.insert(value);
+            }
+        }
+    }
+
+    fn keys(&self) -> Vec<Value> {
+        let mut indices = Vec::new();
+        let mut names = Vec::new();
+        for key in &self.insertion_order {
+            if let Some(index) = index(key) {
+                indices.push((index, key));
+            } else {
+                names.push(Value::Text(key.clone()));
+            }
+        }
+        indices.sort_unstable_by_key(|(index, _)| *index);
+        indices
+            .into_iter()
+            .map(|(_, key)| Value::Text(key.clone()))
+            .chain(names)
+            .collect()
+    }
+}
+
 pub struct FxHasher(u64);
 
 impl Hasher for FxHasher {
@@ -178,12 +220,13 @@ impl Hash for JsText {
 #[derive(Clone)]
 pub enum Value {
     Undefined,
+    Hole,
     Null,
     Bool(bool),
     Number(f64),
     Text(JsText),
     Array(ArrayHandle),
-    Object(Rc<RefCell<HashMap<JsText, Value, FxBuildHasher>>>),
+    Object(Rc<RefCell<ObjectStorage>>),
     Function(Rc<Callable>),
     Error(Rc<ErrorObject>),
     Namespace(Rc<Vec<(JsText, Binding)>>),
@@ -241,7 +284,7 @@ impl Value {
 
     pub fn truthy(&self) -> bool {
         match self {
-            Self::Undefined | Self::Null => false,
+            Self::Undefined | Self::Hole | Self::Null => false,
             Self::Bool(value) => *value,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::Text(value) => !value.is_empty(),
@@ -251,7 +294,7 @@ impl Value {
 
     fn primitive_text_into(&self, out: &mut Vec<u16>) -> JsResult<()> {
         match self {
-            Self::Undefined => out.extend("undefined".encode_utf16()),
+            Self::Undefined | Self::Hole => out.extend("undefined".encode_utf16()),
             Self::Null => out.extend("null".encode_utf16()),
             Self::Bool(true) => out.extend("true".encode_utf16()),
             Self::Bool(false) => out.extend("false".encode_utf16()),
@@ -297,7 +340,7 @@ impl Value {
     pub fn number(&self) -> JsResult<f64> {
         Ok(match self {
             Self::Number(value) => *value,
-            Self::Undefined => f64::NAN,
+            Self::Undefined | Self::Hole => f64::NAN,
             Self::Null => 0.0,
             Self::Bool(value) => u8::from(*value).into(),
             Self::Text(value) => parse_number(&String::from_utf16_lossy(value)),
@@ -317,6 +360,14 @@ impl Value {
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             (Self::Namespace(a), Self::Namespace(b)) => Rc::ptr_eq(a, b),
             _ => false,
+        }
+    }
+
+    fn materialize(self) -> Self {
+        if matches!(self, Self::Hole) {
+            Self::Undefined
+        } else {
+            self
         }
     }
 }
@@ -499,7 +550,7 @@ impl ArrayHandle {
         match &*self.0.borrow() {
             ArrayStorage::Packed(values) => Ok(values.get(idx).copied()),
             ArrayStorage::General(values) => match values.get(idx) {
-                None | Some(Value::Undefined) => Ok(None),
+                None | Some(Value::Undefined | Value::Hole) => Ok(None),
                 Some(Value::Number(number)) => Ok(Some(*number)),
                 Some(_) => Err("expected numeric array element".into()),
             },
@@ -529,7 +580,7 @@ impl ArrayHandle {
             values
                 .try_reserve(additional)
                 .map_err(|error| error.to_string())?;
-            values.resize(idx + 1, Value::Undefined);
+            values.resize(idx + 1, Value::Hole);
         }
         values[idx] = Value::Number(value);
         Ok(value)
@@ -573,7 +624,7 @@ impl ArrayHandle {
         match &*self.0.borrow() {
             ArrayStorage::Packed(values) => Ok(values.get(index).copied()),
             ArrayStorage::General(values) => match values.get(index) {
-                None | Some(Value::Undefined) => Ok(None),
+                None | Some(Value::Undefined | Value::Hole) => Ok(None),
                 Some(Value::Number(number)) => Ok(Some(*number)),
                 Some(_) => Err("expected numeric array element".into()),
             },
@@ -600,7 +651,7 @@ impl ArrayHandle {
             values
                 .try_reserve(additional)
                 .map_err(|error| error.to_string())?;
-            values.resize(index + 1, Value::Undefined);
+            values.resize(index + 1, Value::Hole);
         }
         values[index] = Value::Number(value);
         Ok(value)
@@ -676,6 +727,7 @@ impl ArrayHandle {
             ArrayStorage::General(values) => values.get(index).cloned(),
         }
         .unwrap_or(Value::Undefined)
+        .materialize()
     }
 
     #[inline(always)]
@@ -718,7 +770,7 @@ impl ArrayHandle {
             values
                 .try_reserve(additional)
                 .map_err(|error| error.to_string())?;
-            values.resize(index + 1, Value::Undefined);
+            values.resize(index + 1, Value::Hole);
         }
         values[index] = value.clone();
         Ok(value)
@@ -760,6 +812,7 @@ impl ArrayHandle {
             ArrayStorage::General(values) => values.pop(),
         }
         .unwrap_or(Value::Undefined)
+        .materialize()
     }
 }
 
@@ -1063,7 +1116,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                         out.extend(Value::Number(nums[i]).primitive_text()?);
                     }
                     ArrayStorage::General(vals) => {
-                        if !matches!(vals[i], Value::Undefined | Value::Null) {
+                        if !matches!(vals[i], Value::Undefined | Value::Hole | Value::Null) {
                             out.extend(vals[i].primitive_text()?);
                         }
                     }
@@ -1093,6 +1146,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 },
                 ArrayStorage::General(vals) => vals.iter().any(|v| {
                     v.equals(&target)
+                        || matches!((v, &target), (Value::Hole, Value::Undefined))
                         || matches!((v, &target), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
                 }),
             };
@@ -1124,7 +1178,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                     }
                 }
             };
-            Ok(first)
+            Ok(first.materialize())
         }
         _ => Err(format!("unsupported receiver or arguments for {key}").into()),
     }
@@ -1242,17 +1296,11 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
                 })
                 .collect::<JsResult<Vec<_>>>()?,
         )),
-        Value::Object(map) => {
-            let keys = map
-                .borrow()
-                .keys()
-                .map(|k| Value::Text(k.clone()))
-                .collect::<Vec<_>>();
-            Ok(Value::array(keys))
-        }
+        Value::Object(map) => Ok(Value::array(map.borrow().keys())),
         Value::Array(arr) => {
-            let len = arr.0.borrow().len();
-            let keys = (0..len)
+            let storage = arr.0.borrow();
+            let keys = (0..storage.len())
+                .filter(|index| !matches!(&*storage, ArrayStorage::General(values) if matches!(values[*index], Value::Hole)))
                 .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
                 .collect();
             Ok(Value::array(keys))
@@ -1535,7 +1583,7 @@ pub fn str_trim(value: &Value) -> JsResult<Value> {
 pub fn array_new(args: Vec<Value>) -> JsResult<Value> {
     if let [Value::Number(n)] = args.as_slice() {
         let len = numeric_index(*n).ok_or("invalid array length")?;
-        return Ok(Value::array(vec![Value::Undefined; len]));
+        return Ok(Value::array(vec![Value::Hole; len]));
     }
     Ok(Value::array(args))
 }

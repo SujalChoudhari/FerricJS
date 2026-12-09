@@ -50,6 +50,7 @@ for mode in specialized general; do
     compare completion "$mode"
     compare closures "$mode"
     compare function-bindings "$mode"
+    compare properties "$mode"
     compare throw "$mode"
 done
 
