@@ -6,3 +6,6 @@ rust-version = "1.91"
 
 [dependencies]
 ryu-js = "=1.0.4"
+
+[profile.release]
+codegen-units = 1

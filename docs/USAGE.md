@@ -1,0 +1,77 @@
+# FerricJS Usage Guide
+
+FerricJS compiles JavaScript directly to Rust (and native x86-64 executables) via the `shipment` CLI, or embeds JavaScript in a Rust host using the `ferricjs` library crate.
+
+## 1. CLI (`shipment`)
+
+Build `shipment` from the repository root:
+
+```sh
+cargo build --locked --bin shipment
+```
+
+### Commands
+
+- **Check syntax / module graph without running**:
+  ```sh
+  ./target/debug/shipment check path/to/script.js
+  ./target/debug/shipment check path/to/module.mjs
+  ```
+- **Build a native executable (direct AOT compilation, default)**:
+  ```sh
+  ./target/debug/shipment build --release input.js -o my-app
+  ./my-app
+  ```
+- **Build without type specialization (general native `Value` lowering)**:
+  ```sh
+  ./target/debug/shipment build --release --no-type-specialization input.js -o my-app-general
+  ```
+- **Emit the generated Rust/Cargo project for inspection**:
+  ```sh
+  ./target/debug/shipment emit-rust input.js -o generated-project
+  ```
+- **Build with the embedded Boa engine (for full ES modules, closures, `ferric:*`, `rust:*`)**:
+  ```sh
+  ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
+  ```
+
+## 2. Direct AOT JavaScript Subset
+
+The default direct compiler (`--aot-only`) produces standalone Rust binaries with **zero Boa engine dependency**:
+
+- **Bindings & Control Flow**: `let`, `const`, named functions and recursion, `for`, `while`, `break`, `continue`, `if`/`else`, ternary `?:`, short-circuiting `&&`/`||`.
+- **Operators**: arithmetic (`+`, `-`, `*`, `/`, `%`, `**`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`), `++`/`--` (locals and array elements), compound assignments (`+=`, `-=`, `*=`, `%=`, `|=`, `^=`, `&=`, etc.).
+- **Builtins & Methods**:
+  - `Math.{abs, floor, ceil, trunc, round, sqrt, pow, imul, min, max}`
+  - `Number(...)`, `parseInt(...)`, `String(...)`, `String.fromCharCode(...)`, `Object.keys(...)`, `new Array(n)`
+  - Array methods: `push`, `pop`, `shift`, `slice`, `fill`, `join`, `reverse`, `indexOf`, `includes`
+  - String methods: `length`, `trim`, `split`, `charCodeAt`, `charAt`, `slice`, `substring`, `indexOf`, `startsWith`, `endsWith`, `includes`, `replaceAll`
+  - Host helpers: `readText()` (reads first CLI file path or stdin), `performance.now()`, `console.log(...)`
+
+## 3. Standalone Embedded Modules & Rust Crate FFI
+
+When built with `--embedded`, ES modules (`.mjs`) can import:
+
+- `ferric:cli` (`args`, `readStdin`, `writeStdout`, `writeStderr`, `exit`)
+- `ferric:fs` (`readText`, `writeText`)
+- `ferric:csv` (`parse`)
+- `rust:<crate>` configured in `ferric.json` next to the entry module (supports synchronous `Result<T, E>` functions over `f64`, `bool`, `String`, and `Vec<u8>` / `Uint8Array`).
+
+## 4. Browser / Host Embedding (`ferricjs` Library)
+
+Embedders create a Boa `Context` with `HostModuleLoader` (which starts empty and rejects `ferric:cli`, `ferric:fs`, and `rust:*` by default) and can optionally install `HostEventLoop` for browser-style timers and microtasks:
+
+```rust
+use std::{path::Path, rc::Rc};
+use ferricjs::{Context, evaluate_script, host::{HostEventLoop, HostModuleLoader}};
+
+let loader = Rc::new(HostModuleLoader::default());
+let mut context = Context::builder().module_loader(loader).build()?;
+let event_loop = HostEventLoop::new();
+event_loop.install(&mut context)?; // provides setTimeout, clearTimeout, queueMicrotask, performance.now()
+
+evaluate_script(&mut context, "setTimeout(() => console.log('tick'), 0);", Path::new("/page.js"))?;
+event_loop.run_until_idle(&mut context)?;
+```
+
+See [examples/browser_embed.rs](file:///tmp/ferricjs-aoc/examples/browser_embed.rs) and [tests/browser_host.rs](file:///tmp/ferricjs-aoc/tests/browser_host.rs) (including a headless timer-driven Game of Life test).

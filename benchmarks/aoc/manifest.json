@@ -1,0 +1,62 @@
+{
+  "2015-22": {
+    "small": "fixtures/2015-22/small.txt",
+    "stress": "fixtures/2015-22/stress.txt"
+  },
+  "2016-11": {
+    "small": "fixtures/2016-11/small.txt",
+    "stress": "fixtures/2016-11/stress.txt"
+  },
+  "2017-18": {
+    "small": "fixtures/2017-18/small.txt",
+    "stress": "fixtures/2017-18/stress.txt"
+  },
+  "2018-23": {
+    "small": "fixtures/2018-23/small.txt",
+    "stress": "fixtures/2018-23/stress.txt"
+  },
+  "2019-18": {
+    "small": "fixtures/2019-18/small.txt",
+    "stress": "fixtures/2019-18/stress.txt"
+  },
+  "2020-20": {
+    "small": "fixtures/2020-20/small.txt",
+    "stress": "fixtures/2020-20/stress.txt"
+  },
+  "2021-19": {
+    "small": "fixtures/2021-19/small.txt",
+    "stress": "fixtures/2021-19/stress.txt"
+  },
+  "2021-23": {
+    "small": "fixtures/2021-23/small.txt",
+    "stress": "fixtures/2021-23/stress.txt"
+  },
+  "2022-16": {
+    "small": "fixtures/2022-16/small.txt",
+    "stress": "fixtures/2022-16/stress.txt"
+  },
+  "2022-17": {
+    "small": "fixtures/2022-17/small.txt",
+    "stress": "fixtures/2022-17/stress.txt"
+  },
+  "2022-24": {
+    "small": "fixtures/2022-24/small.txt",
+    "stress": "fixtures/2022-24/stress.txt"
+  },
+  "2023-12": {
+    "small": "fixtures/2023-12/small.txt",
+    "stress": "fixtures/2023-12/stress.txt"
+  },
+  "2023-25": {
+    "small": "fixtures/2023-25/small.txt",
+    "stress": "fixtures/2023-25/stress.txt"
+  },
+  "2024-21": {
+    "small": "fixtures/2024-21/small.txt",
+    "stress": "fixtures/2024-21/stress.txt"
+  },
+  "2024-24": {
+    "small": "fixtures/2024-24/small.txt",
+    "stress": "fixtures/2024-24/stress.txt"
+  }
+}

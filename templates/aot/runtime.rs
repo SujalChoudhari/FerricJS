@@ -4,11 +4,92 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    hash::{BuildHasher, Hash, Hasher},
     io::{self, Read},
+    ops::Deref,
     rc::Rc,
 };
 
 pub type JsResult<T> = Result<T, String>;
+
+#[derive(Clone, Default)]
+pub struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+pub struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ u64::from(bytes[i])).wrapping_mul(0x517cc1b727220a95);
+            i += 1;
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Clone, Eq)]
+pub enum JsText {
+    Static(&'static [u16]),
+    Owned(Rc<Vec<u16>>),
+}
+
+impl Deref for JsText {
+    type Target = [u16];
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(r) => r,
+        }
+    }
+}
+
+impl std::borrow::Borrow<[u16]> for JsText {
+    #[inline]
+    fn borrow(&self) -> &[u16] {
+        self
+    }
+}
+
+impl PartialEq for JsText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.deref() == other.deref()
+    }
+}
+
+impl Hash for JsText {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.deref().hash(state);
+    }
+}
 
 #[derive(Clone)]
 pub enum Value {
@@ -16,14 +97,25 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
-    Text(Rc<[u16]>),
+    Text(JsText),
     Array(ArrayHandle),
-    Object(Rc<RefCell<HashMap<Vec<u16>, Value>>>),
+    Object(Rc<RefCell<HashMap<JsText, Value, FxBuildHasher>>>),
 }
 
 impl Value {
+    #[inline]
+    pub fn static_text(text: &'static [u16]) -> Self {
+        Self::Text(JsText::Static(text))
+    }
+
+    #[inline]
     pub fn text(text: &[u16]) -> Self {
-        Self::Text(Rc::from(text))
+        Self::Text(JsText::Owned(Rc::new(text.to_vec())))
+    }
+
+    #[inline]
+    pub fn text_vec(text: Vec<u16>) -> Self {
+        Self::Text(JsText::Owned(Rc::new(text)))
     }
 
     pub fn array(items: Vec<Self>) -> Self {
@@ -51,16 +143,49 @@ impl Value {
         }
     }
 
-    fn primitive_text(&self) -> JsResult<Vec<u16>> {
-        let text = match self {
-            Self::Undefined => "undefined".to_owned(),
-            Self::Null => "null".to_owned(),
-            Self::Bool(value) => value.to_string(),
-            Self::Number(value) => ryu_js::Buffer::new().format(*value).to_owned(),
-            Self::Text(value) => return Ok(value.to_vec()),
+    fn primitive_text_into(&self, out: &mut Vec<u16>) -> JsResult<()> {
+        match self {
+            Self::Undefined => out.extend("undefined".encode_utf16()),
+            Self::Null => out.extend("null".encode_utf16()),
+            Self::Bool(true) => out.extend("true".encode_utf16()),
+            Self::Bool(false) => out.extend("false".encode_utf16()),
+            Self::Number(value) => {
+                let v = *value;
+                if v >= 0.0 && v < 100.0 {
+                    let iv = v as u32;
+                    if f64::from(iv) == v {
+                        if iv < 10 {
+                            out.push(u16::from(b'0' + iv as u8));
+                        } else {
+                            out.push(u16::from(b'0' + (iv / 10) as u8));
+                            out.push(u16::from(b'0' + (iv % 10) as u8));
+                        }
+                        return Ok(());
+                    }
+                }
+                let mut buf = ryu_js::Buffer::new();
+                out.extend(buf.format(v).bytes().map(u16::from));
+            }
+            Self::Text(value) => out.extend_from_slice(value),
             _ => return Err("object-to-primitive conversion is outside the native subset".into()),
-        };
-        Ok(text.encode_utf16().collect())
+        }
+        Ok(())
+    }
+
+    fn primitive_text(&self) -> JsResult<Vec<u16>> {
+        if let Self::Text(value) = self {
+            return Ok(value.to_vec());
+        }
+        let mut out = Vec::with_capacity(16);
+        self.primitive_text_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn key_rc(self) -> JsResult<JsText> {
+        if let Self::Text(value) = self {
+            return Ok(value);
+        }
+        Ok(JsText::Owned(Rc::new(self.primitive_text()?)))
     }
 
     pub fn number(&self) -> JsResult<f64> {
@@ -126,21 +251,52 @@ fn parse_number(input: &str) -> f64 {
     input.parse().unwrap_or(f64::NAN)
 }
 
+#[inline]
 pub fn add(left: Value, right: Value) -> JsResult<Value> {
     if matches!(left, Value::Text(_)) || matches!(right, Value::Text(_)) {
-        let mut text = left.primitive_text()?;
-        text.extend(right.primitive_text()?);
+        let mut text = Vec::with_capacity(24);
+        left.primitive_text_into(&mut text)?;
+        right.primitive_text_into(&mut text)?;
         return Ok(Value::text(&text));
     }
     Ok(Value::Number(left.number()? + right.number()?))
 }
 
+#[inline(always)]
+pub fn concat_text(parts: &[Value]) -> JsResult<Value> {
+    let mut text = Vec::with_capacity(parts.len() * 8);
+    for part in parts {
+        part.primitive_text_into(&mut text)?;
+    }
+    Ok(Value::text_vec(text))
+}
+
+#[inline(always)]
+pub fn text_append_parts(target: &mut Value, parts: &[Value]) -> JsResult<()> {
+    if let Value::Text(JsText::Owned(rc)) = target
+        && let Some(buf) = Rc::get_mut(rc)
+    {
+        for part in parts {
+            part.primitive_text_into(buf)?;
+        }
+        return Ok(());
+    }
+    let mut text = target.primitive_text()?;
+    for part in parts {
+        part.primitive_text_into(&mut text)?;
+    }
+    *target = Value::text_vec(text);
+    Ok(())
+}
+
+#[inline]
 pub fn compare(
-    left: Value,
-    right: Value,
+    left: &Value,
+    right: &Value,
     predicate: impl FnOnce(std::cmp::Ordering) -> bool,
 ) -> JsResult<Value> {
-    let ordering = match (&left, &right) {
+    let ordering = match (left, right) {
+        (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
         (Value::Text(left), Value::Text(right)) => Some(left.cmp(right)),
         _ => left.number()?.partial_cmp(&right.number()?),
     };
@@ -196,9 +352,14 @@ impl ArrayStorage {
     }
 }
 
+#[inline(always)]
 fn numeric_index(number: f64) -> Option<usize> {
-    (number >= 0.0 && number < f64::from(u32::MAX) && number.fract() == 0.0)
-        .then_some(number as usize)
+    let idx = number as u32;
+    if f64::from(idx) == number && idx < u32::MAX {
+        Some(idx as usize)
+    } else {
+        None
+    }
 }
 
 impl ArrayHandle {
@@ -210,8 +371,194 @@ impl ArrayHandle {
         Self::new(ArrayStorage::Packed(values))
     }
 
+    #[inline]
     pub fn len(&self) -> f64 {
         self.0.borrow().len() as f64
+    }
+
+    #[inline(always)]
+    pub fn len_int(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+
+    #[inline(always)]
+    pub fn get_number_int(&self, index: i64) -> JsResult<Option<f64>> {
+        if index < 0 {
+            return Ok(None);
+        }
+        let idx = index as usize;
+        match &*self.0.borrow() {
+            ArrayStorage::Packed(values) => Ok(values.get(idx).copied()),
+            ArrayStorage::General(values) => match values.get(idx) {
+                None | Some(Value::Undefined) => Ok(None),
+                Some(Value::Number(number)) => Ok(Some(*number)),
+                Some(_) => Err("expected numeric array element".into()),
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_number_int(&self, index: i64, value: f64) -> JsResult<f64> {
+        if index < 0 || index >= i64::from(u32::MAX) {
+            return Err("array assignment requires an index".into());
+        }
+        let idx = index as usize;
+        let mut storage = self.0.borrow_mut();
+        if let ArrayStorage::Packed(values) = &mut *storage
+            && idx <= values.len()
+        {
+            if idx == values.len() {
+                values.push(value);
+            } else {
+                values[idx] = value;
+            }
+            return Ok(value);
+        }
+        let values = storage.generalize();
+        if idx >= values.len() {
+            let additional = idx + 1 - values.len();
+            values
+                .try_reserve(additional)
+                .map_err(|error| error.to_string())?;
+            values.resize(idx + 1, Value::Undefined);
+        }
+        values[idx] = Value::Number(value);
+        Ok(value)
+    }
+
+    #[inline]
+    pub fn get_nested_number_int(&self, row: i64, col: i64) -> JsResult<Option<f64>> {
+        if row < 0 {
+            return Err("cannot read properties of undefined".into());
+        }
+        let storage = self.0.borrow();
+        let ArrayStorage::General(rows) = &*storage else {
+            return Err("cannot read properties of undefined".into());
+        };
+        let Some(Value::Array(inner)) = rows.get(row as usize) else {
+            return Err("cannot read properties of undefined".into());
+        };
+        inner.get_number_int(col)
+    }
+
+    #[inline]
+    pub fn set_nested_number_int(&self, row: i64, col: i64, value: f64) -> JsResult<f64> {
+        if row < 0 {
+            return Err("cannot set properties of undefined".into());
+        }
+        let storage = self.0.borrow();
+        let ArrayStorage::General(rows) = &*storage else {
+            return Err("cannot set properties of undefined".into());
+        };
+        let Some(Value::Array(inner)) = rows.get(row as usize) else {
+            return Err("cannot set properties of undefined".into());
+        };
+        inner.set_number_int(col, value)
+    }
+
+    #[inline(always)]
+    pub fn get_number(&self, key: f64) -> JsResult<Option<f64>> {
+        let Some(index) = numeric_index(key) else {
+            return Ok(None);
+        };
+        match &*self.0.borrow() {
+            ArrayStorage::Packed(values) => Ok(values.get(index).copied()),
+            ArrayStorage::General(values) => match values.get(index) {
+                None | Some(Value::Undefined) => Ok(None),
+                Some(Value::Number(number)) => Ok(Some(*number)),
+                Some(_) => Err("expected numeric array element".into()),
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_number(&self, key: f64, value: f64) -> JsResult<f64> {
+        let index = numeric_index(key).ok_or("array assignment requires an index")?;
+        let mut storage = self.0.borrow_mut();
+        if let ArrayStorage::Packed(values) = &mut *storage
+            && index <= values.len()
+        {
+            if index == values.len() {
+                values.push(value);
+            } else {
+                values[index] = value;
+            }
+            return Ok(value);
+        }
+        let values = storage.generalize();
+        if index >= values.len() {
+            let additional = index + 1 - values.len();
+            values
+                .try_reserve(additional)
+                .map_err(|error| error.to_string())?;
+            values.resize(index + 1, Value::Undefined);
+        }
+        values[index] = Value::Number(value);
+        Ok(value)
+    }
+
+    #[inline]
+    pub fn set_number_opt(&self, key: f64, value: Option<f64>) -> JsResult<Option<f64>> {
+        match value {
+            Some(number) => self.set_number(key, number).map(Some),
+            None => {
+                self.set(
+                    numeric_index(key).ok_or("array assignment requires an index")?,
+                    Value::Undefined,
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_nested_number(&self, row: f64, col: f64) -> JsResult<Option<f64>> {
+        let Some(r) = numeric_index(row) else {
+            return Err("cannot read properties of undefined".into());
+        };
+        let storage = self.0.borrow();
+        let ArrayStorage::General(rows) = &*storage else {
+            return Err("cannot read properties of undefined".into());
+        };
+        let Some(Value::Array(inner)) = rows.get(r) else {
+            return Err("cannot read properties of undefined".into());
+        };
+        inner.get_number(col)
+    }
+
+    #[inline]
+    pub fn set_nested_number(&self, row: f64, col: f64, value: f64) -> JsResult<f64> {
+        let Some(r) = numeric_index(row) else {
+            return Err("cannot set properties of undefined".into());
+        };
+        let storage = self.0.borrow();
+        let ArrayStorage::General(rows) = &*storage else {
+            return Err("cannot set properties of undefined".into());
+        };
+        let Some(Value::Array(inner)) = rows.get(r) else {
+            return Err("cannot set properties of undefined".into());
+        };
+        inner.set_number(col, value)
+    }
+
+    #[inline]
+    pub fn set_nested_number_opt(
+        &self,
+        row: f64,
+        col: f64,
+        value: Option<f64>,
+    ) -> JsResult<Option<f64>> {
+        let Some(r) = numeric_index(row) else {
+            return Err("cannot set properties of undefined".into());
+        };
+        let storage = self.0.borrow();
+        let ArrayStorage::General(rows) = &*storage else {
+            return Err("cannot set properties of undefined".into());
+        };
+        let Some(Value::Array(inner)) = rows.get(r) else {
+            return Err("cannot set properties of undefined".into());
+        };
+        inner.set_number_opt(col, value)
     }
 
     fn at(&self, index: usize) -> Value {
@@ -222,8 +569,18 @@ impl ArrayHandle {
         .unwrap_or(Value::Undefined)
     }
 
+    #[inline(always)]
     pub fn get_numeric(&self, key: f64) -> Value {
         numeric_index(key).map_or(Value::Undefined, |index| self.at(index))
+    }
+
+    #[inline(always)]
+    pub fn get_numeric_int(&self, index: i64) -> Value {
+        if index >= 0 {
+            self.at(index as usize)
+        } else {
+            Value::Undefined
+        }
     }
 
     pub fn set_numeric(&self, key: f64, value: Value) -> JsResult<Value> {
@@ -258,6 +615,7 @@ impl ArrayHandle {
         Ok(value)
     }
 
+    #[inline]
     pub fn push_number(&self, number: f64) -> Value {
         let mut storage = self.0.borrow_mut();
         match &mut *storage {
@@ -282,6 +640,11 @@ impl ArrayHandle {
         Value::Number(storage.len() as f64)
     }
 
+    pub fn filled_number(len: f64, value: f64) -> JsResult<Self> {
+        let count = numeric_index(len).ok_or("invalid array length")?;
+        Ok(Self::packed(vec![value; count]))
+    }
+
     fn pop(&self) -> Value {
         match &mut *self.0.borrow_mut() {
             ArrayStorage::Packed(values) => values.pop().map(Value::Number),
@@ -291,11 +654,21 @@ impl ArrayHandle {
     }
 }
 
-pub fn get(target: Value, key: Value) -> JsResult<Value> {
-    if let Value::Array(values) = &target
+#[inline]
+pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
+    if let Value::Array(values) = target
         && let Value::Number(key) = key
     {
-        return Ok(values.get_numeric(key));
+        return Ok(values.get_numeric(*key));
+    }
+    if let Value::Object(values) = target
+        && let Value::Text(text) = key
+    {
+        return Ok(values
+            .borrow()
+            .get(text.as_ref())
+            .cloned()
+            .unwrap_or(Value::Undefined));
     }
     let key = key.primitive_text()?;
     match target {
@@ -315,25 +688,26 @@ pub fn get(target: Value, key: Value) -> JsResult<Value> {
         }
         Value::Object(values) => Ok(values
             .borrow()
-            .get(&key)
+            .get(key.as_slice())
             .cloned()
             .unwrap_or(Value::Undefined)),
         _ => Err("property read requires an array, string, or object".into()),
     }
 }
 
-pub fn set(target: Value, key: Value, value: Value) -> JsResult<Value> {
+#[inline]
+pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
     match target {
         Value::Array(values) => {
             if let Value::Number(key) = key {
-                return values.set_numeric(key, value);
+                return values.set_numeric(*key, value);
             }
             let index =
                 index(&key.primitive_text()?).ok_or("array assignment requires an index")?;
             return values.set(index, value);
         }
         Value::Object(values) => {
-            let key = key.primitive_text()?;
+            let key = key.clone().key_rc()?;
             if key.iter().copied().eq("__proto__".encode_utf16()) {
                 return Err("prototype mutation is outside the native subset".into());
             }
@@ -378,8 +752,653 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             parts.push(Value::text(rest));
             Ok(Value::array(parts))
         }
+        (Value::Text(text), "charCodeAt", args) => {
+            let idx = match args.first() {
+                None => 0.0,
+                Some(v) => v.number()?,
+            };
+            if let Some(i) = numeric_index(idx)
+                && let Some(&unit) = text.get(i)
+            {
+                Ok(Value::Number(f64::from(unit)))
+            } else {
+                Ok(Value::Number(f64::NAN))
+            }
+        }
+        (Value::Text(text), "charAt", args) => {
+            let idx = match args.first() {
+                None => 0.0,
+                Some(v) => v.number()?,
+            };
+            if let Some(i) = numeric_index(idx)
+                && let Some(&unit) = text.get(i)
+            {
+                Ok(Value::text(&[unit]))
+            } else {
+                Ok(Value::text(&[]))
+            }
+        }
+        (Value::Text(text), "slice" | "substring", args) => {
+            let len = text.len() as isize;
+            let clamp_idx = |v: &Value, is_slice: bool| -> JsResult<isize> {
+                let n = v.number()?;
+                if n.is_nan() {
+                    return Ok(0);
+                }
+                let t = n.trunc() as isize;
+                if is_slice && t < 0 {
+                    Ok((len + t).max(0))
+                } else {
+                    Ok(t.clamp(0, len))
+                }
+            };
+            let is_slice = key == "slice";
+            let start = match args.first() {
+                None | Some(Value::Undefined) => 0,
+                Some(v) => clamp_idx(v, is_slice)?,
+            };
+            let end = match args.get(1) {
+                None | Some(Value::Undefined) => len,
+                Some(v) => clamp_idx(v, is_slice)?,
+            };
+            let (a, b) = if !is_slice && start > end {
+                (end as usize, start as usize)
+            } else if start >= end {
+                (0, 0)
+            } else {
+                (start as usize, end as usize)
+            };
+            Ok(Value::text(&text[a..b]))
+        }
+        (Value::Text(text), "indexOf", args) => {
+            let sub = match args.first() {
+                Some(v) => v.primitive_text()?,
+                None => "undefined".encode_utf16().collect(),
+            };
+            let from = match args.get(1) {
+                None | Some(Value::Undefined) => 0usize,
+                Some(v) => (v.number()?.trunc().max(0.0) as usize).min(text.len()),
+            };
+            if sub.is_empty() {
+                return Ok(Value::Number(from as f64));
+            }
+            let pos = text[from..]
+                .windows(sub.len())
+                .position(|w| w == sub.as_slice())
+                .map_or(-1.0, |p| (from + p) as f64);
+            Ok(Value::Number(pos))
+        }
+        (Value::Text(text), "startsWith", args) => {
+            let sub = match args.first() {
+                Some(v) => v.primitive_text()?,
+                None => "undefined".encode_utf16().collect(),
+            };
+            Ok(Value::Bool(text.starts_with(&sub)))
+        }
+        (Value::Text(text), "endsWith", args) => {
+            let sub = match args.first() {
+                Some(v) => v.primitive_text()?,
+                None => "undefined".encode_utf16().collect(),
+            };
+            Ok(Value::Bool(text.ends_with(&sub)))
+        }
+        (Value::Text(text), "includes", args) => {
+            let sub = match args.first() {
+                Some(v) => v.primitive_text()?,
+                None => "undefined".encode_utf16().collect(),
+            };
+            if sub.is_empty() {
+                return Ok(Value::Bool(true));
+            }
+            Ok(Value::Bool(
+                text.windows(sub.len()).any(|w| w == sub.as_slice()),
+            ))
+        }
+        (Value::Text(text), "replaceAll", [from, to]) => {
+            let a = from.primitive_text()?;
+            let b = to.primitive_text()?;
+            if a.is_empty() {
+                return Ok(Value::Text(text));
+            }
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i + a.len() <= text.len() {
+                if &text[i..i + a.len()] == a.as_slice() {
+                    out.extend_from_slice(&b);
+                    i += a.len();
+                } else {
+                    out.push(text[i]);
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&text[i..]);
+            Ok(Value::text(&out))
+        }
+        (Value::Array(values), "fill", args) => {
+            let val = args.first().cloned().unwrap_or(Value::Undefined);
+            let mut storage = values.0.borrow_mut();
+            if let ArrayStorage::Packed(nums) = &mut *storage
+                && let Value::Number(n) = val
+            {
+                nums.fill(n);
+            } else {
+                storage.generalize().fill(val);
+            }
+            Ok(Value::Array(values.clone()))
+        }
+        (Value::Array(values), "slice", args) => {
+            let storage = values.0.borrow();
+            let len = storage.len() as isize;
+            let norm = |v: &Value| -> JsResult<isize> {
+                let t = v.number()?.trunc() as isize;
+                Ok(if t < 0 {
+                    (len + t).max(0)
+                } else {
+                    t.min(len)
+                })
+            };
+            let start = match args.first() {
+                None | Some(Value::Undefined) => 0,
+                Some(v) => norm(v)?,
+            };
+            let end = match args.get(1) {
+                None | Some(Value::Undefined) => len,
+                Some(v) => norm(v)?,
+            };
+            if start >= end {
+                return Ok(Value::Array(ArrayHandle::packed(Vec::new())));
+            }
+            let (a, b) = (start as usize, end as usize);
+            match &*storage {
+                ArrayStorage::Packed(nums) => {
+                    Ok(Value::Array(ArrayHandle::packed(nums[a..b].to_vec())))
+                }
+                ArrayStorage::General(vals) => Ok(Value::array(vals[a..b].to_vec())),
+            }
+        }
+        (Value::Array(values), "join", args) => {
+            let sep = match args.first() {
+                None | Some(Value::Undefined) => vec![u16::from(b',')],
+                Some(v) => v.primitive_text()?,
+            };
+            let storage = values.0.borrow();
+            let mut out = Vec::new();
+            let len = storage.len();
+            for i in 0..len {
+                if i > 0 {
+                    out.extend_from_slice(&sep);
+                }
+                match &*storage {
+                    ArrayStorage::Packed(nums) => {
+                        out.extend(Value::Number(nums[i]).primitive_text()?);
+                    }
+                    ArrayStorage::General(vals) => {
+                        if !matches!(vals[i], Value::Undefined | Value::Null) {
+                            out.extend(vals[i].primitive_text()?);
+                        }
+                    }
+                }
+            }
+            Ok(Value::text(&out))
+        }
+        (Value::Array(values), "indexOf", args) => {
+            let target = args.first().cloned().unwrap_or(Value::Undefined);
+            let storage = values.0.borrow();
+            let found = match &*storage {
+                ArrayStorage::Packed(nums) => match target {
+                    Value::Number(n) => nums.iter().position(|x| *x == n),
+                    _ => None,
+                },
+                ArrayStorage::General(vals) => vals.iter().position(|v| v.equals(&target)),
+            };
+            Ok(Value::Number(found.map_or(-1.0, |i| i as f64)))
+        }
+        (Value::Array(values), "includes", args) => {
+            let target = args.first().cloned().unwrap_or(Value::Undefined);
+            let storage = values.0.borrow();
+            let found = match &*storage {
+                ArrayStorage::Packed(nums) => match target {
+                    Value::Number(n) => nums.iter().any(|x| *x == n || (x.is_nan() && n.is_nan())),
+                    _ => false,
+                },
+                ArrayStorage::General(vals) => vals.iter().any(|v| {
+                    v.equals(&target)
+                        || matches!((v, &target), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+                }),
+            };
+            Ok(Value::Bool(found))
+        }
+        (Value::Array(values), "reverse", []) => {
+            let mut storage = values.0.borrow_mut();
+            match &mut *storage {
+                ArrayStorage::Packed(nums) => nums.reverse(),
+                ArrayStorage::General(vals) => vals.reverse(),
+            }
+            Ok(Value::Array(values.clone()))
+        }
+        (Value::Array(values), "shift", []) => {
+            let mut storage = values.0.borrow_mut();
+            let first = match &mut *storage {
+                ArrayStorage::Packed(nums) => {
+                    if nums.is_empty() {
+                        Value::Undefined
+                    } else {
+                        Value::Number(nums.remove(0))
+                    }
+                }
+                ArrayStorage::General(vals) => {
+                    if vals.is_empty() {
+                        Value::Undefined
+                    } else {
+                        vals.remove(0)
+                    }
+                }
+            };
+            Ok(first)
+        }
         _ => Err(format!("unsupported receiver or arguments for {key}")),
     }
+}
+
+#[inline(always)]
+pub fn to_i32(n: f64) -> i32 {
+    if n >= -2_147_483_648.0 && n <= 2_147_483_647.0 {
+        return n as i32;
+    }
+    if n >= 0.0 && n < 4_294_967_296.0 {
+        return (n as u32) as i32;
+    }
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    (n.trunc().rem_euclid(4294967296.0) as u32) as i32
+}
+
+#[inline(always)]
+pub fn to_u32(n: f64) -> u32 {
+    to_i32(n) as u32
+}
+
+#[inline(always)]
+pub fn bit_and(a: f64, b: f64) -> f64 {
+    f64::from(to_i32(a) & to_i32(b))
+}
+
+#[inline(always)]
+pub fn bit_or(a: f64, b: f64) -> f64 {
+    f64::from(to_i32(a) | to_i32(b))
+}
+
+#[inline(always)]
+pub fn bit_xor(a: f64, b: f64) -> f64 {
+    f64::from(to_i32(a) ^ to_i32(b))
+}
+
+#[inline(always)]
+pub fn bit_not(a: f64) -> f64 {
+    f64::from(!to_i32(a))
+}
+
+#[inline]
+pub fn shl(a: f64, b: f64) -> f64 {
+    f64::from(to_i32(a).wrapping_shl(to_u32(b) & 31))
+}
+
+#[inline]
+pub fn shr(a: f64, b: f64) -> f64 {
+    f64::from(to_i32(a).wrapping_shr(to_u32(b) & 31))
+}
+
+#[inline]
+pub fn ushr(a: f64, b: f64) -> f64 {
+    f64::from(to_u32(a).wrapping_shr(to_u32(b) & 31))
+}
+
+pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
+    let text_u16 = value.primitive_text()?;
+    let text = String::from_utf16_lossy(&text_u16);
+    let trimmed = text.trim_start();
+    let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (-1.0, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (1.0, r)
+    } else {
+        (1.0, trimmed)
+    };
+    let mut rad = match radix {
+        None | Some(Value::Undefined) => 0i32,
+        Some(v) => to_i32(v.number()?),
+    };
+    let mut digits = rest;
+    if rad == 0 {
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            rad = 16;
+            digits = hex;
+        } else {
+            rad = 10;
+        }
+    } else if rad == 16 {
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            digits = hex;
+        }
+    } else if !(2..=36).contains(&rad) {
+        return Ok(f64::NAN);
+    }
+    let rad_u32 = rad as u32;
+    let mut acc = 0.0f64;
+    let mut any = false;
+    for ch in digits.chars() {
+        let Some(d) = ch.to_digit(rad_u32) else {
+            break;
+        };
+        any = true;
+        acc = acc * f64::from(rad_u32) + f64::from(d);
+    }
+    if !any {
+        Ok(f64::NAN)
+    } else {
+        Ok(sign * acc)
+    }
+}
+
+pub fn object_keys(target: Value) -> JsResult<Value> {
+    match target {
+        Value::Object(map) => {
+            let keys = map
+                .borrow()
+                .keys()
+                .map(|k| Value::Text(k.clone()))
+                .collect::<Vec<_>>();
+            Ok(Value::array(keys))
+        }
+        Value::Array(arr) => {
+            let len = arr.0.borrow().len();
+            let keys = (0..len)
+                .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
+                .collect();
+            Ok(Value::array(keys))
+        }
+        _ => Err("Object.keys requires an object or array".into()),
+    }
+}
+
+pub fn to_string(value: Value) -> JsResult<Value> {
+    Ok(Value::text(&value.primitive_text()?))
+}
+
+#[inline(always)]
+pub fn fmod_fast(a: f64, b: f64) -> f64 {
+    if a >= 0.0 && b > 0.0 && a < 9_223_372_036_854_775_808.0 && b < 9_223_372_036_854_775_808.0 {
+        let ai = a as i64;
+        let bi = b as i64;
+        if (ai as f64) == a && (bi as f64) == b {
+            return (ai % bi) as f64;
+        }
+    }
+    a % b
+}
+
+#[inline(always)]
+pub fn fmod_fast_int(a: f64, bi: i64) -> f64 {
+    if a >= 0.0 && bi > 0 && a < 9_223_372_036_854_775_808.0 {
+        let ai = a as i64;
+        if (ai as f64) == a {
+            return (ai % bi) as f64;
+        }
+    }
+    a % (bi as f64)
+}
+
+#[inline(always)]
+pub fn vec_get_int(v: &[f64], idx: i64) -> Option<f64> {
+    if idx >= 0 {
+        v.get(idx as usize).copied()
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn vec_push_cold(v: &mut Vec<f64>, val: f64) {
+    v.push(val);
+}
+
+#[inline(always)]
+pub fn vec_set_int(v: &mut Vec<f64>, idx: i64, val: f64) -> JsResult<f64> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let u = idx as usize;
+    if u < v.len() {
+        v[u] = val;
+    } else if u == v.len() {
+        vec_push_cold(v, val);
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_get(v: &[f64], key: f64) -> Option<f64> {
+    numeric_index(key).and_then(|i| v.get(i).copied())
+}
+
+#[inline(always)]
+pub fn vec_set(v: &mut Vec<f64>, key: f64, val: f64) -> JsResult<f64> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    if idx < v.len() {
+        v[idx] = val;
+    } else if idx == v.len() {
+        vec_push_cold(v, val);
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_i32_get(v: &[i32], key: f64) -> Option<i32> {
+    numeric_index(key).and_then(|i| v.get(i).copied())
+}
+
+#[inline(always)]
+pub fn vec_i32_get_int(v: &[i32], idx: i64) -> Option<i32> {
+    if idx >= 0 {
+        v.get(idx as usize).copied()
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn vec_i32_set(v: &mut Vec<i32>, key: f64, val: i32) -> JsResult<i32> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    if idx < v.len() {
+        v[idx] = val;
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_i32_set_int(v: &mut Vec<i32>, idx: i64, val: i32) -> JsResult<i32> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let u = idx as usize;
+    if u < v.len() {
+        v[u] = val;
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_i32_bit_op(v: &mut [i32], key: f64, rhs: i32, op: u8) -> JsResult<i32> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    let slot = v.get_mut(idx).ok_or("sparse write on packed numeric array")?;
+    let next = match op {
+        0 => *slot | rhs,
+        1 => *slot ^ rhs,
+        _ => *slot & rhs,
+    };
+    *slot = next;
+    Ok(next)
+}
+
+#[inline(always)]
+pub fn vec_i32_bit_op_int(v: &mut [i32], idx: i64, rhs: i32, op: u8) -> JsResult<i32> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let slot = v
+        .get_mut(idx as usize)
+        .ok_or("sparse write on packed numeric array")?;
+    let next = match op {
+        0 => *slot | rhs,
+        1 => *slot ^ rhs,
+        _ => *slot & rhs,
+    };
+    *slot = next;
+    Ok(next)
+}
+
+#[inline(always)]
+pub fn vec_i64_get(v: &[i64], key: f64) -> Option<i64> {
+    numeric_index(key).and_then(|i| v.get(i).copied())
+}
+
+#[inline(always)]
+pub fn vec_i64_get_int(v: &[i64], idx: i64) -> Option<i64> {
+    if idx >= 0 {
+        v.get(idx as usize).copied()
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn vec_i64_set(v: &mut Vec<i64>, key: f64, val: i64) -> JsResult<i64> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    if idx < v.len() {
+        v[idx] = val;
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_i64_set_int(v: &mut Vec<i64>, idx: i64, val: i64) -> JsResult<i64> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let u = idx as usize;
+    if u < v.len() {
+        v[u] = val;
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn floor_div_const(a: f64, b: i64) -> f64 {
+    if a >= 0.0 && a < 9_223_372_036_854_775_808.0 {
+        let ai = a as i64;
+        if (ai as f64) == a {
+            return (ai / b) as f64;
+        }
+    }
+    (a / (b as f64)).floor()
+}
+
+#[inline(always)]
+pub fn vec_bit_op(v: &mut [f64], key: f64, rhs: i32, op: u8) -> JsResult<f64> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    let slot = v.get_mut(idx).ok_or("sparse write on packed numeric array")?;
+    let cur = to_i32(*slot);
+    let next = match op {
+        0 => cur | rhs,
+        1 => cur ^ rhs,
+        _ => cur & rhs,
+    };
+    let res = f64::from(next);
+    *slot = res;
+    Ok(res)
+}
+
+#[inline(always)]
+pub fn vec_bit_op_int(v: &mut [f64], idx: i64, rhs: i32, op: u8) -> JsResult<f64> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let slot = v
+        .get_mut(idx as usize)
+        .ok_or("sparse write on packed numeric array")?;
+    let cur = to_i32(*slot);
+    let next = match op {
+        0 => cur | rhs,
+        1 => cur ^ rhs,
+        _ => cur & rhs,
+    };
+    let res = f64::from(next);
+    *slot = res;
+    Ok(res)
+}
+
+#[inline(always)]
+pub fn str_char_code_at(value: &Value, idx: i64) -> JsResult<f64> {
+    match value {
+        Value::Text(text) => {
+            if idx >= 0
+                && let Some(&unit) = text.get(idx as usize)
+            {
+                Ok(f64::from(unit))
+            } else {
+                Ok(f64::NAN)
+            }
+        }
+        _ => method(value.clone(), "charCodeAt", vec![Value::Number(idx as f64)])?.number(),
+    }
+}
+
+#[inline(always)]
+pub fn str_len_int(value: &Value) -> JsResult<i64> {
+    match value {
+        Value::Text(text) => Ok(text.len() as i64),
+        _ => Ok(to_i32(get(value, &Value::static_text(&[108, 101, 110, 103, 116, 104]))?.number()?) as i64),
+    }
+}
+
+#[inline(always)]
+pub fn str_trim(value: &Value) -> JsResult<Value> {
+    match value {
+        Value::Text(text) => {
+            let whitespace = |unit: &u16| matches!(*unit, 9..=13 | 32 | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028..=0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff);
+            let start = text.iter().position(|unit| !whitespace(unit)).unwrap_or(text.len());
+            let end = text.iter().rposition(|unit| !whitespace(unit)).map_or(start, |index| index + 1);
+            if start == 0 && end == text.len() {
+                Ok(value.clone())
+            } else {
+                Ok(Value::text(&text[start..end]))
+            }
+        }
+        _ => method(value.clone(), "trim", vec![]),
+    }
+}
+
+#[inline]
+pub fn array_new(args: Vec<Value>) -> JsResult<Value> {
+    if let [Value::Number(n)] = args.as_slice() {
+        let len = numeric_index(*n).ok_or("invalid array length")?;
+        return Ok(Value::array(vec![Value::Undefined; len]));
+    }
+    Ok(Value::array(args))
 }
 
 pub fn read_text() -> JsResult<Value> {

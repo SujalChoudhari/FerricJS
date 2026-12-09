@@ -1,0 +1,167 @@
+[
+  {
+    "slug": "2015-22",
+    "answer": "1309",
+    "build_ms": 1871.7390736564994,
+    "bytes": 649736,
+    "typed_solver_ms": 10.342333,
+    "typed_cli_ms": 12.805445119738579,
+    "node_solver_ms": 13.698639999999997,
+    "node_cli_ms": 57.83993750810623,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2016-11",
+    "answer": "45",
+    "build_ms": 1555.9571776539087,
+    "bytes": 652984,
+    "typed_solver_ms": 39.768924999999996,
+    "typed_cli_ms": 41.96563642472029,
+    "node_solver_ms": 28.778388999999997,
+    "node_cli_ms": 87.41805143654346,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2017-18",
+    "answer": "77200",
+    "build_ms": 1559.182326309383,
+    "bytes": 651768,
+    "typed_solver_ms": 378.617776,
+    "typed_cli_ms": 381.0879494994879,
+    "node_solver_ms": 113.343467,
+    "node_cli_ms": 162.31011971831322,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2018-23",
+    "answer": "703701",
+    "build_ms": 1787.3125122860074,
+    "bytes": 652680,
+    "typed_solver_ms": 15.193818,
+    "typed_cli_ms": 18.095243722200394,
+    "node_solver_ms": 4.5844629999999995,
+    "node_cli_ms": 51.21150519698858,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2019-18",
+    "answer": "51",
+    "build_ms": 1975.692918524146,
+    "bytes": 675416,
+    "typed_solver_ms": 2423.7692110000003,
+    "typed_cli_ms": 2439.8670233786106,
+    "node_solver_ms": 1360.970618,
+    "node_cli_ms": 1446.313071064651,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2020-20",
+    "answer": "344",
+    "build_ms": 1445.2905105426908,
+    "bytes": 645600,
+    "typed_solver_ms": 4.999636,
+    "typed_cli_ms": 7.221757434308529,
+    "node_solver_ms": 4.268880999999997,
+    "node_cli_ms": 51.93766951560974,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2021-19",
+    "answer": "4500",
+    "build_ms": 1297.9548582807183,
+    "bytes": 638280,
+    "typed_solver_ms": 40.802083,
+    "typed_cli_ms": 43.296314775943756,
+    "node_solver_ms": 74.929768,
+    "node_cli_ms": 120.02074345946312,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2021-23",
+    "answer": "44169",
+    "build_ms": 1641.158222220838,
+    "bytes": 648840,
+    "typed_solver_ms": 2349.5235199999997,
+    "typed_cli_ms": 2353.097038343549,
+    "node_solver_ms": 536.547473,
+    "node_cli_ms": 601.4070212841034,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2022-16",
+    "answer": "3632",
+    "build_ms": 1160.355062223971,
+    "bytes": 619920,
+    "typed_solver_ms": 807.6670670000001,
+    "typed_cli_ms": 810.5379724875093,
+    "node_solver_ms": 250.586736,
+    "node_cli_ms": 300.0847240909934,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2022-17",
+    "answer": "1534346504566",
+    "build_ms": 1924.036388285458,
+    "bytes": 626352,
+    "typed_solver_ms": 26.427228,
+    "typed_cli_ms": 31.856956891715527,
+    "node_solver_ms": 24.084425999999993,
+    "node_cli_ms": 102.68731508404016,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2022-24",
+    "answer": "395",
+    "build_ms": 1079.1107947006822,
+    "bytes": 605544,
+    "typed_solver_ms": 131.793247,
+    "typed_cli_ms": 134.3934005126357,
+    "node_solver_ms": 27.750545,
+    "node_cli_ms": 73.28514195978642,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2023-12",
+    "answer": "10503040",
+    "build_ms": 1206.5915232524276,
+    "bytes": 618456,
+    "typed_solver_ms": 4.150671,
+    "typed_cli_ms": 6.41622394323349,
+    "node_solver_ms": 3.9579900000000023,
+    "node_cli_ms": 51.07085593044758,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2023-25",
+    "answer": "1600",
+    "build_ms": 1190.6322808936238,
+    "bytes": 621936,
+    "typed_solver_ms": 0.565052,
+    "typed_cli_ms": 2.598644234240055,
+    "node_solver_ms": 0.7930629999999965,
+    "node_cli_ms": 49.853380769491196,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2024-21",
+    "answer": "4040448167342060",
+    "build_ms": 1386.3718342036009,
+    "bytes": 634152,
+    "typed_solver_ms": 1.290226,
+    "typed_cli_ms": 2.6750536635518074,
+    "node_solver_ms": 5.58925,
+    "node_cli_ms": 52.95295640826225,
+    "general_solver_ms": null
+  },
+  {
+    "slug": "2024-24",
+    "answer": "c14,g05,g22,p22,t35,z05,z14,z35",
+    "build_ms": 1759.0861907228827,
+    "bytes": 632688,
+    "typed_solver_ms": 2.4501030000000004,
+    "typed_cli_ms": 4.619644023478031,
+    "node_solver_ms": 3.465078000000002,
+    "node_cli_ms": 47.820850275456905,
+    "general_solver_ms": null
+  }
+]

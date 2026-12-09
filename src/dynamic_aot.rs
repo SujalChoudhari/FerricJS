@@ -1,4 +1,4 @@
-use crate::aot_inference::{self, Fact, Facts, Intrinsics, Signatures};
+use crate::aot_inference::{self, Fact, Facts, Intrinsics, Signatures, VecMode};
 
 use std::{collections::HashMap, fmt::Write};
 
@@ -35,6 +35,25 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         number: interner.get("Number"),
         infinity: interner.get("Infinity"),
         nan: interner.get("NaN"),
+        undefined: interner.get("undefined"),
+        array: interner.get("Array"),
+        fill: interner.get("fill"),
+        slice: interner.get("slice"),
+        split: interner.get("split"),
+        push: interner.get("push"),
+        pop: interner.get("pop"),
+        parse_int: interner.get("parseInt"),
+        math: interner.get("Math"),
+        object: interner.get("Object"),
+        keys: interner.get("keys"),
+        char_code_at: interner.get("charCodeAt"),
+        trim: interner.get("trim"),
+        char_at: interner.get("charAt"),
+        index_of: interner.get("indexOf"),
+        last_index_of: interner.get("lastIndexOf"),
+        substring: interner.get("substring"),
+        string: interner.get("String"),
+        from_char_code: interner.get("fromCharCode"),
     };
     let mut compiler = Compiler {
         intrinsics,
@@ -42,7 +61,12 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         functions: HashMap::new(),
         facts: Facts::default(),
         signatures: Signatures::default(),
+        borrowed_arrays: std::collections::HashSet::new(),
+        unboxed_vec_params: HashMap::new(),
+        returns_int: false,
         returns_number: false,
+        returns_number_opt: false,
+        returns_boolean: false,
         specialize,
     };
     for item in items {
@@ -105,7 +129,12 @@ struct Compiler {
     intrinsics: Intrinsics,
     specialize: bool,
     signatures: Signatures,
+    borrowed_arrays: std::collections::HashSet<Sym>,
+    unboxed_vec_params: HashMap<Sym, VecMode>,
+    returns_int: bool,
     returns_number: bool,
+    returns_number_opt: bool,
+    returns_boolean: bool,
 }
 
 impl Compiler {
@@ -119,6 +148,11 @@ impl Compiler {
             Some(
                 "console"
                     | "Number"
+                    | "String"
+                    | "Array"
+                    | "Object"
+                    | "Math"
+                    | "parseInt"
                     | "readText"
                     | "undefined"
                     | "Infinity"
@@ -164,57 +198,222 @@ impl Compiler {
                 )
             })
             .collect::<Vec<_>>();
+        self.returns_int = signature.is_some_and(|signature| signature.returns == Fact::Int);
         self.returns_number = signature.is_some_and(|signature| signature.returns == Fact::Number);
+        self.returns_number_opt =
+            signature.is_some_and(|signature| signature.returns == Fact::NumberOrUndefined);
+        self.returns_boolean =
+            signature.is_some_and(|signature| signature.returns == Fact::Boolean);
         self.facts = if self.specialize {
-            Facts::infer(
+            let param_tuples = parameters.iter().enumerate().filter_map(|(index, name)| {
+                signature
+                    .and_then(|s| s.parameter_tuples.get(index))
+                    .and_then(|t| t.as_ref().map(|tup| (*name, tup.clone())))
+            });
+            Facts::infer_with_tuples(
                 function.body().statements(),
                 parameter_facts.iter().copied(),
+                param_tuples,
                 &self.signatures,
                 self.intrinsics,
             )
         } else {
             Facts::default()
         };
+        self.borrowed_arrays.clear();
+        self.unboxed_vec_params.clear();
         let mut setup = String::new();
         let args = parameter_facts
             .iter()
-            .map(|(sym, fact)| {
+            .enumerate()
+            .map(|(index, (sym, fact))| {
                 let name = sym.get();
+                let vec_mode = signature
+                    .and_then(|s| s.param_vec_mode.get(index).copied())
+                    .unwrap_or(VecMode::None);
+                if vec_mode == VecMode::Ref {
+                    self.unboxed_vec_params.insert(*sym, VecMode::Ref);
+                    return format!("v{name}: &[f64]");
+                }
+                if vec_mode == VecMode::MutRef {
+                    self.unboxed_vec_params.insert(*sym, VecMode::MutRef);
+                    return format!("v{name}: &mut Vec<f64>");
+                }
+                if vec_mode == VecMode::I32MutRef {
+                    self.unboxed_vec_params.insert(*sym, VecMode::I32MutRef);
+                    return format!("v{name}: &mut Vec<i32>");
+                }
+                let reassigned = signature
+                    .and_then(|s| s.parameter_reassigned.get(index).copied())
+                    .unwrap_or(true);
+                if fact.is_array() && self.facts.binding(*sym).is_array() && !reassigned {
+                    self.borrowed_arrays.insert(*sym);
+                    return format!("v{name}: &runtime::ArrayHandle");
+                }
                 let (representation, variant) = match fact {
+                    Fact::Int => ("i64", "Int"),
                     Fact::Number => ("f64", "Number"),
+                    Fact::NumberOrUndefined => ("Option<f64>", "NumberOpt"),
                     Fact::Boolean => ("bool", "Bool"),
-                    Fact::Array => ("runtime::ArrayHandle", "Array"),
+                    Fact::Array | Fact::NumberArray | Fact::NumberMatrix => {
+                        ("runtime::ArrayHandle", "Array")
+                    }
                     _ => return format!("mut v{name}: Value"),
                 };
-                if self.facts.binding(*sym) == *fact {
+                if self.facts.binding(*sym) == *fact
+                    || (fact.is_array() && self.facts.binding(*sym).is_array())
+                {
                     format!("mut v{name}: {representation}")
                 } else {
-                    writeln!(setup, "let mut v{name} = Value::{variant}(p{name});").unwrap();
+                    if *fact == Fact::Int {
+                        writeln!(setup, "let mut v{name} = Value::Number(p{name} as f64);").unwrap();
+                    } else if *fact == Fact::NumberOrUndefined {
+                        writeln!(
+                            setup,
+                            "let mut v{name} = p{name}.map_or(Value::Undefined, Value::Number);"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(setup, "let mut v{name} = Value::{variant}(p{name});").unwrap();
+                    }
                     format!("p{name}: {representation}")
                 }
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let return_type = if self.returns_number { "f64" } else { "Value" };
+        let return_type = if self.returns_int {
+            "i64"
+        } else if self.returns_number {
+            "f64"
+        } else if self.returns_number_opt {
+            "Option<f64>"
+        } else if self.returns_boolean {
+            "bool"
+        } else {
+            "Value"
+        };
         writeln!(
             out,
-            "fn f{}({args}) -> JsResult<{return_type}> {{",
+            "#[inline]\nfn f{}({args}) -> JsResult<{return_type}> {{",
             symbol.get()
         )
         .unwrap();
         out.push_str(&setup);
-        for item in function.body().statements() {
-            self.item(item, &mut locals, true, out)?;
-        }
-        if !self.returns_number {
+        self.statement_list(function.body().statements(), &mut locals, true, out)?;
+        if self.returns_boolean {
+            out.push_str("Ok(false)\n");
+        } else if !self.returns_int && !self.returns_number && !self.returns_number_opt {
             out.push_str("Ok(Value::Undefined)\n");
         }
         out.push_str("}\n");
+        self.borrowed_arrays.clear();
+        self.unboxed_vec_params.clear();
+        Ok(())
+    }
+
+    fn extract_cond_alias(item: &StatementListItem) -> Option<(Sym, &Expression, Sym, Sym, bool)> {
+        let StatementListItem::Declaration(declaration) = item else {
+            return None;
+        };
+        let Declaration::Lexical(lex) = declaration.as_ref() else {
+            return None;
+        };
+        let (variables, mutable) = match lex {
+            LexicalDeclaration::Let(v) => (v.as_ref(), true),
+            LexicalDeclaration::Const(v) => (v.as_ref(), false),
+            _ => return None,
+        };
+        let [variable] = variables else {
+            return None;
+        };
+        let Binding::Identifier(name) = variable.binding() else {
+            return None;
+        };
+        let init = variable.init()?;
+        let Expression::Conditional(cond) = unwrap_parens_expr(init) else {
+            return None;
+        };
+        let Expression::Identifier(a) = unwrap_parens_expr(cond.if_true()) else {
+            return None;
+        };
+        let Expression::Identifier(b) = unwrap_parens_expr(cond.if_false()) else {
+            return None;
+        };
+        Some((name.sym(), cond.condition(), a.sym(), b.sym(), mutable))
+    }
+
+    fn statement_list(
+        &mut self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        let mut idx = 0;
+        while idx < items.len() {
+            if self.specialize
+                && idx + 1 < items.len()
+                && let Some((x, c1, a1, b1, m1)) = Self::extract_cond_alias(&items[idx])
+                && let Some((y, c2, a2, b2, m2)) = Self::extract_cond_alias(&items[idx + 1])
+                && a1 == b2
+                && b1 == a2
+                && ((self.facts.is_cond_ref_alias(x) && self.facts.is_cond_mut_alias(y))
+                    || (self.facts.is_cond_mut_alias(x) && self.facts.is_cond_ref_alias(y)))
+            {
+                let cond = if self.facts.expression(c1) == Fact::Boolean {
+                    self.boolean_expression(c1, locals)?
+                } else {
+                    format!("({}).truthy()", self.expression(c1, locals)?)
+                };
+                let cond2 = if self.facts.expression(c2) == Fact::Boolean {
+                    self.boolean_expression(c2, locals)?
+                } else {
+                    format!("({}).truthy()", self.expression(c2, locals)?)
+                };
+                if cond == cond2 {
+                    if self.facts.is_cond_ref_alias(x) {
+                    writeln!(
+                        out,
+                        "let (v{}, v{}): (&[f64], &mut Vec<f64>) = if {cond} {{ (&v{}, &mut v{}) }} else {{ (&v{}, &mut v{}) }};",
+                        x.get(),
+                        y.get(),
+                        a1.get(),
+                        b1.get(),
+                        b1.get(),
+                        a1.get()
+                    )
+                    .unwrap();
+                    self.unboxed_vec_params.insert(x, VecMode::Ref);
+                    self.unboxed_vec_params.insert(y, VecMode::MutRef);
+                } else {
+                    writeln!(
+                        out,
+                        "let (v{}, v{}): (&mut Vec<f64>, &[f64]) = if {cond} {{ (&mut v{}, &v{}) }} else {{ (&mut v{}, &v{}) }};",
+                        x.get(),
+                        y.get(),
+                        a1.get(),
+                        b1.get(),
+                        b1.get(),
+                        a1.get()
+                    )
+                    .unwrap();
+                    self.unboxed_vec_params.insert(x, VecMode::MutRef);
+                    self.unboxed_vec_params.insert(y, VecMode::Ref);
+                }
+                self.binding(locals, x, m1)?;
+                self.binding(locals, y, m2)?;
+                idx += 2;
+                continue;
+                }
+            }
+            self.item(&items[idx], locals, in_function, out)?;
+            idx += 1;
+        }
         Ok(())
     }
 
     fn item(
-        &self,
+        &mut self,
         item: &StatementListItem,
         locals: &mut Locals,
         in_function: bool,
@@ -246,7 +445,10 @@ impl Compiler {
                     if self.specialize {
                         let explanation = match fact {
                             Fact::Number => "all inferred writes are numeric",
+                            Fact::NumberOrUndefined => "all inferred writes are numeric or undefined",
                             Fact::Boolean => "all inferred writes are Boolean",
+                            Fact::NumberArray => "all inferred writes are numeric arrays",
+                            Fact::NumberMatrix => "all inferred writes are 2D numeric arrays",
                             Fact::Array => {
                                 "all inferred writes are arrays; the shared storage can change layout"
                             }
@@ -255,19 +457,72 @@ impl Compiler {
                         };
                         writeln!(out, "// v{}: {explanation}", sym.get()).unwrap();
                     }
-                    if fact == Fact::Number {
+                    if fact == Fact::Int {
+                        let init = variable
+                            .init()
+                            .ok_or("integer binding needs an initializer")?;
+                        let rhs = self.int_expression(init, locals)?;
+                        writeln!(out, "let {modifier}v{}: i64 = {rhs};", sym.get()).unwrap();
+                    } else if fact == Fact::Number {
                         let init = variable
                             .init()
                             .ok_or("numeric binding needs an initializer")?;
                         let rhs = self.number_expression(init, locals)?;
                         writeln!(out, "let {modifier}v{}: f64 = {rhs};", sym.get()).unwrap();
+                    } else if fact == Fact::NumberOrUndefined {
+                        let rhs = variable
+                            .init()
+                            .map(|init| self.number_opt_expression(init, locals))
+                            .transpose()?
+                            .unwrap_or_else(|| "None".into());
+                        writeln!(out, "let {modifier}v{}: Option<f64> = {rhs};", sym.get())
+                            .unwrap();
                     } else if fact == Fact::Boolean {
                         let init = variable
                             .init()
                             .ok_or("Boolean binding needs an initializer")?;
                         let rhs = self.boolean_expression(init, locals)?;
                         writeln!(out, "let {modifier}v{}: bool = {rhs};", sym.get()).unwrap();
-                    } else if fact == Fact::Array {
+                    } else if self.specialize && self.facts.is_unboxed_i64_vec(sym) {
+                        let init = variable
+                            .init()
+                            .ok_or("array binding needs an initializer")?;
+                        let rhs = self.unboxed_i64_vec_init(init, locals)?;
+                        writeln!(out, "let mut v{}: Vec<i64> = {rhs};", sym.get()).unwrap();
+                    } else if self.specialize && self.facts.is_unboxed_i32_vec(sym) {
+                        let init = variable
+                            .init()
+                            .ok_or("array binding needs an initializer")?;
+                        let rhs = self.unboxed_i32_vec_init(init, locals)?;
+                        writeln!(out, "let mut v{}: Vec<i32> = {rhs};", sym.get()).unwrap();
+                    } else if self.specialize && self.facts.is_unboxed_vec(sym) {
+                        let init = variable
+                            .init()
+                            .ok_or("array binding needs an initializer")?;
+                        let rhs = self.unboxed_vec_init(init, locals)?;
+                        writeln!(out, "let mut v{}: Vec<f64> = {rhs};", sym.get()).unwrap();
+                    } else if self.specialize
+                        && self.facts.is_cond_ref_alias(sym)
+                        && let Some(init) = variable.init()
+                        && let Expression::Conditional(cond) = unwrap_parens_expr(init)
+                        && let Expression::Identifier(a) = unwrap_parens_expr(cond.if_true())
+                        && let Expression::Identifier(b) = unwrap_parens_expr(cond.if_false())
+                    {
+                        let c = if self.facts.expression(cond.condition()) == Fact::Boolean {
+                            self.boolean_expression(cond.condition(), locals)?
+                        } else {
+                            format!("({}).truthy()", self.expression(cond.condition(), locals)?)
+                        };
+                        writeln!(
+                            out,
+                            "let v{}: &[f64] = if {c} {{ &v{} }} else {{ &v{} }};",
+                            sym.get(),
+                            a.sym().get(),
+                            b.sym().get()
+                        )
+                        .unwrap();
+                        self.unboxed_vec_params.insert(sym, VecMode::Ref);
+                    } else if fact.is_array() {
                         let init = variable
                             .init()
                             .ok_or("array binding needs an initializer")?;
@@ -294,7 +549,7 @@ impl Compiler {
     }
 
     fn statement(
-        &self,
+        &mut self,
         statement: &Statement,
         locals: &Locals,
         in_function: bool,
@@ -303,6 +558,50 @@ impl Compiler {
         match statement {
             Statement::Empty => {}
             Statement::Expression(expr) => {
+                if self.specialize && let Expression::Assign(assign) = expr {
+                    if assign.op() == AssignOp::Assign
+                        && let Some(stmt_code) = self.assign_statement(assign, locals)?
+                    {
+                        writeln!(out, "{stmt_code}").unwrap();
+                        return Ok(());
+                    }
+                    if assign.op() == AssignOp::Add
+                        && let AssignTarget::Identifier(name) = assign.lhs()
+                        && locals.get(&name.sym()) == Some(&true)
+                        && self.facts.binding(name.sym()) == Fact::String
+                    {
+                        let parts = self
+                            .string_concat_parts_min(assign.rhs(), 2)
+                            .unwrap_or_else(|| vec![assign.rhs()]);
+                        let rendered = parts
+                            .into_iter()
+                            .map(|part| self.expression(part, locals))
+                            .collect::<Result<Vec<_>>>()?;
+                        writeln!(
+                            out,
+                            "runtime::text_append_parts(&mut v{}, &[{}])?;",
+                            name.sym().get(),
+                            rendered.join(", ")
+                        )
+                        .unwrap();
+                        return Ok(());
+                    }
+                    if matches!(assign.op(), AssignOp::Add | AssignOp::Sub | AssignOp::Mul)
+                        && let AssignTarget::Identifier(name) = assign.lhs()
+                        && locals.get(&name.sym()) == Some(&true)
+                        && self.facts.binding(name.sym()) == Fact::Number
+                    {
+                        let op = match assign.op() {
+                            AssignOp::Add => "+=",
+                            AssignOp::Sub => "-=",
+                            AssignOp::Mul => "*=",
+                            _ => unreachable!(),
+                        };
+                        let rhs = self.number_expression(assign.rhs(), locals)?;
+                        writeln!(out, "v{} {op} {rhs};", name.sym().get()).unwrap();
+                        return Ok(());
+                    }
+                }
                 writeln!(out, "let _ = {};", self.expression(expr, locals)?).unwrap()
             }
             Statement::WhileLoop(loop_) => {
@@ -311,24 +610,112 @@ impl Compiler {
                 {
                     return Ok(());
                 }
-                writeln!(
-                    out,
-                    "while ({}).truthy() {{",
-                    self.expression(loop_.condition(), locals)?
-                )
-                .unwrap();
+                let cond_code = if self.specialize
+                    && self.facts.expression(loop_.condition()) == Fact::Boolean
+                {
+                    self.boolean_expression(loop_.condition(), locals)?
+                } else {
+                    format!("({}).truthy()", self.expression(loop_.condition(), locals)?)
+                };
+                writeln!(out, "while {cond_code} {{").unwrap();
                 self.statement(loop_.body(), locals, in_function, out)?;
                 out.push_str("}\n");
+            }
+            Statement::ForLoop(loop_) => {
+                use boa_ast::statement::iteration::ForLoopInitializer;
+                out.push_str("{\n");
+                let mut scope = locals.clone();
+                if let Some(init) = loop_.init() {
+                    match init {
+                        ForLoopInitializer::Lexical(lex) => {
+                            let item = StatementListItem::Declaration(
+                                boa_ast::Declaration::Lexical(lex.declaration().clone()).into(),
+                            );
+                            self.item(&item, &mut scope, in_function, out)?;
+                        }
+                        ForLoopInitializer::Expression(expr) => {
+                            writeln!(out, "let _ = {};", self.expression(expr, &scope)?).unwrap();
+                        }
+                        ForLoopInitializer::Var(_) => {
+                            return Err("var in for-loop is outside the native subset".into());
+                        }
+                    }
+                }
+                let cond_code = match loop_.condition() {
+                    None => "true".to_owned(),
+                    Some(cond) if self.specialize && self.facts.expression(cond) == Fact::Boolean => {
+                        self.boolean_expression(cond, &scope)?
+                    }
+                    Some(cond) => format!("({}).truthy()", self.expression(cond, &scope)?),
+                };
+                out.push_str("let mut _for_first = true;\nloop {\n");
+                if let Some(final_expr) = loop_.final_expr() {
+                    if self.specialize {
+                        if let Expression::Assign(assign) = final_expr
+                            && assign.op() == AssignOp::Assign
+                            && let Some(stmt_code) = self.assign_statement(assign, &scope)?
+                        {
+                            writeln!(out, "if !_for_first {{ {stmt_code} }}").unwrap();
+                        } else if matches!(final_expr, Expression::Update(_))
+                            && self.facts.expression(final_expr) == Fact::Int
+                        {
+                            writeln!(
+                                out,
+                                "if !_for_first {{ let _ = {}; }}",
+                                self.int_expression(final_expr, &scope)?
+                            )
+                            .unwrap();
+                        } else if matches!(final_expr, Expression::Update(_))
+                            && self.facts.expression(final_expr) == Fact::Number
+                        {
+                            writeln!(
+                                out,
+                                "if !_for_first {{ let _ = {}; }}",
+                                self.number_expression(final_expr, &scope)?
+                            )
+                            .unwrap();
+                        } else {
+                            writeln!(
+                                out,
+                                "if !_for_first {{ let _ = {}; }}",
+                                self.expression(final_expr, &scope)?
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        writeln!(
+                            out,
+                            "if !_for_first {{ let _ = {}; }}",
+                            self.expression(final_expr, &scope)?
+                        )
+                        .unwrap();
+                    }
+                }
+                out.push_str("_for_first = false;\n");
+                writeln!(out, "if !({cond_code}) {{ break; }}").unwrap();
+                self.statement(loop_.body(), &scope, in_function, out)?;
+                out.push_str("}\n}\n");
+            }
+            Statement::Break(brk) if brk.label().is_none() => {
+                out.push_str("break;\n");
+            }
+            Statement::Continue(cont) if cont.label().is_none() => {
+                out.push_str("continue;\n");
             }
             Statement::Block(block) => {
                 out.push_str("{\n");
                 let mut scope = locals.clone();
-                for item in block.statement_list().statements() {
-                    self.item(item, &mut scope, in_function, out)?;
-                }
+                self.statement_list(block.statement_list().statements(), &mut scope, in_function, out)?;
                 out.push_str("}\n");
             }
             Statement::If(branch) => {
+                if self.specialize
+                    && aot_inference::literal_condition(branch.cond()) == Some(false)
+                {
+                    return branch.else_node().map_or(Ok(()), |body| {
+                        self.statement(body, locals, in_function, out)
+                    });
+                }
                 if self.specialize
                     && let Some(condition) = aot_inference::literal_condition(branch.cond())
                 {
@@ -341,13 +728,28 @@ impl Compiler {
                         self.statement(body, locals, in_function, out)
                     });
                 }
-                writeln!(
-                    out,
-                    "if ({}).truthy() {{",
-                    self.expression(branch.cond(), locals)?
-                )
-                .unwrap();
-                self.statement(branch.body(), locals, in_function, out)?;
+                let cond_code =
+                    if self.specialize && self.facts.expression(branch.cond()) == Fact::Boolean {
+                        self.boolean_expression(branch.cond(), locals)?
+                    } else {
+                        format!("({}).truthy()", self.expression(branch.cond(), locals)?)
+                    };
+                writeln!(out, "if {cond_code} {{").unwrap();
+                if self.specialize
+                    && let Some(sym) = aot_inference::narrow_defined(branch.cond(), self.intrinsics)
+                    && self.facts.binding(sym) == Fact::NumberOrUndefined
+                    && locals.contains_key(&sym)
+                    && !contains_assign_to(branch.body(), sym)
+                {
+                    let next_facts = self.facts.with_narrowed(sym, Fact::Number);
+                    let saved = std::mem::replace(&mut self.facts, next_facts);
+                    writeln!(out, "let v{} = v{}.unwrap();", sym.get(), sym.get()).unwrap();
+                    let res = self.statement(branch.body(), locals, in_function, out);
+                    self.facts = saved;
+                    res?;
+                } else {
+                    self.statement(branch.body(), locals, in_function, out)?;
+                }
                 if let Some(otherwise) = branch.else_node() {
                     out.push_str("} else {\n");
                     self.statement(otherwise, locals, in_function, out)?;
@@ -355,6 +757,16 @@ impl Compiler {
                 out.push_str("}\n");
             }
             Statement::Return(return_) if in_function => {
+                if self.returns_int {
+                    let value = return_.target().ok_or("integer return requires a value")?;
+                    writeln!(
+                        out,
+                        "return Ok({});",
+                        self.int_expression(value, locals)?
+                    )
+                    .unwrap();
+                    return Ok(());
+                }
                 if self.returns_number {
                     let value = return_.target().ok_or("numeric return requires a value")?;
                     writeln!(
@@ -363,6 +775,24 @@ impl Compiler {
                         self.number_expression(value, locals)?
                     )
                     .unwrap();
+                    return Ok(());
+                }
+                if self.returns_number_opt {
+                    let value = return_
+                        .target()
+                        .map(|expr| self.number_opt_expression(expr, locals))
+                        .transpose()?
+                        .unwrap_or_else(|| "None".into());
+                    writeln!(out, "return Ok({value});").unwrap();
+                    return Ok(());
+                }
+                if self.returns_boolean {
+                    let value = return_
+                        .target()
+                        .map(|expr| self.boolean_expression(expr, locals))
+                        .transpose()?
+                        .unwrap_or_else(|| "false".into());
+                    writeln!(out, "return Ok({value});").unwrap();
                     return Ok(());
                 }
                 let value = return_
@@ -383,9 +813,44 @@ impl Compiler {
 
     fn text(&self, symbol: Sym) -> String {
         format!(
-            "Value::text(&{:?})",
+            "Value::static_text(&{:?})",
             self.interner.resolve_expect(symbol).utf16()
         )
+    }
+
+    fn value_ref_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        let u = unwrap_parens_expr(expr);
+        if let Expression::Identifier(name) = u {
+            let symbol = name.sym();
+            if locals.contains_key(&symbol) {
+                let fact = self.facts.binding(symbol);
+                if !matches!(
+                    fact,
+                    Fact::Int
+                        | Fact::Number
+                        | Fact::NumberOrUndefined
+                        | Fact::Boolean
+                        | Fact::Array
+                        | Fact::NumberArray
+                        | Fact::NumberMatrix
+                ) {
+                    return Ok(format!("&v{}", symbol.get()));
+                }
+            }
+        }
+        Ok(format!("&({})", self.expression(expr, locals)?))
+    }
+
+    fn property_ref(&self, property: &PropertyAccess, locals: &Locals) -> Result<(String, String)> {
+        let PropertyAccess::Simple(property) = property else {
+            return Err("unsupported property access".into());
+        };
+        let target = self.value_ref_expression(property.target(), locals)?;
+        let key = match property.field() {
+            PropertyAccessField::Const(name) => format!("&{}", self.text(name.sym())),
+            PropertyAccessField::Expr(expression) => self.value_ref_expression(expression, locals)?,
+        };
+        Ok((target, key))
     }
 
     fn property(&self, property: &PropertyAccess, locals: &Locals) -> Result<(String, String)> {
@@ -400,11 +865,166 @@ impl Compiler {
         Ok((target, key))
     }
 
+    fn vec_mode(&self, expr: &Expression) -> Option<(Sym, VecMode)> {
+        if let Expression::Identifier(id) = unwrap_parens_expr(expr) {
+            let sym = id.sym();
+            if let Some(&mode) = self.unboxed_vec_params.get(&sym) {
+                return Some((sym, mode));
+            }
+            if self.facts.is_cond_ref_alias(sym) {
+                return Some((sym, VecMode::Ref));
+            }
+            if self.facts.is_cond_mut_alias(sym) {
+                return Some((sym, VecMode::MutRef));
+            }
+            if self.facts.is_unboxed_i64_vec(sym) {
+                return Some((sym, VecMode::I64MutRef));
+            }
+            if self.facts.is_unboxed_i32_vec(sym) {
+                return Some((sym, VecMode::I32MutRef));
+            }
+            if self.facts.is_unboxed_vec(sym) {
+                return Some((sym, VecMode::MutRef));
+            }
+        }
+        None
+    }
+
+    fn unboxed_i64_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        match unwrap_parens_expr(expr) {
+            Expression::ArrayLiteral(arr) => {
+                let values = arr
+                    .as_ref()
+                    .iter()
+                    .flatten()
+                    .map(|e| self.int_expression(e, locals))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("vec![{}]", values.join(", ")))
+            }
+            Expression::Call(call) => {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let [val_arg] = call.args()
+                    && let Some(len_arg) = array_ctor_single_arg(prop.target(), self.intrinsics)
+                {
+                    let len_code = self.number_expression(len_arg, locals)?;
+                    let val_code = self.int_expression(val_arg, locals)?;
+                    return Ok(format!(
+                        "vec![{val_code}; runtime::to_u32({len_code}) as usize]"
+                    ));
+                }
+                Err("unsupported unboxed i64 vec initializer".into())
+            }
+            _ => Err("unsupported unboxed i64 vec initializer".into()),
+        }
+    }
+
+    fn try_i64_vec_expr(&self, expr: &Expression, locals: &Locals) -> Result<Option<String>> {
+        let u = unwrap_parens_expr(expr);
+        if self.facts.expression(u) == Fact::Int {
+            return Ok(Some(self.int_expression(u, locals)?));
+        }
+        match u {
+            Expression::PropertyAccess(PropertyAccess::Simple(prop))
+                if let PropertyAccessField::Expr(key) = prop.field()
+                    && let Some((sym, VecMode::I64MutRef)) = self.vec_mode(prop.target())
+                    && self.facts.expression(key).is_numeric_or_undef() =>
+            {
+                let ref_code = format!("&v{}", sym.get());
+                if self.facts.expression(key) == Fact::Int {
+                    let idx = self.int_expression(key, locals)?;
+                    return Ok(Some(format!(
+                        "runtime::vec_i64_get_int({ref_code}, {idx}).unwrap_or(0)"
+                    )));
+                }
+                let idx = self.number_expression(key, locals)?;
+                return Ok(Some(format!(
+                    "runtime::vec_i64_get({ref_code}, {idx}).unwrap_or(0)"
+                )));
+            }
+            Expression::Binary(bin) => {
+                if let BinaryOp::Arithmetic(op) = bin.op()
+                    && matches!(
+                        op,
+                        ArithmeticOp::Add | ArithmeticOp::Sub | ArithmeticOp::Mod
+                    )
+                    && let Some(l) = self.try_i64_vec_expr(bin.lhs(), locals)?
+                    && let Some(r) = self.try_i64_vec_expr(bin.rhs(), locals)?
+                {
+                    let code = match op {
+                        ArithmeticOp::Add => format!("({l}.wrapping_add({r}))"),
+                        ArithmeticOp::Sub => format!("({l}.wrapping_sub({r}))"),
+                        ArithmeticOp::Mod => format!("(if {r} == 0 {{ 0 }} else {{ {l} % {r} }})"),
+                        _ => unreachable!(),
+                    };
+                    return Ok(Some(code));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn unboxed_i32_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        match unwrap_parens_expr(expr) {
+            Expression::ArrayLiteral(arr) => {
+                let values = arr
+                    .as_ref()
+                    .iter()
+                    .flatten()
+                    .map(|e| Ok(format!("({} as i32)", self.int_expression(e, locals)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("vec![{}]", values.join(", ")))
+            }
+            Expression::Call(call) => {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let [val_arg] = call.args()
+                    && let Some(len_arg) = array_ctor_single_arg(prop.target(), self.intrinsics)
+                {
+                    let len_code = self.number_expression(len_arg, locals)?;
+                    let val_code = self.int_expression(val_arg, locals)?;
+                    return Ok(format!(
+                        "vec![({val_code} as i32); runtime::to_u32({len_code}) as usize]"
+                    ));
+                }
+                Err("unsupported unboxed i32 vec initializer".into())
+            }
+            _ => Err("unsupported unboxed i32 vec initializer".into()),
+        }
+    }
+
+    fn unboxed_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        match unwrap_parens_expr(expr) {
+            Expression::ArrayLiteral(arr) => {
+                let values = arr
+                    .as_ref()
+                    .iter()
+                    .flatten()
+                    .map(|e| self.number_expression(e, locals))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("vec![{}]", values.join(", ")))
+            }
+            Expression::Call(call) => {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let [val_arg] = call.args()
+                    && let Some(len_arg) = array_ctor_single_arg(prop.target(), self.intrinsics)
+                {
+                    let len_code = self.number_expression(len_arg, locals)?;
+                    let val_code = self.number_expression(val_arg, locals)?;
+                    return Ok(format!(
+                        "vec![{val_code}; runtime::to_u32({len_code}) as usize]"
+                    ));
+                }
+                Err("unsupported unboxed vec initializer".into())
+            }
+            _ => Err("unsupported unboxed vec initializer".into()),
+        }
+    }
+
     fn named_call(
         &self,
         call: &boa_ast::expression::Call,
         locals: &Locals,
-    ) -> Result<Option<(String, bool)>> {
+    ) -> Result<Option<(String, Fact)>> {
         let Expression::Identifier(name) = call.function() else {
             return Ok(None);
         };
@@ -414,15 +1034,57 @@ impl Compiler {
         };
         let signature = self.signatures.get(&symbol);
         let mut code = String::from("{");
+        let mut vec_binds = Vec::new();
         for (index, arg) in call.args().iter().enumerate() {
+            let vec_mode = signature
+                .and_then(|s| s.param_vec_mode.get(index).copied())
+                .unwrap_or(VecMode::None);
+            if vec_mode != VecMode::None
+                && let Some((sym, local_mode)) = self.vec_mode(arg)
+            {
+                let arg_code = match (vec_mode, local_mode) {
+                    (VecMode::Ref, _) => {
+                        if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("&*v{}", sym.get())
+                        } else {
+                            format!("&v{}", sym.get())
+                        }
+                    }
+                    (VecMode::MutRef, VecMode::MutRef)
+                    | (VecMode::I32MutRef, VecMode::I32MutRef) => {
+                        if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("&mut *v{}", sym.get())
+                        } else {
+                            format!("&mut v{}", sym.get())
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                vec_binds.push(format!("let _arg{index} = {arg_code};"));
+                continue;
+            }
             let fact = signature.and_then(|signature| signature.parameters.get(index));
+            let reassigned = signature
+                .and_then(|s| s.parameter_reassigned.get(index).copied())
+                .unwrap_or(true);
             let arg = match fact {
+                Some(Fact::Int) => self.int_expression(arg, locals)?,
                 Some(Fact::Number) => self.number_expression(arg, locals)?,
+                Some(Fact::NumberOrUndefined) => self.number_opt_expression(arg, locals)?,
                 Some(Fact::Boolean) => self.boolean_expression(arg, locals)?,
-                Some(Fact::Array) => self.array_expression(arg, locals)?,
+                Some(f) if f.is_array() => {
+                    if !reassigned {
+                        self.array_ref_expression(arg, locals)?
+                    } else {
+                        self.array_expression(arg, locals)?
+                    }
+                }
                 _ => self.expression(arg, locals)?,
             };
             write!(code, "let _arg{index} = {arg};").unwrap();
+        }
+        for bind in vec_binds {
+            code.push_str(&bind);
         }
         let arguments = (0..arity)
             .map(|index| {
@@ -435,10 +1097,8 @@ impl Compiler {
             .collect::<Vec<_>>()
             .join(", ");
         write!(code, "f{}({arguments})? }}", symbol.get()).unwrap();
-        Ok(Some((
-            code,
-            signature.is_some_and(|signature| signature.returns == Fact::Number),
-        )))
+        let ret = signature.map_or(Fact::Generic, |s| s.returns);
+        Ok(Some((code, ret)))
     }
 
     fn boolean_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
@@ -457,16 +1117,131 @@ impl Compiler {
             Expression::Parenthesized(inner) => {
                 return self.boolean_expression(inner.expression(), locals);
             }
+            Expression::Unary(unary) if unary.op() == UnaryOp::Not => {
+                if self.specialize && self.facts.expression(unary.target()) == Fact::Boolean {
+                    return Ok(format!(
+                        "!({})",
+                        self.boolean_expression(unary.target(), locals)?
+                    ));
+                }
+            }
+            Expression::Binary(binary) if self.specialize => {
+                let lf = self.facts.expression(binary.lhs());
+                let rf = self.facts.expression(binary.rhs());
+                match binary.op() {
+                    BinaryOp::Relational(op) if lf == Fact::Int && rf == Fact::Int => {
+                        if let Some(cmp) = numeric_comparison(op) {
+                            let l = self.int_expression(binary.lhs(), locals)?;
+                            let r = self.int_expression(binary.rhs(), locals)?;
+                            return Ok(format!("({l} {cmp} {r})"));
+                        }
+                    }
+                    BinaryOp::Relational(op) if lf.is_number() && rf.is_number() => {
+                        if let Some(cmp) = numeric_comparison(op) {
+                            let l = self.number_expression(binary.lhs(), locals)?;
+                            let r = self.number_expression(binary.rhs(), locals)?;
+                            return Ok(format!("({l} {cmp} {r})"));
+                        }
+                    }
+                    BinaryOp::Relational(op)
+                        if lf.is_numeric_or_undef() && rf.is_numeric_or_undef() =>
+                    {
+                        if let Some(sym) = aot_inference::narrow_defined(expr, self.intrinsics)
+                            && locals.contains_key(&sym)
+                            && self.facts.binding(sym) == Fact::NumberOrUndefined
+                        {
+                            return Ok(format!("v{}.is_some()", sym.get()));
+                        }
+                        if matches!(
+                            op,
+                            RelationalOp::LessThan
+                                | RelationalOp::LessThanOrEqual
+                                | RelationalOp::GreaterThan
+                                | RelationalOp::GreaterThanOrEqual
+                        ) && let Some(cmp) = numeric_comparison(op)
+                        {
+                            let l = self.number_opt_expression(binary.lhs(), locals)?;
+                            let r = self.number_opt_expression(binary.rhs(), locals)?;
+                            return Ok(format!(
+                                "matches!(({l}, {r}), (Some(a), Some(b)) if a {cmp} b)"
+                            ));
+                        }
+                        if op == RelationalOp::StrictEqual {
+                            let l = self.number_opt_expression(binary.lhs(), locals)?;
+                            let r = self.number_opt_expression(binary.rhs(), locals)?;
+                            return Ok(format!("({l} == {r})"));
+                        }
+                        if op == RelationalOp::StrictNotEqual {
+                            let l = self.number_opt_expression(binary.lhs(), locals)?;
+                            let r = self.number_opt_expression(binary.rhs(), locals)?;
+                            return Ok(format!("({l} != {r})"));
+                        }
+                    }
+                    BinaryOp::Logical(LogicalOp::And)
+                        if lf == Fact::Boolean && rf == Fact::Boolean =>
+                    {
+                        let l = self.boolean_expression(binary.lhs(), locals)?;
+                        let r = self.boolean_expression(binary.rhs(), locals)?;
+                        return Ok(format!("({l} && {r})"));
+                    }
+                    BinaryOp::Logical(LogicalOp::Or)
+                        if lf == Fact::Boolean && rf == Fact::Boolean =>
+                    {
+                        let l = self.boolean_expression(binary.lhs(), locals)?;
+                        let r = self.boolean_expression(binary.rhs(), locals)?;
+                        return Ok(format!("({l} || {r})"));
+                    }
+                    _ => {}
+                }
+            }
+            Expression::Call(call) if self.specialize => {
+                if let Some((generated, Fact::Boolean)) = self.named_call(call, locals)? {
+                    return Ok(generated);
+                }
+            }
             _ => {}
         }
         Ok(format!("({}).truthy()", self.expression(expr, locals)?))
     }
 
-    fn array_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+    fn array_ref_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         match expr {
             Expression::Identifier(name)
                 if locals.contains_key(&name.sym())
-                    && self.facts.binding(name.sym()) == Fact::Array =>
+                    && self.facts.binding(name.sym()).is_array() =>
+            {
+                let sym = name.sym();
+                if self.borrowed_arrays.contains(&sym) {
+                    return Ok(format!("v{}", sym.get()));
+                }
+                return Ok(format!("&v{}", sym.get()));
+            }
+            Expression::Parenthesized(inner) => {
+                return self.array_ref_expression(inner.expression(), locals);
+            }
+            _ => {}
+        }
+        Ok(format!("&({})", self.array_expression(expr, locals)?))
+    }
+
+    fn array_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        if let Some((sym, mode)) = self.vec_mode(expr) {
+            return Ok(match mode {
+                VecMode::I32MutRef => format!(
+                    "runtime::ArrayHandle::packed(v{}.iter().map(|&x| f64::from(x)).collect())",
+                    sym.get()
+                ),
+                VecMode::I64MutRef => format!(
+                    "runtime::ArrayHandle::packed(v{}.iter().map(|&x| x as f64).collect())",
+                    sym.get()
+                ),
+                _ => format!("runtime::ArrayHandle::packed(v{}.to_vec())", sym.get()),
+            });
+        }
+        match expr {
+            Expression::Identifier(name)
+                if locals.contains_key(&name.sym())
+                    && self.facts.binding(name.sym()).is_array() =>
             {
                 return Ok(format!("v{}.clone()", name.sym().get()));
             }
@@ -487,34 +1262,401 @@ impl Compiler {
         locals: &Locals,
     ) -> Result<Option<(String, String)>> {
         if let PropertyAccess::Simple(property) = property
-            && self.facts.expression(property.target()) == Fact::Array
+            && self.facts.expression(property.target()).is_array()
             && let PropertyAccessField::Expr(key) = property.field()
-            && self.facts.expression(key) == Fact::Number
+            && self.facts.expression(key).is_numeric_or_undef()
         {
-            let receiver = self.array_expression(property.target(), locals)?;
+            let receiver = self.array_ref_expression(property.target(), locals)?;
             let index = self.number_expression(key, locals)?;
             return Ok(Some((receiver, index)));
         }
         Ok(None)
     }
 
-    fn number_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+    fn matrix_number_access(
+        &self,
+        property: &PropertyAccess,
+        locals: &Locals,
+    ) -> Result<Option<(String, String, String)>> {
+        if let PropertyAccess::Simple(outer) = property
+            && let PropertyAccessField::Expr(col_expr) = outer.field()
+            && self.facts.expression(col_expr).is_numeric_or_undef()
+            && let Expression::PropertyAccess(PropertyAccess::Simple(inner)) =
+                unwrap_parens_expr(outer.target())
+            && self.facts.expression(inner.target()) == Fact::NumberMatrix
+            && let PropertyAccessField::Expr(row_expr) = inner.field()
+            && self.facts.expression(row_expr).is_numeric_or_undef()
+        {
+            let receiver = self.array_ref_expression(inner.target(), locals)?;
+            let row = self.number_expression(row_expr, locals)?;
+            let col = self.number_expression(col_expr, locals)?;
+            return Ok(Some((receiver, row, col)));
+        }
+        Ok(None)
+    }
+
+    fn number_opt_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        match expr {
+            Expression::Identifier(name) => {
+                let sym = name.sym();
+                if locals.contains_key(&sym) {
+                    let fact = self.facts.binding(sym);
+                    if fact == Fact::NumberOrUndefined {
+                        return Ok(format!("v{}", sym.get()));
+                    }
+                    if fact == Fact::Int {
+                        return Ok(format!("Some(v{} as f64)", sym.get()));
+                    } else if fact == Fact::Number {
+                        return Ok(format!("Some(v{})", sym.get()));
+                    }
+                } else if self.name(sym) == Some("undefined") {
+                    return Ok("None".into());
+                }
+            }
+            Expression::Parenthesized(inner) => {
+                return self.number_opt_expression(inner.expression(), locals);
+            }
+            Expression::PropertyAccess(property) if self.specialize => {
+                if let Some((receiver, row, col)) = self.matrix_number_access(property, locals)? {
+                    return Ok(format!("({receiver}).get_nested_number({row}, {col})?"));
+                }
+                if let PropertyAccess::Simple(prop) = property
+                    && self.facts.expression(prop.target()) == Fact::NumberArray
+                    && let PropertyAccessField::Expr(key) = prop.field()
+                    && self.facts.expression(key).is_numeric_or_undef()
+                {
+                    let target = unwrap_parens_expr(prop.target());
+                    let key_is_int = self.facts.expression(key) == Fact::Int;
+                    if let Some((sym, mode)) = self.vec_mode(target) {
+                        let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("v{}", sym.get())
+                        } else {
+                            format!("&v{}", sym.get())
+                        };
+                        if mode == VecMode::I64MutRef {
+                            if key_is_int {
+                                let idx = self.int_expression(key, locals)?;
+                                return Ok(format!(
+                                    "runtime::vec_i64_get_int({ref_code}, {idx}).map(|x| x as f64)"
+                                ));
+                            }
+                            let idx = self.number_expression(key, locals)?;
+                            return Ok(format!(
+                                "runtime::vec_i64_get({ref_code}, {idx}).map(|x| x as f64)"
+                            ));
+                        }
+                        if mode == VecMode::I32MutRef {
+                            if key_is_int {
+                                let idx = self.int_expression(key, locals)?;
+                                return Ok(format!(
+                                    "runtime::vec_i32_get_int({ref_code}, {idx}).map(f64::from)"
+                                ));
+                            }
+                            let idx = self.number_expression(key, locals)?;
+                            return Ok(format!(
+                                "runtime::vec_i32_get({ref_code}, {idx}).map(f64::from)"
+                            ));
+                        }
+                        if key_is_int {
+                            let idx = self.int_expression(key, locals)?;
+                            return Ok(format!("runtime::vec_get_int({ref_code}, {idx})"));
+                        }
+                        let idx = self.number_expression(key, locals)?;
+                        return Ok(format!("runtime::vec_get({ref_code}, {idx})"));
+                    }
+                    let receiver = self.array_ref_expression(target, locals)?;
+                    if key_is_int {
+                        let idx = self.int_expression(key, locals)?;
+                        return Ok(format!("({receiver}).get_number_int({idx})?"));
+                    }
+                    let idx = self.number_expression(key, locals)?;
+                    return Ok(format!("({receiver}).get_number({idx})?"));
+                }
+            }
+            Expression::Call(call) if self.specialize => {
+                if let Some((generated, Fact::NumberOrUndefined)) = self.named_call(call, locals)? {
+                    return Ok(generated);
+                }
+                if let Some((generated, Fact::Number)) = self.named_call(call, locals)? {
+                    return Ok(format!("Some({generated})"));
+                }
+            }
+            _ => {}
+        }
+        if self.facts.expression(expr).is_number() {
+            return Ok(format!("Some({})", self.number_expression(expr, locals)?));
+        }
+        Ok(format!(
+            "{{ let _v = {}; match _v {{ Value::Undefined => None, _ => Some(_v.number()?) }} }}",
+            self.expression(expr, locals)?
+        ))
+    }
+
+    fn int_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         match expr {
             Expression::Identifier(name)
                 if locals.contains_key(&name.sym())
-                    && self.facts.binding(name.sym()) == Fact::Number =>
+                    && self.facts.binding(name.sym()) == Fact::Int =>
             {
                 return Ok(format!("v{}", name.sym().get()));
+            }
+            Expression::Literal(literal) => {
+                if let LiteralKind::Int(value) = literal.kind() {
+                    return Ok(format!("({}i64)", *value));
+                }
+            }
+            Expression::Parenthesized(inner) => {
+                return self.int_expression(inner.expression(), locals);
+            }
+            Expression::PropertyAccess(PropertyAccess::Simple(property))
+                if matches!(property.field(), PropertyAccessField::Const(name) if Some(name.sym()) == self.intrinsics.length)
+                    && self.facts.expression(property.target()).is_array() =>
+            {
+                if let Some((sym, _)) = self.vec_mode(property.target()) {
+                    return Ok(format!("(v{}.len() as i64)", sym.get()));
+                }
+                let receiver = self.array_ref_expression(property.target(), locals)?;
+                return Ok(format!("({receiver}).len_int()"));
+            }
+            Expression::PropertyAccess(PropertyAccess::Simple(property))
+                if self.specialize
+                    && let PropertyAccessField::Expr(key) = property.field()
+                    && let Some((sym, VecMode::I32MutRef)) = self.vec_mode(property.target())
+                    && self.facts.expression(key).is_numeric_or_undef() =>
+            {
+                let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                    format!("v{}", sym.get())
+                } else {
+                    format!("&v{}", sym.get())
+                };
+                if self.facts.expression(key) == Fact::Int {
+                    let idx = self.int_expression(key, locals)?;
+                    return Ok(format!(
+                        "(runtime::vec_i32_get_int({ref_code}, {idx}).unwrap_or(0) as i64)"
+                    ));
+                }
+                let idx = self.number_expression(key, locals)?;
+                return Ok(format!(
+                    "(runtime::vec_i32_get({ref_code}, {idx}).unwrap_or(0) as i64)"
+                ));
+            }
+            Expression::PropertyAccess(PropertyAccess::Simple(property))
+                if matches!(property.field(), PropertyAccessField::Const(name) if Some(name.sym()) == self.intrinsics.length)
+                    && self.facts.expression(property.target()) == Fact::String =>
+            {
+                let receiver = self.value_ref_expression(property.target(), locals)?;
+                return Ok(format!("runtime::str_len_int({receiver})?"));
+            }
+            Expression::Call(call) if self.facts.expression(expr) == Fact::Int => {
+                if let Some((generated, Fact::Int)) = self.named_call(call, locals)? {
+                    return Ok(generated);
+                }
+            }
+            Expression::Unary(unary)
+                if matches!(unary.op(), UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Tilde) =>
+            {
+                if unary.op() == UnaryOp::Tilde {
+                    let inner = self.int_expression(unary.target(), locals)?;
+                    return Ok(format!("(!({inner} as i32) as i64)"));
+                }
+                if self.facts.expression(unary.target()) == Fact::Int {
+                    let inner = self.int_expression(unary.target(), locals)?;
+                    return Ok(match unary.op() {
+                        UnaryOp::Plus => inner,
+                        UnaryOp::Minus => format!("({inner}).wrapping_neg()"),
+                        _ => unreachable!(),
+                    });
+                }
+            }
+            Expression::Conditional(cond)
+                if self.specialize
+                    && self.facts.expression(cond.condition()) == Fact::Boolean
+                    && self.facts.expression(cond.if_true()) == Fact::Int
+                    && self.facts.expression(cond.if_false()) == Fact::Int =>
+            {
+                let c = self.boolean_expression(cond.condition(), locals)?;
+                let t = self.int_expression(cond.if_true(), locals)?;
+                let f = self.int_expression(cond.if_false(), locals)?;
+                return Ok(format!("(if {c} {{ {t} }} else {{ {f} }})"));
+            }
+            Expression::Update(update) => {
+                use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
+                if let UpdateTarget::Identifier(name) = update.target()
+                    && locals.get(&name.sym()) == Some(&true)
+                    && self.facts.binding(name.sym()) == Fact::Int
+                {
+                    let id = name.sym().get();
+                    return Ok(match update.op() {
+                        UpdateOp::IncrementPost => {
+                            format!("{{ let _old = v{id}; v{id} = _old.wrapping_add(1); _old }}")
+                        }
+                        UpdateOp::DecrementPost => {
+                            format!("{{ let _old = v{id}; v{id} = _old.wrapping_sub(1); _old }}")
+                        }
+                        UpdateOp::IncrementPre => {
+                            format!("{{ v{id} = v{id}.wrapping_add(1); v{id} }}")
+                        }
+                        UpdateOp::DecrementPre => {
+                            format!("{{ v{id} = v{id}.wrapping_sub(1); v{id} }}")
+                        }
+                    });
+                }
+            }
+            Expression::Binary(binary) => {
+                let lf = self.facts.expression(binary.lhs());
+                let rf = self.facts.expression(binary.rhs());
+                match binary.op() {
+                    BinaryOp::Arithmetic(op) if lf == Fact::Int && rf == Fact::Int => {
+                        let l = self.int_expression(binary.lhs(), locals)?;
+                        let r = self.int_expression(binary.rhs(), locals)?;
+                        match op {
+                            ArithmeticOp::Add => return Ok(format!("({l}.wrapping_add({r}))")),
+                            ArithmeticOp::Sub => return Ok(format!("({l}.wrapping_sub({r}))")),
+                            ArithmeticOp::Mul => return Ok(format!("({l}.wrapping_mul({r}))")),
+                            ArithmeticOp::Mod => return Ok(format!("(if {r} == 0 {{ 0 }} else {{ {l} % {r} }})")),
+                            _ => {}
+                        }
+                    }
+                    BinaryOp::Bitwise(bit_op) => {
+                        use boa_ast::expression::operator::binary::BitwiseOp;
+                        let l = self.int_expression(binary.lhs(), locals)?;
+                        let r = self.int_expression(binary.rhs(), locals)?;
+                        let expr = match bit_op {
+                            BitwiseOp::And => format!("((({l} as i32) & ({r} as i32)) as i64)"),
+                            BitwiseOp::Or => format!("((({l} as i32) | ({r} as i32)) as i64)"),
+                            BitwiseOp::Xor => format!("((({l} as i32) ^ ({r} as i32)) as i64)"),
+                            BitwiseOp::Shl => format!("((({l} as i32).wrapping_shl(({r} as u32) & 31)) as i64)"),
+                            BitwiseOp::Shr => format!("((({l} as i32).wrapping_shr(({r} as u32) & 31)) as i64)"),
+                            BitwiseOp::UShr => format!("((({l} as u32).wrapping_shr(({r} as u32) & 31)) as i64)"),
+                        };
+                        return Ok(expr);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if self.specialize {
+            match self.facts.expression(expr) {
+                Fact::Number => {
+                    return Ok(format!(
+                        "(runtime::to_i32({}) as i64)",
+                        self.number_expression(expr, locals)?
+                    ));
+                }
+                Fact::NumberOrUndefined => {
+                    return Ok(format!(
+                        "(runtime::to_i32(({}).unwrap_or(0.0)) as i64)",
+                        self.number_opt_expression(expr, locals)?
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(format!(
+            "(runtime::to_i32(({}).number()?) as i64)",
+            self.expression(expr, locals)?
+        ))
+    }
+
+    fn number_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        if self.specialize && self.facts.expression(expr) == Fact::Int {
+            return Ok(format!("({} as f64)", self.int_expression(expr, locals)?));
+        }
+        match expr {
+            Expression::Identifier(name) if locals.contains_key(&name.sym()) => {
+                let fact = self.facts.binding(name.sym());
+                if fact == Fact::Number {
+                    return Ok(format!("v{}", name.sym().get()));
+                }
+                if fact == Fact::NumberOrUndefined {
+                    return Ok(format!("v{}.unwrap_or(f64::NAN)", name.sym().get()));
+                }
             }
             Expression::PropertyAccess(PropertyAccess::Simple(property))
                 if self.facts.expression(expr) == Fact::Number =>
             {
-                let receiver = self.array_expression(property.target(), locals)?;
-                return Ok(format!("({receiver}).len()"));
+                if matches!(property.field(), PropertyAccessField::Const(name) if Some(name.sym()) == self.intrinsics.length)
+                    && self.facts.expression(property.target()).is_array()
+                {
+                    if let Some((sym, _)) = self.vec_mode(property.target()) {
+                        return Ok(format!("(v{}.len() as f64)", sym.get()));
+                    }
+                    let receiver = self.array_ref_expression(property.target(), locals)?;
+                    return Ok(format!("({receiver}).len()"));
+                }
+                if let PropertyAccessField::Expr(key) = property.field()
+                    && self.facts.expression(property.target()).is_array()
+                    && self.facts.tuple_element(property.target(), key) == Some(Fact::Number)
+                {
+                    let idx = self.number_expression(key, locals)?;
+                    if let Some((sym, _)) = self.vec_mode(property.target()) {
+                        let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("v{}", sym.get())
+                        } else {
+                            format!("&v{}", sym.get())
+                        };
+                        return Ok(format!("runtime::vec_get({ref_code}, {idx}).unwrap_or(f64::NAN)"));
+                    }
+                    let receiver = self.array_ref_expression(property.target(), locals)?;
+                    return Ok(format!("({receiver}).get_number({idx})?.unwrap_or(f64::NAN)"));
+                }
             }
-            Expression::Call(call) if self.facts.expression(expr) == Fact::Number => {
-                if let Some((generated, true)) = self.named_call(call, locals)? {
+            Expression::Call(call) if self.facts.expression(expr).is_number() => {
+                if let Some((generated, Fact::Number)) = self.named_call(call, locals)? {
                     return Ok(generated);
+                }
+                if let Some((generated, Fact::Int)) = self.named_call(call, locals)? {
+                    return Ok(format!("({generated} as f64)"));
+                }
+                if self.specialize
+                    && let Expression::PropertyAccess(PropertyAccess::Simple(property)) =
+                        call.function()
+                    && let PropertyAccessField::Const(name) = property.field()
+                    && Some(name.sym()) == self.intrinsics.char_code_at
+                    && let [arg] = call.args()
+                    && self.facts.expression(arg) == Fact::Int
+                {
+                    let receiver = self.value_ref_expression(property.target(), locals)?;
+                    let idx = self.int_expression(arg, locals)?;
+                    return Ok(format!("runtime::str_char_code_at({receiver}, {idx})?"));
+                }
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let Expression::Identifier(obj) = prop.target()
+                    && Some(obj.sym()) == self.intrinsics.math
+                    && let PropertyAccessField::Const(method) = prop.field()
+                    && let Some(mname) = self.name(method.sym())
+                {
+                    match (mname, call.args()) {
+                        ("abs", [a]) => {
+                            return Ok(format!("({}).abs()", self.number_expression(a, locals)?));
+                        }
+                        ("floor", [a]) => {
+                            if let Expression::Binary(bin) = unwrap_parens_expr(a)
+                                && bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Div)
+                                && let Expression::Literal(lit) = unwrap_parens_expr(bin.rhs())
+                                && let LiteralKind::Int(k) = lit.kind()
+                                && *k > 0
+                                && !(*k as u64).is_power_of_two()
+                            {
+                                return Ok(format!(
+                                    "runtime::floor_div_const({}, {k}i64)",
+                                    self.number_expression(bin.lhs(), locals)?
+                                ));
+                            }
+                            return Ok(format!("({}).floor()", self.number_expression(a, locals)?));
+                        }
+                        ("ceil", [a]) => {
+                            return Ok(format!("({}).ceil()", self.number_expression(a, locals)?));
+                        }
+                        ("trunc", [a]) => {
+                            return Ok(format!("({}).trunc()", self.number_expression(a, locals)?));
+                        }
+                        ("sqrt", [a]) => {
+                            return Ok(format!("({}).sqrt()", self.number_expression(a, locals)?));
+                        }
+                        _ => {}
+                    }
                 }
             }
             Expression::Literal(literal) => {
@@ -530,19 +1672,260 @@ impl Compiler {
             Expression::Parenthesized(inner) => {
                 return self.number_expression(inner.expression(), locals);
             }
+            Expression::Unary(unary)
+                if matches!(unary.op(), UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Tilde) =>
+            {
+                let inner = self.number_expression(unary.target(), locals)?;
+                return Ok(match unary.op() {
+                    UnaryOp::Plus => inner,
+                    UnaryOp::Minus => format!("(-({inner}))"),
+                    UnaryOp::Tilde => format!("runtime::bit_not({inner})"),
+                    _ => unreachable!(),
+                });
+            }
+            Expression::Conditional(cond)
+                if self.specialize && self.facts.expression(cond.condition()) == Fact::Boolean =>
+            {
+                let c = self.boolean_expression(cond.condition(), locals)?;
+                let t = self.number_expression(cond.if_true(), locals)?;
+                let f = self.number_expression(cond.if_false(), locals)?;
+                return Ok(format!("(if {c} {{ {t} }} else {{ {f} }})"));
+            }
+            Expression::Update(update) => {
+                use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
+                let delta = match update.op() {
+                    UpdateOp::IncrementPre | UpdateOp::IncrementPost => "1.0",
+                    UpdateOp::DecrementPre | UpdateOp::DecrementPost => "-1.0",
+                };
+                let is_post = matches!(
+                    update.op(),
+                    UpdateOp::IncrementPost | UpdateOp::DecrementPost
+                );
+                match update.target() {
+                    UpdateTarget::Identifier(name)
+                        if locals.get(&name.sym()) == Some(&true)
+                            && self.facts.binding(name.sym()) == Fact::Number =>
+                    {
+                        let id = name.sym().get();
+                        return Ok(if is_post {
+                            format!("{{ let _old = v{id}; v{id} = _old + {delta}; _old }}")
+                        } else {
+                            format!("{{ v{id} = v{id} + {delta}; v{id} }}")
+                        });
+                    }
+                    UpdateTarget::PropertyAccess(PropertyAccess::Simple(prop)) => {
+                        if let PropertyAccessField::Expr(key) = prop.field()
+                            && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                        {
+                            let id = sym.get();
+                            let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                                format!("v{id}")
+                            } else {
+                                format!("&mut v{id}")
+                            };
+                            if self.facts.expression(key) == Fact::Int {
+                                let idx = self.int_expression(key, locals)?;
+                                return Ok(if is_post {
+                                    format!(
+                                        "{{ let _idx = {idx}; let _old = runtime::vec_get_int({ref_code}, _idx).unwrap_or(f64::NAN); runtime::vec_set_int({ref_code}, _idx, _old + {delta})?; _old }}"
+                                    )
+                                } else {
+                                    format!(
+                                        "{{ let _idx = {idx}; let _new = runtime::vec_get_int({ref_code}, _idx).unwrap_or(f64::NAN) + {delta}; runtime::vec_set_int({ref_code}, _idx, _new)? }}"
+                                    )
+                                });
+                            }
+                            let idx = self.number_expression(key, locals)?;
+                            return Ok(if is_post {
+                                format!(
+                                    "{{ let _idx = {idx}; let _old = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN); runtime::vec_set({ref_code}, _idx, _old + {delta})?; _old }}"
+                                )
+                            } else {
+                                format!(
+                                    "{{ let _idx = {idx}; let _new = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN) + {delta}; runtime::vec_set({ref_code}, _idx, _new)? }}"
+                                )
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Expression::Binary(binary)
                 if let BinaryOp::Arithmetic(operation) = binary.op()
-                    && let Some(operator) = arithmetic(operation)
-                    && self.facts.expression(binary.lhs()) == Fact::Number
-                    && self.facts.expression(binary.rhs()) == Fact::Number =>
+                    && self.facts.expression(binary.lhs()).is_numeric_or_undef()
+                    && self.facts.expression(binary.rhs()).is_numeric_or_undef() =>
             {
+                if operation == ArithmeticOp::Exp {
+                    let left = self.number_expression(binary.lhs(), locals)?;
+                    let right = self.number_expression(binary.rhs(), locals)?;
+                    return Ok(format!("({left}).powf({right})"));
+                }
+                if operation == ArithmeticOp::Mod {
+                    let left = self.number_expression(binary.lhs(), locals)?;
+                    if self.facts.expression(binary.rhs()) == Fact::Int {
+                        let right = self.int_expression(binary.rhs(), locals)?;
+                        return Ok(format!("runtime::fmod_fast_int({left}, {right})"));
+                    }
+                    let right = self.number_expression(binary.rhs(), locals)?;
+                    return Ok(format!("runtime::fmod_fast({left}, {right})"));
+                }
+                if let Some(operator) = arithmetic(operation) {
+                    let left = self.number_expression(binary.lhs(), locals)?;
+                    let right = self.number_expression(binary.rhs(), locals)?;
+                    return Ok(format!("({left} {operator} {right})"));
+                }
+            }
+            Expression::Binary(binary) if let BinaryOp::Bitwise(bit_op) = binary.op() => {
                 let left = self.number_expression(binary.lhs(), locals)?;
                 let right = self.number_expression(binary.rhs(), locals)?;
-                return Ok(format!("({left} {operator} {right})"));
+                let helper = bitwise_helper(bit_op);
+                return Ok(format!("runtime::{helper}({left}, {right})"));
+            }
+            Expression::Call(call)
+                if self.specialize
+                    && let Expression::PropertyAccess(PropertyAccess::Simple(property)) =
+                        call.function()
+                    && let PropertyAccessField::Const(name) = property.field()
+                    && Some(name.sym()) == self.intrinsics.char_code_at
+                    && let [arg] = call.args()
+                    && self.facts.expression(arg) == Fact::Int =>
+            {
+                let receiver = self.expression(property.target(), locals)?;
+                let idx = self.int_expression(arg, locals)?;
+                return Ok(format!("runtime::str_char_code_at(&({receiver}), {idx})?"));
             }
             _ => {}
         }
+        if self.facts.expression(expr) == Fact::NumberOrUndefined {
+            return Ok(format!(
+                "({}).unwrap_or(f64::NAN)",
+                self.number_opt_expression(expr, locals)?
+            ));
+        }
         Ok(format!("({}).number()?", self.expression(expr, locals)?))
+    }
+
+    fn assign_statement(
+        &self,
+        assign: &boa_ast::expression::operator::assign::Assign,
+        locals: &Locals,
+    ) -> Result<Option<String>> {
+        match assign.lhs() {
+            AssignTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
+                let sym = name.sym();
+                let id = sym.get();
+                match self.facts.binding(sym) {
+                    Fact::Int => {
+                        let rhs = self.int_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("v{id} = {rhs};")));
+                    }
+                    Fact::Number => {
+                        let rhs = self.number_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("v{id} = {rhs};")));
+                    }
+                    Fact::NumberOrUndefined => {
+                        let rhs = self.number_opt_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("v{id} = {rhs};")));
+                    }
+                    Fact::Boolean => {
+                        let rhs = self.boolean_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("v{id} = {rhs};")));
+                    }
+                    _ => {}
+                }
+            }
+            AssignTarget::Access(property) => {
+                if let Some((receiver, row, col)) = self.matrix_number_access(property, locals)? {
+                    let rhs_fact = self.facts.expression(assign.rhs());
+                    if rhs_fact.is_number() {
+                        let rhs = self.number_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!(
+                            "({receiver}).set_nested_number({row}, {col}, {rhs})?;"
+                        )));
+                    }
+                    if rhs_fact.is_numeric_or_undef() {
+                        let rhs = self.number_opt_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!(
+                            "({receiver}).set_nested_number_opt({row}, {col}, {rhs})?;"
+                        )));
+                    }
+                }
+                if let PropertyAccess::Simple(prop) = property
+                    && let PropertyAccessField::Expr(key) = prop.field()
+                    && let Some((sym, mode)) = self.vec_mode(prop.target())
+                    && matches!(mode, VecMode::MutRef | VecMode::I32MutRef | VecMode::I64MutRef)
+                    && self.facts.expression(assign.rhs()).is_numeric_or_undef()
+                {
+                    let mut_code = if self.unboxed_vec_params.contains_key(&sym) {
+                        format!("v{}", sym.get())
+                    } else {
+                        format!("&mut v{}", sym.get())
+                    };
+                    if mode == VecMode::I64MutRef {
+                        let rhs = self
+                            .try_i64_vec_expr(assign.rhs(), locals)?
+                            .ok_or("expected integer expression for i64 vec")?;
+                        if self.facts.expression(key) == Fact::Int {
+                            let idx = self.int_expression(key, locals)?;
+                            return Ok(Some(format!(
+                                "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i64_set_int({mut_code}, _idx, _val)?; }}"
+                            )));
+                        }
+                        let idx = self.number_expression(key, locals)?;
+                        return Ok(Some(format!(
+                            "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i64_set({mut_code}, _idx, _val)?; }}"
+                        )));
+                    }
+                    if mode == VecMode::I32MutRef {
+                        let rhs = if self.facts.expression(assign.rhs()) == Fact::Int {
+                            format!("({}) as i32", self.int_expression(assign.rhs(), locals)?)
+                        } else {
+                            format!("runtime::to_i32({})", self.number_expression(assign.rhs(), locals)?)
+                        };
+                        if self.facts.expression(key) == Fact::Int {
+                            let idx = self.int_expression(key, locals)?;
+                            return Ok(Some(format!(
+                                "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i32_set_int({mut_code}, _idx, _val)?; }}"
+                            )));
+                        }
+                        let idx = self.number_expression(key, locals)?;
+                        return Ok(Some(format!(
+                            "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i32_set({mut_code}, _idx, _val)?; }}"
+                        )));
+                    }
+                    let rhs = self.number_expression(assign.rhs(), locals)?;
+                    if self.facts.expression(key) == Fact::Int {
+                        let idx = self.int_expression(key, locals)?;
+                        return Ok(Some(format!(
+                            "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_set_int({mut_code}, _idx, _val)?; }}"
+                        )));
+                    }
+                    let idx = self.number_expression(key, locals)?;
+                    return Ok(Some(format!(
+                        "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_set({mut_code}, _idx, _val)?; }}"
+                    )));
+                }
+                if let PropertyAccess::Simple(prop) = property
+                    && self.facts.expression(prop.target()) == Fact::NumberArray
+                    && let PropertyAccessField::Expr(key) = prop.field()
+                    && self.facts.expression(key).is_numeric_or_undef()
+                {
+                    let idx = self.number_expression(key, locals)?;
+                    let rhs_fact = self.facts.expression(assign.rhs());
+                    let receiver = self.array_ref_expression(prop.target(), locals)?;
+                    if rhs_fact.is_number() {
+                        let rhs = self.number_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("({receiver}).set_number({idx}, {rhs})?;")));
+                    }
+                    if rhs_fact.is_numeric_or_undef() {
+                        let rhs = self.number_opt_expression(assign.rhs(), locals)?;
+                        return Ok(Some(format!("({receiver}).set_number_opt({idx}, {rhs})?;")));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     fn expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
@@ -559,11 +1942,34 @@ impl Compiler {
             Expression::Identifier(name) => {
                 let symbol = name.sym();
                 if locals.contains_key(&symbol) {
-                    if self.facts.binding(symbol) == Fact::Number {
+                    let fact = self.facts.binding(symbol);
+                    if fact == Fact::Int {
+                        format!("Value::Number(v{} as f64)", symbol.get())
+                    } else if fact == Fact::Number {
                         format!("Value::Number(v{})", symbol.get())
-                    } else if self.facts.binding(symbol) == Fact::Boolean {
+                    } else if fact == Fact::NumberOrUndefined {
+                        format!(
+                            "v{}.map_or(Value::Undefined, Value::Number)",
+                            symbol.get()
+                        )
+                    } else if fact == Fact::Boolean {
                         format!("Value::Bool(v{})", symbol.get())
-                    } else if self.facts.binding(symbol) == Fact::Array {
+                    } else if self.specialize && let Some((_, mode)) = self.vec_mode(expr) {
+                        match mode {
+                            VecMode::I32MutRef => format!(
+                                "Value::Array(runtime::ArrayHandle::packed(v{}.iter().map(|&x| f64::from(x)).collect()))",
+                                symbol.get()
+                            ),
+                            VecMode::I64MutRef => format!(
+                                "Value::Array(runtime::ArrayHandle::packed(v{}.iter().map(|&x| x as f64).collect()))",
+                                symbol.get()
+                            ),
+                            _ => format!(
+                                "Value::Array(runtime::ArrayHandle::packed(v{}.to_vec()))",
+                                symbol.get()
+                            ),
+                        }
+                    } else if fact.is_array() {
                         format!("Value::Array(v{}.clone())", symbol.get())
                     } else {
                         format!("v{}.clone()", symbol.get())
@@ -583,7 +1989,7 @@ impl Compiler {
                     && array.as_ref().iter().all(|element| {
                         element
                             .as_ref()
-                            .is_some_and(|expr| self.facts.expression(expr) == Fact::Number)
+                            .is_some_and(|expr| self.facts.expression(expr).is_number())
                     })
                 {
                     let values = array
@@ -620,80 +2026,450 @@ impl Compiler {
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
                     let value = self.expression(value, locals)?;
-                    write!(code, "runtime::set(object.clone(), {key}, {value})?;").unwrap();
+                    write!(code, "runtime::set(&object, &({key}), {value})?;").unwrap();
                 }
                 code.push_str("object }");
                 code
             }
             Expression::PropertyAccess(property) => {
+                if self.specialize
+                    && let Some((receiver, row, col)) = self.matrix_number_access(property, locals)?
+                {
+                    return Ok(format!(
+                        "({receiver}).get_nested_number({row}, {col})?.map_or(Value::Undefined, Value::Number)"
+                    ));
+                }
+                if self.specialize
+                    && let PropertyAccess::Simple(prop) = property
+                    && self.facts.expression(prop.target()).is_array()
+                    && let PropertyAccessField::Expr(key) = prop.field()
+                    && self.facts.expression(key) == Fact::Int
+                {
+                    let idx = self.int_expression(key, locals)?;
+                    if let Some((sym, mode)) = self.vec_mode(prop.target()) {
+                        let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("v{}", sym.get())
+                        } else {
+                            format!("&v{}", sym.get())
+                        };
+                        return Ok(match mode {
+                            VecMode::I32MutRef => format!(
+                                "runtime::vec_i32_get_int({ref_code}, {idx}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
+                            ),
+                            VecMode::I64MutRef => format!(
+                                "runtime::vec_i64_get_int({ref_code}, {idx}).map_or(Value::Undefined, |x| Value::Number(x as f64))"
+                            ),
+                            _ => format!(
+                                "runtime::vec_get_int({ref_code}, {idx}).map_or(Value::Undefined, Value::Number)"
+                            ),
+                        });
+                    }
+                    let receiver = self.array_ref_expression(prop.target(), locals)?;
+                    return Ok(format!("({receiver}).get_numeric_int({idx})"));
+                }
                 if let Some((receiver, index)) = self.numeric_array_access(property, locals)? {
+                    if let PropertyAccess::Simple(prop) = property
+                        && let Some((sym, mode)) = self.vec_mode(prop.target())
+                    {
+                        let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                            format!("v{}", sym.get())
+                        } else {
+                            format!("&v{}", sym.get())
+                        };
+                        return Ok(match mode {
+                            VecMode::I32MutRef => format!(
+                                "runtime::vec_i32_get({ref_code}, {index}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
+                            ),
+                            VecMode::I64MutRef => format!(
+                                "runtime::vec_i64_get({ref_code}, {index}).map_or(Value::Undefined, |x| Value::Number(x as f64))"
+                            ),
+                            _ => format!(
+                                "runtime::vec_get({ref_code}, {index}).map_or(Value::Undefined, Value::Number)"
+                            ),
+                        });
+                    }
                     return Ok(format!("({receiver}).get_numeric({index})"));
                 }
                 if let PropertyAccess::Simple(property) = property
-                    && self.facts.expression(property.target()) == Fact::Array
+                    && self.facts.expression(property.target()).is_array()
                     && matches!(property.field(), PropertyAccessField::Const(name) if self.name(name.sym()) == Some("length"))
                 {
-                    let receiver = self.array_expression(property.target(), locals)?;
+                    if let Some((sym, _)) = self.vec_mode(property.target()) {
+                        return Ok(format!("Value::Number(v{}.len() as f64)", sym.get()));
+                    }
+                    let receiver = self.array_ref_expression(property.target(), locals)?;
                     return Ok(format!("Value::Number(({receiver}).len())"));
                 }
                 let (target, key) = self
-                    .property(property, locals)
+                    .property_ref(property, locals)
                     .map_err(|reason| at(expr, &reason))?;
                 format!("runtime::get({target}, {key})?")
             }
-            Expression::Assign(assign) if assign.op() == AssignOp::Assign => {
-                let value = self.expression(assign.rhs(), locals)?;
-                match assign.lhs() {
-                    AssignTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
-                        let sym = name.sym();
-                        let name = sym.get();
-                        if self.facts.binding(sym) == Fact::Number {
-                            let rhs = self.number_expression(assign.rhs(), locals)?;
-                            format!(
-                                "{{ let value = {rhs}; v{name} = value; Value::Number(value) }}"
-                            )
-                        } else if self.facts.binding(sym) == Fact::Boolean {
-                            let rhs = self.boolean_expression(assign.rhs(), locals)?;
-                            format!("{{ let value = {rhs}; v{name} = value; Value::Bool(value) }}")
-                        } else if self.facts.binding(sym) == Fact::Array {
-                            let rhs = self.array_expression(assign.rhs(), locals)?;
-                            format!(
-                                "{{ let value = {rhs}; v{name} = value.clone(); Value::Array(value) }}"
-                            )
-                        } else {
-                            format!("{{ let value = {value}; v{name} = value.clone(); value }}")
-                        }
-                    }
-                    AssignTarget::Access(property) => {
-                        if let Some((receiver, index)) =
-                            self.numeric_array_access(property, locals)?
+            Expression::Assign(assign) => {
+                if assign.op() == AssignOp::Assign {
+                    match assign.lhs() {
+                        AssignTarget::Identifier(name)
+                            if locals.get(&name.sym()) == Some(&true) =>
                         {
-                            return Ok(format!("({receiver}).set_numeric({index}, {value})?"));
+                            let sym = name.sym();
+                            let name = sym.get();
+                            let fact = self.facts.binding(sym);
+                            if fact == Fact::Int {
+                                let rhs = self.int_expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {rhs}; v{name} = value; Value::Number(value as f64) }}"
+                                )
+                            } else if fact == Fact::Number {
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {rhs}; v{name} = value; Value::Number(value) }}"
+                                )
+                            } else if fact == Fact::NumberOrUndefined {
+                                let rhs = self.number_opt_expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {rhs}; v{name} = value; value.map_or(Value::Undefined, Value::Number) }}"
+                                )
+                            } else if fact == Fact::Boolean {
+                                let rhs = self.boolean_expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {rhs}; v{name} = value; Value::Bool(value) }}"
+                                )
+                            } else if fact.is_array() {
+                                let rhs = self.array_expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {rhs}; v{name} = value.clone(); Value::Array(value) }}"
+                                )
+                            } else {
+                                let value = self.expression(assign.rhs(), locals)?;
+                                format!(
+                                    "{{ let value = {value}; v{name} = value.clone(); value }}"
+                                )
+                            }
                         }
-                        let (target, key) = self.property(property, locals)?;
-                        format!("runtime::set({target}, {key}, {value})?")
+                        AssignTarget::Access(property) => {
+                            if let PropertyAccess::Simple(prop) = property
+                                && let PropertyAccessField::Expr(key) = prop.field()
+                                && let Some((sym, mode)) = self.vec_mode(prop.target())
+                                && matches!(mode, VecMode::MutRef | VecMode::I32MutRef)
+                            {
+                                let mut_code = if self.unboxed_vec_params.contains_key(&sym) {
+                                    format!("v{}", sym.get())
+                                } else {
+                                    format!("&mut v{}", sym.get())
+                                };
+                                if mode == VecMode::I32MutRef {
+                                    let idx = self.number_expression(key, locals)?;
+                                    let rhs = if self.facts.expression(assign.rhs()) == Fact::Int {
+                                        format!("({}) as i32", self.int_expression(assign.rhs(), locals)?)
+                                    } else {
+                                        format!("runtime::to_i32({})", self.number_expression(assign.rhs(), locals)?)
+                                    };
+                                    return Ok(format!(
+                                        "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(f64::from(runtime::vec_i32_set({mut_code}, _idx, _val)?)) }}"
+                                    ));
+                                }
+                                let idx = self.number_expression(key, locals)?;
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                return Ok(format!(
+                                    "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(runtime::vec_set({mut_code}, _idx, _val)?) }}"
+                                ));
+                            }
+                            let value = self.expression(assign.rhs(), locals)?;
+                            if let Some((receiver, index)) =
+                                self.numeric_array_access(property, locals)?
+                            {
+                                return Ok(format!("({receiver}).set_numeric({index}, {value})?"));
+                            }
+                            let (target, key) = self.property_ref(property, locals)?;
+                            format!("runtime::set({target}, {key}, {value})?")
+                        }
+                        _ => {
+                            return Err(at(
+                                expr,
+                                "assignment requires a mutable binding or a supported property",
+                            ));
+                        }
                     }
-                    _ => {
-                        return Err(at(
-                            expr,
-                            "assignment requires a mutable binding or a supported property",
-                        ));
+                } else {
+                    let bin_op = compound_to_binary(assign.op()).ok_or_else(unsupported)?;
+                    match assign.lhs() {
+                        AssignTarget::Identifier(name)
+                            if locals.get(&name.sym()) == Some(&true) =>
+                        {
+                            let sym = name.sym();
+                            let id = sym.get();
+                            if self.facts.binding(sym) == Fact::Int {
+                                if let Some(int_expr) = int_compound_code(
+                                    bin_op,
+                                    &format!("v{id}"),
+                                    &self.int_expression(assign.rhs(), locals)?,
+                                ) {
+                                    return Ok(format!(
+                                        "{{ let value = {int_expr}; v{id} = value; Value::Number(value as f64) }}"
+                                    ));
+                                }
+                            }
+                            if self.facts.binding(sym) == Fact::Number {
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                let op_expr = numeric_compound_code(
+                                    bin_op,
+                                    &format!("v{id}"),
+                                    &rhs,
+                                )
+                                .ok_or_else(unsupported)?;
+                                format!("{{ let value = {op_expr}; v{id} = value; Value::Number(value) }}")
+                            } else if self.facts.binding(sym) == Fact::NumberOrUndefined {
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                let op_expr = numeric_compound_code(
+                                    bin_op,
+                                    &format!("v{id}.unwrap_or(f64::NAN)"),
+                                    &rhs,
+                                )
+                                .ok_or_else(unsupported)?;
+                                format!("{{ let value = {op_expr}; v{id} = Some(value); Value::Number(value) }}")
+                            } else if self.specialize
+                                && assign.op() == AssignOp::Add
+                                && self.facts.binding(sym) == Fact::String
+                            {
+                                let parts = self
+                                    .string_concat_parts_min(assign.rhs(), 2)
+                                    .unwrap_or_else(|| vec![assign.rhs()]);
+                                let rendered = parts
+                                    .into_iter()
+                                    .map(|part| self.expression(part, locals))
+                                    .collect::<Result<Vec<_>>>()?;
+                                format!(
+                                    "{{ runtime::text_append_parts(&mut v{id}, &[{}])?; v{id}.clone() }}",
+                                    rendered.join(", ")
+                                )
+                            } else {
+                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let op_expr = binary_code(bin_op, &format!("v{id}.clone()"), &rhs)
+                                    .ok_or_else(unsupported)?;
+                                format!("{{ let value = {op_expr}; v{id} = value.clone(); value }}")
+                            }
+                        }
+                        AssignTarget::Access(property) => {
+                            if let PropertyAccess::Simple(prop) = property
+                                && let PropertyAccessField::Expr(key) = prop.field()
+                                && let Some((sym, mode)) = self.vec_mode(prop.target())
+                                && matches!(mode, VecMode::MutRef | VecMode::I32MutRef)
+                            {
+                                let id = sym.get();
+                                let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                                    format!("v{id}")
+                                } else {
+                                    format!("&mut v{id}")
+                                };
+                                if let BinaryOp::Bitwise(bit_op) = bin_op
+                                    && let Some(op_code) = match bit_op {
+                                        boa_ast::expression::operator::binary::BitwiseOp::Or => {
+                                            Some(0u8)
+                                        }
+                                        boa_ast::expression::operator::binary::BitwiseOp::Xor => {
+                                            Some(1u8)
+                                        }
+                                        boa_ast::expression::operator::binary::BitwiseOp::And => {
+                                            Some(2u8)
+                                        }
+                                        _ => None,
+                                    }
+                                {
+                                    let rhs_i32 = if self.facts.expression(assign.rhs()) == Fact::Int
+                                    {
+                                        format!("({}) as i32", self.int_expression(assign.rhs(), locals)?)
+                                    } else {
+                                        format!(
+                                            "runtime::to_i32({})",
+                                            self.number_expression(assign.rhs(), locals)?
+                                        )
+                                    };
+                                    if mode == VecMode::I32MutRef {
+                                        if self.facts.expression(key) == Fact::Int {
+                                            let idx = self.int_expression(key, locals)?;
+                                            return Ok(format!(
+                                                "Value::Number(f64::from(runtime::vec_i32_bit_op_int({ref_code}, {idx}, {rhs_i32}, {op_code})?))"
+                                            ));
+                                        }
+                                        let idx = self.number_expression(key, locals)?;
+                                        return Ok(format!(
+                                            "Value::Number(f64::from(runtime::vec_i32_bit_op({ref_code}, {idx}, {rhs_i32}, {op_code})?))"
+                                        ));
+                                    }
+                                    if self.facts.expression(key) == Fact::Int {
+                                        let idx = self.int_expression(key, locals)?;
+                                        return Ok(format!(
+                                            "Value::Number(runtime::vec_bit_op_int({ref_code}, {idx}, {rhs_i32}, {op_code})?)"
+                                        ));
+                                    }
+                                    let idx = self.number_expression(key, locals)?;
+                                    return Ok(format!(
+                                        "Value::Number(runtime::vec_bit_op({ref_code}, {idx}, {rhs_i32}, {op_code})?)"
+                                    ));
+                                }
+                                let idx = self.number_expression(key, locals)?;
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                let op_expr =
+                                    numeric_compound_code(bin_op, "_cur", &rhs)
+                                        .ok_or_else(unsupported)?;
+                                return Ok(format!(
+                                    "{{ let _idx = {idx}; let _cur = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(runtime::vec_set({ref_code}, _idx, _nv)?) }}"
+                                ));
+                            }
+                            if let PropertyAccess::Simple(prop) = property
+                                && self.facts.expression(prop.target()) == Fact::NumberArray
+                                && let PropertyAccessField::Expr(key) = prop.field()
+                                && self.facts.expression(key).is_numeric_or_undef()
+                            {
+                                let idx = self.number_expression(key, locals)?;
+                                let rhs = self.number_expression(assign.rhs(), locals)?;
+                                let op_expr =
+                                    numeric_compound_code(bin_op, "_cur", &rhs)
+                                        .ok_or_else(unsupported)?;
+                                let receiver = self.array_ref_expression(prop.target(), locals)?;
+                                return Ok(format!(
+                                    "{{ let _idx = {idx}; let _cur = ({receiver}).get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(({receiver}).set_number(_idx, _nv)?) }}"
+                                ));
+                            }
+                            let (target, key) = self.property(property, locals)?;
+                            let rhs = self.expression(assign.rhs(), locals)?;
+                            let cur = format!("runtime::get(&_t, &_k)?");
+                            let op_expr = binary_code(bin_op, &cur, &rhs).ok_or_else(unsupported)?;
+                            format!(
+                                "{{ let _t = {target}; let _k = {key}; let _v = {op_expr}; runtime::set(&_t, &_k, _v)? }}"
+                            )
+                        }
+                        _ => {
+                            return Err(at(
+                                expr,
+                                "compound assignment requires a mutable binding or property",
+                            ));
+                        }
                     }
                 }
+            }
+            Expression::Update(update) => {
+                use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
+                let delta = match update.op() {
+                    UpdateOp::IncrementPre | UpdateOp::IncrementPost => "1.0",
+                    UpdateOp::DecrementPre | UpdateOp::DecrementPost => "-1.0",
+                };
+                let is_post = matches!(
+                    update.op(),
+                    UpdateOp::IncrementPost | UpdateOp::DecrementPost
+                );
+                match update.target() {
+                    UpdateTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
+                        let sym = name.sym();
+                        let id = sym.get();
+                        if self.facts.binding(sym) == Fact::Int {
+                            if is_post {
+                                format!(
+                                    "{{ let _old = v{id}; v{id} = _old.wrapping_add({delta} as i64); Value::Number(_old as f64) }}"
+                                )
+                            } else {
+                                format!(
+                                    "{{ v{id} = v{id}.wrapping_add({delta} as i64); Value::Number(v{id} as f64) }}"
+                                )
+                            }
+                        } else if self.facts.binding(sym) == Fact::Number {
+                            if is_post {
+                                format!(
+                                    "{{ let _old = v{id}; v{id} = _old + {delta}; Value::Number(_old) }}"
+                                )
+                            } else {
+                                format!("{{ v{id} = v{id} + {delta}; Value::Number(v{id}) }}")
+                            }
+                        } else if self.facts.binding(sym) == Fact::NumberOrUndefined {
+                            if is_post {
+                                format!(
+                                    "{{ let _old = v{id}.unwrap_or(f64::NAN); v{id} = Some(_old + {delta}); Value::Number(_old) }}"
+                                )
+                            } else {
+                                format!(
+                                    "{{ let _new = v{id}.unwrap_or(f64::NAN) + {delta}; v{id} = Some(_new); Value::Number(_new) }}"
+                                )
+                            }
+                        } else if is_post {
+                            format!(
+                                "{{ let _old = v{id}.number()?; v{id} = Value::Number(_old + {delta}); Value::Number(_old) }}"
+                            )
+                        } else {
+                            format!(
+                                "{{ let _new = v{id}.number()? + {delta}; v{id} = Value::Number(_new); Value::Number(_new) }}"
+                            )
+                        }
+                    }
+                    UpdateTarget::PropertyAccess(property) => {
+                        if let PropertyAccess::Simple(prop) = property
+                            && let PropertyAccessField::Expr(key) = prop.field()
+                            && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                        {
+                            let idx = self.number_expression(key, locals)?;
+                            let id = sym.get();
+                            let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+                                format!("v{id}")
+                            } else {
+                                format!("&mut v{id}")
+                            };
+                            return Ok(if is_post {
+                                format!(
+                                    "{{ let _idx = {idx}; let _old = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN); runtime::vec_set({ref_code}, _idx, _old + {delta})?; Value::Number(_old) }}"
+                                )
+                            } else {
+                                format!(
+                                    "{{ let _idx = {idx}; let _new = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN) + {delta}; Value::Number(runtime::vec_set({ref_code}, _idx, _new)?) }}"
+                                )
+                            });
+                        }
+                        let (target, key) = self.property(property, locals)?;
+                        if is_post {
+                            format!(
+                                "{{ let _t = {target}; let _k = {key}; let _old = runtime::get(&_t, &_k)?.number()?; runtime::set(&_t, &_k, Value::Number(_old + {delta}))?; Value::Number(_old) }}"
+                            )
+                        } else {
+                            format!(
+                                "{{ let _t = {target}; let _k = {key}; let _new = runtime::get(&_t, &_k)?.number()? + {delta}; runtime::set(&_t, &_k, Value::Number(_new))?; Value::Number(_new) }}"
+                            )
+                        }
+                    }
+                    _ => return Err(at(expr, "update requires a mutable identifier or property")),
+                }
+            }
+            Expression::Conditional(cond) => {
+                let c = if self.specialize && self.facts.expression(cond.condition()) == Fact::Boolean {
+                    self.boolean_expression(cond.condition(), locals)?
+                } else {
+                    format!("({}).truthy()", self.expression(cond.condition(), locals)?)
+                };
+                let t = self.expression(cond.if_true(), locals)?;
+                let f = self.expression(cond.if_false(), locals)?;
+                format!("(if {c} {{ {t} }} else {{ {f} }})")
             }
             Expression::Unary(unary) => {
                 let target = self.expression(unary.target(), locals)?;
                 match unary.op() {
                     UnaryOp::Plus => format!("Value::Number(({target}).number()?)"),
                     UnaryOp::Minus => format!("Value::Number(-({target}).number()?)"),
+                    UnaryOp::Tilde => format!("Value::Number(runtime::bit_not(({target}).number()?))"),
                     UnaryOp::Not => format!("Value::Bool(!({target}).truthy())"),
                     _ => return Err(unsupported()),
                 }
             }
             Expression::Binary(binary) => {
                 if self.specialize
-                    && self.facts.expression(binary.lhs()) == Fact::Number
-                    && self.facts.expression(binary.rhs()) == Fact::Number
+                    && binary.op() == BinaryOp::Arithmetic(ArithmeticOp::Add)
+                    && let Some(parts) = self.string_concat_parts(expr)
+                {
+                    let rendered = parts
+                        .into_iter()
+                        .map(|part| self.expression(part, locals))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("runtime::concat_text(&[{}])?", rendered.join(", ")));
+                }
+                if self.specialize
+                    && self.facts.expression(binary.lhs()).is_number()
+                    && self.facts.expression(binary.rhs()).is_number()
                 {
                     let operator = match binary.op() {
                         BinaryOp::Arithmetic(operation) => {
@@ -715,12 +2491,36 @@ impl Compiler {
                 binary_code(binary.op(), &left, &right).ok_or_else(unsupported)?
             }
             Expression::Call(call) => {
-                if let Some((generated, returns_number)) = self.named_call(call, locals)? {
-                    return Ok(if returns_number {
-                        format!("Value::Number({generated})")
-                    } else {
-                        generated
+                if let Some((generated, ret_fact)) = self.named_call(call, locals)? {
+                    return Ok(match ret_fact {
+                        Fact::Int => format!("Value::Number(({generated}) as f64)"),
+                        Fact::Number => format!("Value::Number({generated})"),
+                        Fact::NumberOrUndefined => {
+                            format!("({generated}).map_or(Value::Undefined, Value::Number)")
+                        }
+                        Fact::Boolean => format!("Value::Bool({generated})"),
+                        _ => generated,
                     });
+                }
+                if self.specialize
+                    && let Expression::PropertyAccess(PropertyAccess::Simple(property)) =
+                        call.function()
+                    && let PropertyAccessField::Const(name) = property.field()
+                {
+                    if Some(name.sym()) == self.intrinsics.trim && call.args().is_empty() {
+                        let receiver = self.value_ref_expression(property.target(), locals)?;
+                        return Ok(format!("runtime::str_trim({receiver})?"));
+                    }
+                    if Some(name.sym()) == self.intrinsics.char_code_at
+                        && let [arg] = call.args()
+                        && self.facts.expression(arg) == Fact::Int
+                    {
+                        let receiver = self.value_ref_expression(property.target(), locals)?;
+                        let idx = self.int_expression(arg, locals)?;
+                        return Ok(format!(
+                            "Value::Number(runtime::str_char_code_at({receiver}, {idx})?)"
+                        ));
+                    }
                 }
                 let args = call
                     .args()
@@ -732,6 +2532,16 @@ impl Compiler {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
                             (Some("Number"), [arg]) => format!("Value::Number(({arg}).number()?)"),
+                            (Some("String"), [arg]) => format!("runtime::to_string({arg})?"),
+                            (Some("parseInt"), [arg]) => {
+                                format!("Value::Number(runtime::parse_int({arg}, None)?)")
+                            }
+                            (Some("parseInt"), [arg, radix]) => {
+                                format!("Value::Number(runtime::parse_int({arg}, Some({radix}))?)")
+                            }
+                            (Some("Array"), _) => {
+                                format!("runtime::array_new(vec![{}])?", args.join(", "))
+                            }
                             _ => {
                                 return Err(at(
                                     expr,
@@ -745,25 +2555,86 @@ impl Compiler {
                             return Err(unsupported());
                         };
                         let method = self.name(name.sym()).ok_or_else(unsupported)?;
-                        if matches!(property.target(), Expression::Identifier(name) if self.name(name.sym()) == Some("console"))
-                            && method == "log"
-                            && args.len() == 1
-                        {
+                        let target_name = match property.target() {
+                            Expression::Identifier(id) => self.name(id.sym()),
+                            _ => None,
+                        };
+                        if target_name == Some("console") && method == "log" && args.len() == 1 {
                             format!("runtime::log({})?", args[0])
-                        } else if matches!(property.target(), Expression::Identifier(name) if self.name(name.sym()) == Some("performance"))
+                        } else if target_name == Some("performance")
                             && method == "now"
                             && args.is_empty()
                         {
                             "runtime::monotonic_millis()".into()
-                        } else if method == "push"
-                            && self.facts.expression(property.target()) == Fact::Array
-                            && let [arg] = call.args()
-                            && self.facts.expression(arg) == Fact::Number
+                        } else if target_name == Some("Object")
+                            && method == "keys"
+                            && args.len() == 1
                         {
-                            let receiver = self.array_expression(property.target(), locals)?;
+                            format!("runtime::object_keys({})?", args[0])
+                        } else if target_name == Some("String")
+                            && method == "fromCharCode"
+                            && args.len() == 1
+                        {
+                            format!(
+                                "Value::text(&[runtime::to_u32(({}).number()?) as u16])",
+                                args[0]
+                            )
+                        } else if target_name == Some("Math") {
+                            math_call(method, &args).ok_or_else(unsupported)?
+                        } else if self.specialize
+                            && method == "fill"
+                            && let [val_arg] = call.args()
+                            && self.facts.expression(val_arg).is_number()
+                            && let Some(len_arg) = array_ctor_single_arg(property.target(), self.intrinsics)
+                        {
+                            let len_code = self.number_expression(len_arg, locals)?;
+                            let val_code = self.number_expression(val_arg, locals)?;
+                            format!(
+                                "Value::Array(runtime::ArrayHandle::filled_number({len_code}, {val_code})?)"
+                            )
+                        } else if method == "push"
+                            && self.facts.expression(property.target()).is_array()
+                            && let [arg] = call.args()
+                            && (self.facts.expression(arg).is_number()
+                                || (self.facts.expression(arg).is_numeric_or_undef()
+                                    && matches!(
+                                        self.vec_mode(property.target()),
+                                        Some((_, VecMode::MutRef))
+                                    )))
+                        {
                             let number = self.number_expression(arg, locals)?;
-                            format!("({receiver}).push_number({number})")
-                        } else if matches!(method, "push" | "pop" | "split" | "trim") {
+                            if let Some((sym, VecMode::MutRef)) = self.vec_mode(property.target()) {
+                                let id = sym.get();
+                                format!("{{ v{id}.push({number}); Value::Number(v{id}.len() as f64) }}")
+                            } else {
+                                let receiver = self.array_ref_expression(property.target(), locals)?;
+                                format!("({receiver}).push_number({number})")
+                            }
+                        } else if method == "pop"
+                            && args.is_empty()
+                            && let Some((sym, VecMode::MutRef)) = self.vec_mode(property.target())
+                        {
+                            format!("v{}.pop().map_or(Value::Undefined, Value::Number)", sym.get())
+                        } else if matches!(
+                            method,
+                            "push"
+                                | "pop"
+                                | "shift"
+                                | "split"
+                                | "trim"
+                                | "charCodeAt"
+                                | "charAt"
+                                | "slice"
+                                | "substring"
+                                | "indexOf"
+                                | "startsWith"
+                                | "endsWith"
+                                | "includes"
+                                | "replaceAll"
+                                | "fill"
+                                | "join"
+                                | "reverse"
+                        ) {
                             let receiver = self.expression(property.target(), locals)?;
                             format!(
                                 "runtime::method({receiver}, {method:?}, vec![{}])?",
@@ -774,6 +2645,21 @@ impl Compiler {
                         }
                     }
                     _ => return Err(unsupported()),
+                }
+            }
+            Expression::New(new_expr) => {
+                let call = new_expr.call();
+                if let Expression::Identifier(name) = call.function()
+                    && self.name(name.sym()) == Some("Array")
+                {
+                    let args = call
+                        .args()
+                        .iter()
+                        .map(|arg| self.expression(arg, locals))
+                        .collect::<Result<Vec<_>>>()?;
+                    format!("runtime::array_new(vec![{}])?", args.join(", "))
+                } else {
+                    return Err(unsupported());
                 }
             }
             _ => return Err(unsupported()),
@@ -799,13 +2685,22 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         format!("{{ let (a, b) = ({left}, {right}); Value::Number(a.number()? {op} b.number()?) }}")
     };
     let order =
-        |predicate| format!("runtime::compare({left}, {right}, |order| order.{predicate}())?");
+        |predicate| format!("runtime::compare(&({left}), &({right}), |order| order.{predicate}())?");
     Some(match op {
         BinaryOp::Arithmetic(ArithmeticOp::Add) => format!("runtime::add({left}, {right})?"),
         BinaryOp::Arithmetic(ArithmeticOp::Sub) => numeric("-"),
         BinaryOp::Arithmetic(ArithmeticOp::Mul) => numeric("*"),
         BinaryOp::Arithmetic(ArithmeticOp::Div) => numeric("/"),
         BinaryOp::Arithmetic(ArithmeticOp::Mod) => numeric("%"),
+        BinaryOp::Arithmetic(ArithmeticOp::Exp) => {
+            format!("{{ let (a, b) = ({left}, {right}); Value::Number(a.number()?.powf(b.number()?)) }}")
+        }
+        BinaryOp::Bitwise(bit_op) => {
+            let helper = bitwise_helper(bit_op);
+            format!(
+                "{{ let (a, b) = ({left}, {right}); Value::Number(runtime::{helper}(a.number()?, b.number()?)) }}"
+            )
+        }
         BinaryOp::Relational(RelationalOp::LessThan) => order("is_lt"),
         BinaryOp::Relational(RelationalOp::LessThanOrEqual) => order("is_le"),
         BinaryOp::Relational(RelationalOp::GreaterThan) => order("is_gt"),
@@ -845,6 +2740,208 @@ fn numeric_comparison(op: RelationalOp) -> Option<&'static str> {
         RelationalOp::LessThanOrEqual => "<=",
         RelationalOp::GreaterThan => ">",
         RelationalOp::GreaterThanOrEqual => ">=",
+        _ => return None,
+    })
+}
+
+fn unwrap_parens_expr(mut expr: &Expression) -> &Expression {
+    while let Expression::Parenthesized(inner) = expr {
+        expr = inner.expression();
+    }
+    expr
+}
+
+impl Compiler {
+    fn string_concat_parts<'a>(&self, expr: &'a Expression) -> Option<Vec<&'a Expression>> {
+        self.string_concat_parts_min(expr, 3)
+    }
+
+    fn string_concat_parts_min<'a>(
+        &self,
+        expr: &'a Expression,
+        min_parts: usize,
+    ) -> Option<Vec<&'a Expression>> {
+        let mut parts = Vec::new();
+        let mut has_string = false;
+        fn collect<'a>(
+            compiler: &Compiler,
+            e: &'a Expression,
+            parts: &mut Vec<&'a Expression>,
+            has_string: &mut bool,
+        ) -> bool {
+            let u = unwrap_parens_expr(e);
+            if let Expression::Binary(bin) = u
+                && bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Add)
+            {
+                return collect(compiler, bin.lhs(), parts, has_string)
+                    && collect(compiler, bin.rhs(), parts, has_string);
+            }
+            if compiler.facts.expression(u) == Fact::String {
+                *has_string = true;
+            }
+            parts.push(u);
+            true
+        }
+        collect(self, expr, &mut parts, &mut has_string);
+        if has_string && parts.len() >= min_parts {
+            Some(parts)
+        } else {
+            None
+        }
+    }
+}
+
+fn contains_assign_to(stmt: &Statement, target_sym: Sym) -> bool {
+    use boa_ast::visitor::{VisitWith, Visitor};
+    use std::ops::ControlFlow;
+    struct Finder(Sym);
+    impl<'a> Visitor<'a> for Finder {
+        type BreakTy = ();
+        fn visit_assign(
+            &mut self,
+            assign: &'a boa_ast::expression::operator::assign::Assign,
+        ) -> ControlFlow<Self::BreakTy> {
+            if let AssignTarget::Identifier(id) = assign.lhs()
+                && id.sym() == self.0
+            {
+                return ControlFlow::Break(());
+            }
+            assign.visit_with(self)
+        }
+    }
+    stmt.visit_with(&mut Finder(target_sym)).is_break()
+}
+
+fn bitwise_helper(op: boa_ast::expression::operator::binary::BitwiseOp) -> &'static str {
+    use boa_ast::expression::operator::binary::BitwiseOp;
+    match op {
+        BitwiseOp::And => "bit_and",
+        BitwiseOp::Or => "bit_or",
+        BitwiseOp::Xor => "bit_xor",
+        BitwiseOp::Shl => "shl",
+        BitwiseOp::Shr => "shr",
+        BitwiseOp::UShr => "ushr",
+    }
+}
+
+fn compound_to_binary(op: AssignOp) -> Option<BinaryOp> {
+    use boa_ast::expression::operator::binary::BitwiseOp;
+    Some(match op {
+        AssignOp::Add => BinaryOp::Arithmetic(ArithmeticOp::Add),
+        AssignOp::Sub => BinaryOp::Arithmetic(ArithmeticOp::Sub),
+        AssignOp::Mul => BinaryOp::Arithmetic(ArithmeticOp::Mul),
+        AssignOp::Div => BinaryOp::Arithmetic(ArithmeticOp::Div),
+        AssignOp::Mod => BinaryOp::Arithmetic(ArithmeticOp::Mod),
+        AssignOp::Exp => BinaryOp::Arithmetic(ArithmeticOp::Exp),
+        AssignOp::And => BinaryOp::Bitwise(BitwiseOp::And),
+        AssignOp::Or => BinaryOp::Bitwise(BitwiseOp::Or),
+        AssignOp::Xor => BinaryOp::Bitwise(BitwiseOp::Xor),
+        AssignOp::Shl => BinaryOp::Bitwise(BitwiseOp::Shl),
+        AssignOp::Shr => BinaryOp::Bitwise(BitwiseOp::Shr),
+        AssignOp::Ushr => BinaryOp::Bitwise(BitwiseOp::UShr),
+        _ => return None,
+    })
+}
+
+fn int_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
+    use boa_ast::expression::operator::binary::BitwiseOp;
+    Some(match op {
+        BinaryOp::Arithmetic(ArithmeticOp::Add) => format!("{lhs}.wrapping_add({rhs})"),
+        BinaryOp::Arithmetic(ArithmeticOp::Sub) => format!("{lhs}.wrapping_sub({rhs})"),
+        BinaryOp::Arithmetic(ArithmeticOp::Mul) => format!("{lhs}.wrapping_mul({rhs})"),
+        BinaryOp::Arithmetic(ArithmeticOp::Mod) => {
+            format!("(if {rhs} == 0 {{ 0 }} else {{ {lhs} % {rhs} }})")
+        }
+        BinaryOp::Bitwise(BitwiseOp::And) => format!("((({lhs} as i32) & ({rhs} as i32)) as i64)"),
+        BinaryOp::Bitwise(BitwiseOp::Or) => format!("((({lhs} as i32) | ({rhs} as i32)) as i64)"),
+        BinaryOp::Bitwise(BitwiseOp::Xor) => format!("((({lhs} as i32) ^ ({rhs} as i32)) as i64)"),
+        BinaryOp::Bitwise(BitwiseOp::Shl) => {
+            format!("((({lhs} as i32).wrapping_shl(({rhs} as u32) & 31)) as i64)")
+        }
+        BinaryOp::Bitwise(BitwiseOp::Shr) => {
+            format!("((({lhs} as i32).wrapping_shr(({rhs} as u32) & 31)) as i64)")
+        }
+        BinaryOp::Bitwise(BitwiseOp::UShr) => {
+            format!("((({lhs} as u32).wrapping_shr(({rhs} as u32) & 31)) as i64)")
+        }
+        _ => return None,
+    })
+}
+
+fn numeric_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
+    Some(match op {
+        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("({lhs}).powf({rhs})"),
+        BinaryOp::Arithmetic(a) => format!("({lhs} {} {rhs})", arithmetic(a)?),
+        BinaryOp::Bitwise(b) => format!("runtime::{}({lhs}, {rhs})", bitwise_helper(b)),
+        _ => return None,
+    })
+}
+
+fn array_ctor_single_arg(expr: &Expression, intrinsics: Intrinsics) -> Option<&Expression> {
+    match unwrap_parens_expr(expr) {
+        Expression::New(new_expr) => {
+            let call = new_expr.call();
+            if let Expression::Identifier(ctor) = call.function()
+                && Some(ctor.sym()) == intrinsics.array
+                && let [arg] = call.args()
+            {
+                return Some(arg);
+            }
+            None
+        }
+        Expression::Call(call) => {
+            if let Expression::Identifier(ctor) = call.function()
+                && Some(ctor.sym()) == intrinsics.array
+                && let [arg] = call.args()
+            {
+                return Some(arg);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn math_call(method: &str, args: &[String]) -> Option<String> {
+    Some(match (method, args) {
+        ("abs", [a]) => format!("Value::Number(({a}).number()?.abs())"),
+        ("floor", [a]) => format!("Value::Number(({a}).number()?.floor())"),
+        ("ceil", [a]) => format!("Value::Number(({a}).number()?.ceil())"),
+        ("trunc", [a]) => format!("Value::Number(({a}).number()?.trunc())"),
+        ("round", [a]) => {
+            format!("Value::Number({{ let x = ({a}).number()?; if x.is_nan() {{ f64::NAN }} else {{ (x + 0.5).floor() }} }})")
+        }
+        ("sqrt", [a]) => format!("Value::Number(({a}).number()?.sqrt())"),
+        ("pow", [a, b]) => format!("Value::Number(({a}).number()?.powf(({b}).number()?))"),
+        ("imul", [a, b]) => format!(
+            "Value::Number(f64::from(runtime::to_i32(({a}).number()?).wrapping_mul(runtime::to_i32(({b}).number()?))))"
+        ),
+        ("min", []) => "Value::Number(f64::INFINITY)".into(),
+        ("max", []) => "Value::Number(f64::NEG_INFINITY)".into(),
+        ("min", [a, b]) => format!(
+            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.min(y) }} }})"
+        ),
+        ("max", [a, b]) => format!(
+            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.max(y) }} }})"
+        ),
+        ("min", many) => {
+            let mut s = String::from("{ let mut _m = f64::INFINITY;");
+            for a in many {
+                use std::fmt::Write;
+                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v < _m {{ _m = _v; }}").unwrap();
+            }
+            s.push_str(" Value::Number(_m) }");
+            s
+        }
+        ("max", many) => {
+            let mut s = String::from("{ let mut _m = f64::NEG_INFINITY;");
+            for a in many {
+                use std::fmt::Write;
+                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v > _m {{ _m = _v; }}").unwrap();
+            }
+            s.push_str(" Value::Number(_m) }");
+            s
+        }
         _ => return None,
     })
 }

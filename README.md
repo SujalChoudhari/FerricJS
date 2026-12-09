@@ -186,3 +186,9 @@ The first inference pass specializes proven numeric and Boolean locals and consi
 The array pass recognizes array values in locals and named calls. Proven numeric literals start with packed `f64` storage, and numeric appends and indexed operations can use a typed array handle. A mixed write or a hole switches that same shared array to general storage. The current analysis joins writes conservatively across the function and recognizes literal dead branches. It does not infer bounds for arbitrary indexing or general object shapes.
 
 Run `bash tests/inference.sh` to compare emitted types and runtime behavior against Node, including mixed writes through aliases. Run `python3 benchmarks/type_specialization.py --deployment` for the A/B comparison of optimized typed and general builds, with algorithm-only and full CLI timings. See [the recorded results](benchmarks/TYPE-SPECIALIZATION.md).
+
+## Documentation
+
+- [Usage Guide](docs/USAGE.md) — `shipment` CLI, direct AOT JavaScript subset, embedded modules, and browser/host embedding (`HostEventLoop`).
+- [Development & Performance](docs/DEVELOPMENT.md) — compiler architecture, implemented optimizations, roadmap, and benchmark summaries.
+- [AoC & 30-Problem Benchmarks](benchmarks/AOC-BENCHMARK.md) — detailed 15-problem AoC and 30-problem algorithmic/DP results vs Node.js.

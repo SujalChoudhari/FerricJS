@@ -1,0 +1,122 @@
+{
+  "dp-knapsack": {
+    "small": "fixtures/dp-knapsack/small.txt",
+    "stress": "fixtures/dp-knapsack/stress.txt"
+  },
+  "dp-lcs": {
+    "small": "fixtures/dp-lcs/small.txt",
+    "stress": "fixtures/dp-lcs/stress.txt"
+  },
+  "dp-edit-dist": {
+    "small": "fixtures/dp-edit-dist/small.txt",
+    "stress": "fixtures/dp-edit-dist/stress.txt"
+  },
+  "dp-lis": {
+    "small": "fixtures/dp-lis/small.txt",
+    "stress": "fixtures/dp-lis/stress.txt"
+  },
+  "dp-coin-change": {
+    "small": "fixtures/dp-coin-change/small.txt",
+    "stress": "fixtures/dp-coin-change/stress.txt"
+  },
+  "dp-matrix-chain": {
+    "small": "fixtures/dp-matrix-chain/small.txt",
+    "stress": "fixtures/dp-matrix-chain/stress.txt"
+  },
+  "dp-tsp": {
+    "small": "fixtures/dp-tsp/small.txt",
+    "stress": "fixtures/dp-tsp/stress.txt"
+  },
+  "dp-rod-cutting": {
+    "small": "fixtures/dp-rod-cutting/small.txt",
+    "stress": "fixtures/dp-rod-cutting/stress.txt"
+  },
+  "dp-palindrome-part": {
+    "small": "fixtures/dp-palindrome-part/small.txt",
+    "stress": "fixtures/dp-palindrome-part/stress.txt"
+  },
+  "dp-subset-sum": {
+    "small": "fixtures/dp-subset-sum/small.txt",
+    "stress": "fixtures/dp-subset-sum/stress.txt"
+  },
+  "dp-egg-drop": {
+    "small": "fixtures/dp-egg-drop/small.txt",
+    "stress": "fixtures/dp-egg-drop/stress.txt"
+  },
+  "dp-wildcard": {
+    "small": "fixtures/dp-wildcard/small.txt",
+    "stress": "fixtures/dp-wildcard/stress.txt"
+  },
+  "graph-dijkstra": {
+    "small": "fixtures/graph-dijkstra/small.txt",
+    "stress": "fixtures/graph-dijkstra/stress.txt"
+  },
+  "graph-floyd": {
+    "small": "fixtures/graph-floyd/small.txt",
+    "stress": "fixtures/graph-floyd/stress.txt"
+  },
+  "graph-bellman": {
+    "small": "fixtures/graph-bellman/small.txt",
+    "stress": "fixtures/graph-bellman/stress.txt"
+  },
+  "graph-kruskal": {
+    "small": "fixtures/graph-kruskal/small.txt",
+    "stress": "fixtures/graph-kruskal/stress.txt"
+  },
+  "graph-topo-dag": {
+    "small": "fixtures/graph-topo-dag/small.txt",
+    "stress": "fixtures/graph-topo-dag/stress.txt"
+  },
+  "graph-scc": {
+    "small": "fixtures/graph-scc/small.txt",
+    "stress": "fixtures/graph-scc/stress.txt"
+  },
+  "str-kmp": {
+    "small": "fixtures/str-kmp/small.txt",
+    "stress": "fixtures/str-kmp/stress.txt"
+  },
+  "str-z-algo": {
+    "small": "fixtures/str-z-algo/small.txt",
+    "stress": "fixtures/str-z-algo/stress.txt"
+  },
+  "str-rabin-karp": {
+    "small": "fixtures/str-rabin-karp/small.txt",
+    "stress": "fixtures/str-rabin-karp/stress.txt"
+  },
+  "str-anagram-groups": {
+    "small": "fixtures/str-anagram-groups/small.txt",
+    "stress": "fixtures/str-anagram-groups/stress.txt"
+  },
+  "num-sieve": {
+    "small": "fixtures/num-sieve/small.txt",
+    "stress": "fixtures/num-sieve/stress.txt"
+  },
+  "num-matpow": {
+    "small": "fixtures/num-matpow/small.txt",
+    "stress": "fixtures/num-matpow/stress.txt"
+  },
+  "num-gcd-sum": {
+    "small": "fixtures/num-gcd-sum/small.txt",
+    "stress": "fixtures/num-gcd-sum/stress.txt"
+  },
+  "num-modexp": {
+    "small": "fixtures/num-modexp/small.txt",
+    "stress": "fixtures/num-modexp/stress.txt"
+  },
+  "search-nqueens": {
+    "small": "fixtures/search-nqueens/small.txt",
+    "stress": "fixtures/search-nqueens/stress.txt"
+  },
+  "search-sudoku": {
+    "small": "fixtures/search-sudoku/small.txt",
+    "stress": "fixtures/search-sudoku/stress.txt"
+  },
+  "sim-life": {
+    "small": "fixtures/sim-life/small.txt",
+    "stress": "fixtures/sim-life/stress.txt"
+  },
+  "geom-convex-hull": {
+    "small": "fixtures/geom-convex-hull/small.txt",
+    "stress": "fixtures/geom-convex-hull/stress.txt"
+  }
+}

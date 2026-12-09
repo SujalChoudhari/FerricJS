@@ -1,0 +1,313 @@
+x00: 0
+y00: 0
+x01: 1
+y01: 0
+x02: 0
+y02: 1
+x03: 1
+y03: 1
+x04: 0
+y04: 0
+x05: 1
+y05: 0
+x06: 0
+y06: 1
+x07: 1
+y07: 1
+x08: 0
+y08: 0
+x09: 1
+y09: 0
+x10: 0
+y10: 1
+x11: 1
+y11: 1
+x12: 0
+y12: 0
+x13: 1
+y13: 0
+x14: 0
+y14: 1
+x15: 1
+y15: 1
+x16: 0
+y16: 0
+x17: 1
+y17: 0
+x18: 0
+y18: 1
+x19: 1
+y19: 1
+x20: 0
+y20: 0
+x21: 1
+y21: 0
+x22: 0
+y22: 1
+x23: 1
+y23: 1
+x24: 0
+y24: 0
+x25: 1
+y25: 0
+x26: 0
+y26: 1
+x27: 1
+y27: 1
+x28: 0
+y28: 0
+x29: 1
+y29: 0
+x30: 0
+y30: 1
+x31: 1
+y31: 1
+x32: 0
+y32: 0
+x33: 1
+y33: 0
+x34: 0
+y34: 1
+x35: 1
+y35: 1
+x36: 0
+y36: 0
+x37: 1
+y37: 0
+x38: 0
+y38: 1
+x39: 1
+y39: 1
+x40: 0
+y40: 0
+x41: 1
+y41: 0
+x42: 0
+y42: 1
+x43: 1
+y43: 1
+x44: 0
+y44: 0
+
+x00 XOR y00 -> z00
+x00 AND y00 -> c00
+x01 XOR y01 -> p01
+x01 AND y01 -> g01
+p01 XOR c00 -> z01
+p01 AND c00 -> t01
+g01 OR t01 -> c01
+x02 XOR y02 -> p02
+x02 AND y02 -> g02
+p02 XOR c01 -> z02
+p02 AND c01 -> t02
+g02 OR t02 -> c02
+x03 XOR y03 -> p03
+x03 AND y03 -> g03
+p03 XOR c02 -> z03
+p03 AND c02 -> t03
+g03 OR t03 -> c03
+x04 XOR y04 -> p04
+x04 AND y04 -> g04
+p04 XOR c03 -> z04
+p04 AND c03 -> t04
+g04 OR t04 -> c04
+x05 XOR y05 -> p05
+x05 AND y05 -> z05
+p05 XOR c04 -> g05
+p05 AND c04 -> t05
+g05 OR t05 -> c05
+x06 XOR y06 -> p06
+x06 AND y06 -> g06
+p06 XOR c05 -> z06
+p06 AND c05 -> t06
+g06 OR t06 -> c06
+x07 XOR y07 -> p07
+x07 AND y07 -> g07
+p07 XOR c06 -> z07
+p07 AND c06 -> t07
+g07 OR t07 -> c07
+x08 XOR y08 -> p08
+x08 AND y08 -> g08
+p08 XOR c07 -> z08
+p08 AND c07 -> t08
+g08 OR t08 -> c08
+x09 XOR y09 -> p09
+x09 AND y09 -> g09
+p09 XOR c08 -> z09
+p09 AND c08 -> t09
+g09 OR t09 -> c09
+x10 XOR y10 -> p10
+x10 AND y10 -> g10
+p10 XOR c09 -> z10
+p10 AND c09 -> t10
+g10 OR t10 -> c10
+x11 XOR y11 -> p11
+x11 AND y11 -> g11
+p11 XOR c10 -> z11
+p11 AND c10 -> t11
+g11 OR t11 -> c11
+x12 XOR y12 -> p12
+x12 AND y12 -> g12
+p12 XOR c11 -> z12
+p12 AND c11 -> t12
+g12 OR t12 -> c12
+x13 XOR y13 -> p13
+x13 AND y13 -> g13
+p13 XOR c12 -> z13
+p13 AND c12 -> t13
+g13 OR t13 -> c13
+x14 XOR y14 -> p14
+x14 AND y14 -> g14
+p14 XOR c13 -> c14
+p14 AND c13 -> t14
+g14 OR t14 -> z14
+x15 XOR y15 -> p15
+x15 AND y15 -> g15
+p15 XOR c14 -> z15
+p15 AND c14 -> t15
+g15 OR t15 -> c15
+x16 XOR y16 -> p16
+x16 AND y16 -> g16
+p16 XOR c15 -> z16
+p16 AND c15 -> t16
+g16 OR t16 -> c16
+x17 XOR y17 -> p17
+x17 AND y17 -> g17
+p17 XOR c16 -> z17
+p17 AND c16 -> t17
+g17 OR t17 -> c17
+x18 XOR y18 -> p18
+x18 AND y18 -> g18
+p18 XOR c17 -> z18
+p18 AND c17 -> t18
+g18 OR t18 -> c18
+x19 XOR y19 -> p19
+x19 AND y19 -> g19
+p19 XOR c18 -> z19
+p19 AND c18 -> t19
+g19 OR t19 -> c19
+x20 XOR y20 -> p20
+x20 AND y20 -> g20
+p20 XOR c19 -> z20
+p20 AND c19 -> t20
+g20 OR t20 -> c20
+x21 XOR y21 -> p21
+x21 AND y21 -> g21
+p21 XOR c20 -> z21
+p21 AND c20 -> t21
+g21 OR t21 -> c21
+x22 XOR y22 -> g22
+x22 AND y22 -> p22
+p22 XOR c21 -> z22
+p22 AND c21 -> t22
+g22 OR t22 -> c22
+x23 XOR y23 -> p23
+x23 AND y23 -> g23
+p23 XOR c22 -> z23
+p23 AND c22 -> t23
+g23 OR t23 -> c23
+x24 XOR y24 -> p24
+x24 AND y24 -> g24
+p24 XOR c23 -> z24
+p24 AND c23 -> t24
+g24 OR t24 -> c24
+x25 XOR y25 -> p25
+x25 AND y25 -> g25
+p25 XOR c24 -> z25
+p25 AND c24 -> t25
+g25 OR t25 -> c25
+x26 XOR y26 -> p26
+x26 AND y26 -> g26
+p26 XOR c25 -> z26
+p26 AND c25 -> t26
+g26 OR t26 -> c26
+x27 XOR y27 -> p27
+x27 AND y27 -> g27
+p27 XOR c26 -> z27
+p27 AND c26 -> t27
+g27 OR t27 -> c27
+x28 XOR y28 -> p28
+x28 AND y28 -> g28
+p28 XOR c27 -> z28
+p28 AND c27 -> t28
+g28 OR t28 -> c28
+x29 XOR y29 -> p29
+x29 AND y29 -> g29
+p29 XOR c28 -> z29
+p29 AND c28 -> t29
+g29 OR t29 -> c29
+x30 XOR y30 -> p30
+x30 AND y30 -> g30
+p30 XOR c29 -> z30
+p30 AND c29 -> t30
+g30 OR t30 -> c30
+x31 XOR y31 -> p31
+x31 AND y31 -> g31
+p31 XOR c30 -> z31
+p31 AND c30 -> t31
+g31 OR t31 -> c31
+x32 XOR y32 -> p32
+x32 AND y32 -> g32
+p32 XOR c31 -> z32
+p32 AND c31 -> t32
+g32 OR t32 -> c32
+x33 XOR y33 -> p33
+x33 AND y33 -> g33
+p33 XOR c32 -> z33
+p33 AND c32 -> t33
+g33 OR t33 -> c33
+x34 XOR y34 -> p34
+x34 AND y34 -> g34
+p34 XOR c33 -> z34
+p34 AND c33 -> t34
+g34 OR t34 -> c34
+x35 XOR y35 -> p35
+x35 AND y35 -> g35
+p35 XOR c34 -> t35
+p35 AND c34 -> z35
+g35 OR t35 -> c35
+x36 XOR y36 -> p36
+x36 AND y36 -> g36
+p36 XOR c35 -> z36
+p36 AND c35 -> t36
+g36 OR t36 -> c36
+x37 XOR y37 -> p37
+x37 AND y37 -> g37
+p37 XOR c36 -> z37
+p37 AND c36 -> t37
+g37 OR t37 -> c37
+x38 XOR y38 -> p38
+x38 AND y38 -> g38
+p38 XOR c37 -> z38
+p38 AND c37 -> t38
+g38 OR t38 -> c38
+x39 XOR y39 -> p39
+x39 AND y39 -> g39
+p39 XOR c38 -> z39
+p39 AND c38 -> t39
+g39 OR t39 -> c39
+x40 XOR y40 -> p40
+x40 AND y40 -> g40
+p40 XOR c39 -> z40
+p40 AND c39 -> t40
+g40 OR t40 -> c40
+x41 XOR y41 -> p41
+x41 AND y41 -> g41
+p41 XOR c40 -> z41
+p41 AND c40 -> t41
+g41 OR t41 -> c41
+x42 XOR y42 -> p42
+x42 AND y42 -> g42
+p42 XOR c41 -> z42
+p42 AND c41 -> t42
+g42 OR t42 -> c42
+x43 XOR y43 -> p43
+x43 AND y43 -> g43
+p43 XOR c42 -> z43
+p43 AND c42 -> t43
+g43 OR t43 -> c43
+x44 XOR y44 -> p44
+x44 AND y44 -> g44
+p44 XOR c43 -> z44
+p44 AND c43 -> t44
+g44 OR t44 -> z45
