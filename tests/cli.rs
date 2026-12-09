@@ -167,6 +167,34 @@ fn checks_resource_declaration_placement() {
 }
 
 #[test]
+fn checks_trailing_commas_after_object_rest_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    for (source, invalid) in [
+        ("var target; ({ ...target, } = {});", true),
+        (
+            "const x = '😀';\r\nvar target; ({ ...target /* comment */\u{2028}, } = {});",
+            true,
+        ),
+        ("const x = {}; ({ ...x['target'], } = {});", true),
+        ("const x = {}; ({ ...x['target'] /* , */ } = {});", false),
+        ("const x = {...{},};", false),
+        ("var [...target] = [];", false),
+    ] {
+        let path = directory.path().join("case.js");
+        fs::write(&path, source).unwrap();
+        let output = shipment().arg("check").arg(&path).output().unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !invalid, "{source}: {diagnostic}");
+        if invalid {
+            assert!(
+                diagnostic.contains("rest property cannot have a trailing comma"),
+                "{source}: {diagnostic}"
+            );
+        }
+    }
+}
+
+#[test]
 fn emitted_project_is_documented_and_preserves_existing_directory() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("generated");
