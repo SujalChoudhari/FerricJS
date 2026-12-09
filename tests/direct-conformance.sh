@@ -49,6 +49,7 @@ for mode in specialized general; do
     compare values "$mode"
     compare completion "$mode"
     compare closures "$mode"
+    compare function-bindings "$mode"
     compare throw "$mode"
 done
 
