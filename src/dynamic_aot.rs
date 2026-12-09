@@ -7,8 +7,8 @@ use std::{
 };
 
 use boa_ast::{
-    Declaration, Expression, Spanned, Statement, StatementListItem,
-    declaration::{Binding, LexicalDeclaration},
+    Declaration, Expression, Script, Spanned, Statement, StatementListItem,
+    declaration::{Binding, LexicalDeclaration, VarDeclaration},
     expression::{
         Identifier,
         access::{PropertyAccess, PropertyAccessField},
@@ -23,6 +23,7 @@ use boa_ast::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
         FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
     },
+    operations::var_declared_names,
     property::PropertyName,
     scope::Scope,
     statement::{Block, Try},
@@ -137,24 +138,25 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let shared_bindings = items.iter().any(|item| {
         item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
     });
-    let lowered = lower_items(items, &interner, specialize, shared_bindings);
+    let lowered = lower_items(&script, &interner, specialize, shared_bindings);
     if shared_bindings {
         lowered
     } else {
         // Direct calls keep their specialized signatures. A function used as
         // a value requires the general calling convention and lexical slots.
         lowered.or_else(|original| {
-            lower_items(items, &interner, false, true).map_err(|_| original)
+            lower_items(&script, &interner, false, true).map_err(|_| original)
         })
     }
 }
 
 fn lower_items(
-    items: &[StatementListItem],
+    script: &Script,
     interner: &Interner,
     specialize: bool,
     shared_bindings: bool,
 ) -> Result<String> {
+    let items = script.statements().statements();
     let specialize = specialize && !shared_bindings;
     let mut compiler = Compiler::new(interner, specialize, shared_bindings);
     let intrinsics = compiler.intrinsics;
@@ -193,6 +195,9 @@ fn lower_items(
     };
     out.push_str("fn run() -> JsResult<Value> {\n");
     let mut locals = Locals::new();
+    if shared_bindings {
+        compiler.declare_var_scope(var_declared_names(script), items, &Locals::new(), &mut locals, &mut out)?;
+    }
     compiler.declare_shared_scope(items, &mut locals, &mut out)?;
     for item in items {
         if function(item).is_none() {
@@ -619,6 +624,43 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn declare_var_scope(
+        &self,
+        names: impl IntoIterator<Item = Sym>,
+        items: &[StatementListItem],
+        parameters: &Locals,
+        locals: &mut Locals,
+        out: &mut String,
+    ) -> Result<()> {
+        let functions: BTreeSet<_> = items.iter().filter_map(general_function)
+            .map(|(symbol, _, _, _)| symbol).collect();
+        for symbol in names.into_iter().collect::<BTreeSet<_>>() {
+            if parameters.contains_key(&symbol) || functions.contains(&symbol) {
+                continue;
+            }
+            if self.reserved(symbol) {
+                return Err("var binding shadows a native built-in".into());
+            }
+            locals.insert(symbol, true);
+            writeln!(out, "let v{} = runtime::Binding::new(Value::Undefined);", symbol.get())
+                .unwrap();
+        }
+        Ok(())
+    }
+
+    fn variable_statement(&self, declaration: &VarDeclaration, locals: &Locals, out: &mut String) -> Result<()> {
+        for variable in declaration.0.as_ref() {
+            let Binding::Identifier(name) = variable.binding() else {
+                return Err("destructured var declarations are outside the native subset".into());
+            };
+            if let Some(initializer) = variable.init() {
+                let value = self.expression(initializer, locals)?;
+                writeln!(out, "v{}.set({value}, true)?;", name.sym().get()).unwrap();
+            }
+        }
+        Ok(())
+    }
+
     fn item(
         &mut self,
         item: &StatementListItem,
@@ -774,6 +816,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<()> {
         match statement {
             Statement::Empty => {}
+            Statement::Var(declaration) if self.shared_bindings => {
+                self.variable_statement(declaration, locals, out)?;
+            }
             Statement::Expression(expr) => {
                 if self.specialize && let Expression::Assign(assign) = expr {
                     if assign.op() == AssignOp::Assign
@@ -863,6 +908,9 @@ impl<'a> Compiler<'a> {
                         }
                         ForLoopInitializer::Expression(expr) => {
                             writeln!(out, "let _ = {};", self.expression(expr, &scope)?).unwrap();
+                        }
+                        ForLoopInitializer::Var(declaration) if self.shared_bindings => {
+                            self.variable_statement(declaration, &scope, out)?;
                         }
                         ForLoopInitializer::Var(_) => {
                             return Err("var in for-loop is outside the native subset".into());
@@ -2851,6 +2899,8 @@ impl<'a> Compiler<'a> {
                     UnaryOp::Minus => format!("Value::Number(-({target}).number()?)"),
                     UnaryOp::Tilde => format!("Value::Number(runtime::bit_not(({target}).number()?))"),
                     UnaryOp::Not => format!("Value::Bool(!({target}).truthy())"),
+                    UnaryOp::TypeOf => format!("({target}).type_of()"),
+                    UnaryOp::Void => format!("{{ let _ = {target}; Value::Undefined }}"),
                     _ => return Err(unsupported()),
                 }
             }
@@ -3166,6 +3216,13 @@ impl<'a> Compiler<'a> {
         if asynchronous {
             expression.push_str("Ok(runtime::promise::spawn(async move {\n");
         }
+        compiler.declare_var_scope(
+            var_declared_names(body),
+            body.statements(),
+            &declared,
+            &mut scope,
+            &mut expression,
+        )?;
         compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
         expression.push_str("Ok(Value::Undefined)\n");
         if asynchronous {
