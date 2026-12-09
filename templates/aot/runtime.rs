@@ -4,13 +4,50 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    fmt,
     hash::{BuildHasher, Hash, Hasher},
     io::{self, Read},
     ops::Deref,
     rc::Rc,
 };
 
-pub type JsResult<T> = Result<T, String>;
+pub type JsResult<T> = Result<T, JsError>;
+
+pub enum JsError {
+    Thrown(Value),
+    Runtime(String),
+}
+
+impl From<String> for JsError {
+    fn from(message: String) -> Self {
+        Self::Runtime(message)
+    }
+}
+
+impl From<&str> for JsError {
+    fn from(message: &str) -> Self {
+        Self::Runtime(message.into())
+    }
+}
+
+impl fmt::Display for JsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Thrown(value) => match value.primitive_text() {
+                Ok(text) => formatter.write_str(&String::from_utf16_lossy(&text)),
+                Err(error) => error.fmt(formatter),
+            },
+            Self::Runtime(message) => formatter.write_str(message),
+        }
+    }
+}
+
+pub enum Completion {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
 
 #[derive(Clone, Default)]
 pub struct FxBuildHasher;
@@ -996,7 +1033,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             };
             Ok(first)
         }
-        _ => Err(format!("unsupported receiver or arguments for {key}")),
+        _ => Err(format!("unsupported receiver or arguments for {key}").into()),
     }
 }
 
@@ -1423,13 +1460,6 @@ pub fn log(value: Value) -> JsResult<Value> {
         println!("{}", String::from_utf16_lossy(&value.primitive_text()?));
     }
     Ok(Value::Undefined)
-}
-
-pub fn error_text(value: Value) -> String {
-    value
-        .primitive_text()
-        .map(|text| String::from_utf16_lossy(&text))
-        .unwrap_or_else(|reason| reason)
 }
 
 pub fn monotonic_millis() -> Value {

@@ -1,6 +1,6 @@
 use crate::aot_inference::{self, Fact, Facts, Intrinsics, Signatures, VecMode};
 
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, ops::ControlFlow};
 
 use boa_ast::{
     Declaration, Expression, Spanned, Statement, StatementListItem,
@@ -17,6 +17,8 @@ use boa_ast::{
     function::FunctionDeclaration,
     property::PropertyName,
     scope::Scope,
+    statement::{Block, Try},
+    visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, Sym};
 use boa_parser::{Parser, Source};
@@ -24,12 +26,27 @@ use boa_parser::{Parser, Source};
 type Result<T> = std::result::Result<T, String>;
 type Locals = HashMap<Sym, bool>;
 
+struct TryFinder;
+
+impl Visitor<'_> for TryFinder {
+    type BreakTy = ();
+
+    fn visit_try(&mut self, _: &Try) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+}
+
 pub fn lower(source: &str, specialize: bool) -> Result<String> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let items = script.statements().statements();
+    // A caught value can have any type, and unwinding can bypass inferred assignments.
+    let specialize = specialize
+        && !items
+            .iter()
+            .any(|item| item.visit_with(&mut TryFinder).is_break());
     let intrinsics = Intrinsics {
         length: interner.get("length"),
         number: interner.get("Number"),
@@ -67,6 +84,8 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
         returns_number: false,
         returns_number_opt: false,
         returns_boolean: false,
+        loop_depth: 0,
+        completion_boundary: None,
         specialize,
     };
     for item in items {
@@ -135,6 +154,8 @@ struct Compiler {
     returns_number: bool,
     returns_number_opt: bool,
     returns_boolean: bool,
+    loop_depth: usize,
+    completion_boundary: Option<usize>,
 }
 
 impl Compiler {
@@ -618,7 +639,7 @@ impl Compiler {
                     format!("({}).truthy()", self.expression(loop_.condition(), locals)?)
                 };
                 writeln!(out, "while {cond_code} {{").unwrap();
-                self.statement(loop_.body(), locals, in_function, out)?;
+                self.loop_body(loop_.body(), locals, in_function, out)?;
                 out.push_str("}\n");
             }
             Statement::ForLoop(loop_) => {
@@ -693,14 +714,17 @@ impl Compiler {
                 }
                 out.push_str("_for_first = false;\n");
                 writeln!(out, "if !({cond_code}) {{ break; }}").unwrap();
-                self.statement(loop_.body(), &scope, in_function, out)?;
+                self.loop_body(loop_.body(), &scope, in_function, out)?;
                 out.push_str("}\n}\n");
             }
             Statement::Break(brk) if brk.label().is_none() => {
-                out.push_str("break;\n");
+                out.push_str(&self.loop_transfer("Break", "break"));
             }
             Statement::Continue(cont) if cont.label().is_none() => {
-                out.push_str("continue;\n");
+                out.push_str(&self.loop_transfer("Continue", "continue"));
+            }
+            Statement::Try(try_) => {
+                self.try_statement(try_, locals, in_function, out)?;
             }
             Statement::Block(block) => {
                 out.push_str("{\n");
@@ -800,14 +824,124 @@ impl Compiler {
                     .map(|expr| self.expression(expr, locals))
                     .transpose()?
                     .unwrap_or_else(|| "Value::Undefined".into());
-                writeln!(out, "return Ok({value});").unwrap();
+                if self.completion_boundary.is_some() {
+                    writeln!(out, "return Ok(runtime::Completion::Return({value}));").unwrap();
+                } else {
+                    writeln!(out, "return Ok({value});").unwrap();
+                }
             }
             Statement::Throw(throw_) => {
                 let value = self.expression(throw_.target(), locals)?;
-                writeln!(out, "return Err(runtime::error_text({value}));").unwrap();
+                writeln!(out, "return Err(runtime::JsError::Thrown({value}));").unwrap();
             }
             _ => return Err("statement is outside the native subset".into()),
         }
+        Ok(())
+    }
+
+    fn loop_body(
+        &mut self,
+        body: &Statement,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        self.loop_depth += 1;
+        let result = self.statement(body, locals, in_function, out);
+        self.loop_depth -= 1;
+        result
+    }
+
+    fn loop_transfer(&self, transfer: &str, statement: &str) -> String {
+        if self.completion_boundary == Some(self.loop_depth) {
+            format!("return Ok(runtime::Completion::{transfer});\n")
+        } else {
+            format!("{statement};\n")
+        }
+    }
+
+    fn completion_block(
+        &mut self,
+        block: &Block,
+        locals: &Locals,
+        in_function: bool,
+        parameter: Option<&Binding>,
+        out: &mut String,
+    ) -> Result<()> {
+        out.push_str("(|| -> JsResult<runtime::Completion> {\n");
+        let mut scope = locals.clone();
+        if let Some(parameter) = parameter {
+            let Binding::Identifier(name) = parameter else {
+                return Err("destructured catch bindings are outside the native subset".into());
+            };
+            let symbol = name.sym();
+            if self.reserved(symbol) || self.functions.contains_key(&symbol) {
+                return Err("catch binding shadows a native function or built-in".into());
+            }
+            scope.insert(symbol, true);
+            writeln!(out, "let mut v{} = thrown;", symbol.get()).unwrap();
+        }
+        let boundary = self.completion_boundary.replace(self.loop_depth);
+        let result = self.statement_list(
+            block.statement_list().statements(),
+            &mut scope,
+            in_function,
+            out,
+        );
+        self.completion_boundary = boundary;
+        result?;
+        out.push_str("Ok(runtime::Completion::Normal)\n})()");
+        Ok(())
+    }
+
+    fn try_statement(
+        &mut self,
+        statement: &Try,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        out.push_str("{\nlet mut completion = ");
+        self.completion_block(statement.block(), locals, in_function, None, out)?;
+        out.push_str(";\n");
+        if let Some(catch) = statement.catch() {
+            out.push_str(
+                "if let Err(runtime::JsError::Thrown(thrown)) = completion {\ncompletion = ",
+            );
+            self.completion_block(catch.block(), locals, in_function, catch.parameter(), out)?;
+            out.push_str(";\n}\n");
+        }
+        if let Some(finally) = statement.finally() {
+            out.push_str("let cleanup = ");
+            self.completion_block(finally.block(), locals, in_function, None, out)?;
+            out.push_str(
+                ";\nif !matches!(cleanup, Ok(runtime::Completion::Normal)) { completion = cleanup; }\n",
+            );
+        }
+        out.push_str("match completion? {\nruntime::Completion::Normal => {},\n");
+        let return_code = if self.completion_boundary.is_some() {
+            "return Ok(runtime::Completion::Return(value))"
+        } else if in_function {
+            "return Ok(value)"
+        } else {
+            "unreachable!()"
+        };
+        writeln!(out, "runtime::Completion::Return(value) => {return_code},").unwrap();
+        if self.loop_depth == 0 {
+            out.push_str(
+                "runtime::Completion::Break | runtime::Completion::Continue => unreachable!(),\n",
+            );
+        } else {
+            for (transfer, statement) in [("Break", "break"), ("Continue", "continue")] {
+                let transfer_code = self.loop_transfer(transfer, statement);
+                writeln!(
+                    out,
+                    "runtime::Completion::{transfer} => {{ {transfer_code} }},"
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("}\n}\n");
         Ok(())
     }
 
