@@ -17,7 +17,10 @@ fn build_defaults_to_entry_stem_and_keeps_compatibility_flag() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Boa parse error"));
-    assert_eq!(fs::read_to_string(dir.path().join("demo")).unwrap(), "previous output");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("demo")).unwrap(),
+        "previous output"
+    );
 
     fs::remove_file(dir.path().join("demo")).unwrap();
     fs::create_dir(dir.path().join("demo")).unwrap();
@@ -117,6 +120,49 @@ fn parses_reference_fixtures() {
             .status()
             .unwrap()
             .success()
+    );
+}
+
+#[test]
+fn checks_resource_declaration_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, source, error) in [
+        (
+            "top.js",
+            "using resource = null;",
+            Some("top level of a script"),
+        ),
+        (
+            "switch.mjs",
+            "\nswitch (1) { case 1: await using resource = null; }",
+            Some("inside a switch clause"),
+        ),
+        ("block.js", "{ using resource = null; }", None),
+        ("module.mjs", "using resource = null;", None),
+    ] {
+        let path = directory.path().join(name);
+        fs::write(&path, source).unwrap();
+        let output = shipment().arg("check").arg(&path).output().unwrap();
+        if let Some(error) = error {
+            assert!(!output.status.success(), "{name}: {output:?}");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(diagnostic.contains("SyntaxError"), "{diagnostic}");
+            assert!(diagnostic.contains(error), "{diagnostic}");
+            assert!(diagnostic.contains("line "), "{diagnostic}");
+        } else {
+            assert!(output.status.success(), "{name}: {output:?}");
+        }
+    }
+
+    let entry = directory.path().join("entry.mjs");
+    fs::write(&entry, "import './switch.mjs';").unwrap();
+    let output = shipment().arg("check").arg(&entry).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("switch.mjs"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("inside a switch clause"),
+        "{diagnostic}"
     );
 }
 

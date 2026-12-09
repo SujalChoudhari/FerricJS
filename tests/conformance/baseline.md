@@ -37,3 +37,10 @@ variants, 21 failures, 11,840 skips, and zero timeouts or infrastructure
 errors. The core pass rate was **9.413%** and the AOT profile pass rate was
 **9.475%**. This run primarily measures the frontend. Most positive variants
 still require a conforming Test262 harness host.
+
+## Resource declaration early errors
+
+The `using` and `await using` syntax selection at the same pinned revision
+passed all 100 parse-negative variants. The remaining 40 variants require
+the Test262 harness, including 13 async variants. The CLI also checks
+resource declarations in imported source during module graph loading.
