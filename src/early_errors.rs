@@ -1,16 +1,17 @@
-// Additional resource-declaration early errors accepted by Boa 0.22.
+// Additional ECMAScript early errors accepted by Boa 0.22.
 use std::{ops::ControlFlow, path::Path};
 
 use boa_ast::{
-    Declaration, Position, Spanned, StatementListItem,
+    Declaration, Position, Punctuator, Spanned, StatementListItem,
     declaration::{Binding, LexicalDeclaration},
+    pattern::{ObjectPattern, ObjectPatternElement},
     scope::Scope,
     statement::Switch,
     visitor::{VisitWith, Visitor},
 };
 use boa_engine::{JsError, JsNativeError, JsResult};
 use boa_interner::Interner;
-use boa_parser::{Parser, Source};
+use boa_parser::{Lexer, Parser, Source, lexer::token::TokenKind};
 
 use crate::SourceType;
 
@@ -51,10 +52,66 @@ fn syntax(message: &str, position: Option<Position>) -> JsError {
     JsNativeError::syntax().with_message(text).into()
 }
 
-struct ResourceChecks;
+fn source_from(source: &str, position: Position) -> Option<&str> {
+    let mut line = 1;
+    let mut column = 1;
+    let mut characters = source.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        if line == position.line_number() && column == position.column_number() {
+            return Some(&source[offset..]);
+        }
+        match character {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                if character == '\r' {
+                    characters.next_if(|(_, next)| *next == '\n');
+                }
+                line += 1;
+                column = 1;
+            }
+            _ => column += 1,
+        }
+    }
+    None
+}
 
-impl Visitor<'_> for ResourceChecks {
+struct EarlyChecks<'s> {
+    source: &'s str,
+    interner: Interner,
+}
+
+impl Visitor<'_> for EarlyChecks<'_> {
     type BreakTy = JsError;
+
+    fn visit_object_pattern(&mut self, pattern: &ObjectPattern) -> ControlFlow<Self::BreakTy> {
+        let tail = match pattern.bindings().last() {
+            Some(ObjectPatternElement::RestProperty { ident }) => Some(ident.span().end()),
+            Some(ObjectPatternElement::AssignmentRestPropertyAccess { access }) => {
+                Some(access.span().end())
+            }
+            _ => None,
+        };
+        if let Some((end, source)) =
+            tail.and_then(|end| source_from(self.source, end).map(|source| (end, source)))
+        {
+            // Boa retains the target span but drops the trailing comma when it
+            // converts a cover object literal to an assignment pattern.
+            let mut lexer = Lexer::from(source.as_bytes());
+            while let Ok(Some(token)) = lexer.next(&mut self.interner) {
+                match token.kind() {
+                    TokenKind::LineTerminator
+                    | TokenKind::Punctuator(Punctuator::CloseBracket | Punctuator::CloseParen) => {}
+                    TokenKind::Punctuator(Punctuator::Comma) => {
+                        return ControlFlow::Break(syntax(
+                            "a rest property cannot have a trailing comma",
+                            Some(end),
+                        ));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        pattern.visit_with(self)
+    }
 
     fn visit_switch(&mut self, switch: &Switch) -> ControlFlow<Self::BreakTy> {
         for case in switch.cases() {
@@ -70,8 +127,7 @@ impl Visitor<'_> for ResourceChecks {
 }
 
 pub(crate) fn check(source: &str, path: &Path, source_type: SourceType) -> JsResult<()> {
-    // Both contextual resource-declaration keywords contain this literal.
-    if !source.contains("using") {
+    if !source.contains("using") && !source.contains("...") {
         return Ok(());
     }
     let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
@@ -79,7 +135,11 @@ pub(crate) fn check(source: &str, path: &Path, source_type: SourceType) -> JsRes
     let mut interner = Interner::default();
     let parse_error =
         |error: boa_parser::Error| JsNativeError::syntax().with_message(error.to_string());
-    let checks = match source_type {
+    let mut checks = EarlyChecks {
+        source,
+        interner: Interner::default(),
+    };
+    let result = match source_type {
         SourceType::Script => {
             let script = parser
                 .parse_script(&scope, &mut interner)
@@ -90,16 +150,16 @@ pub(crate) fn check(source: &str, path: &Path, source_type: SourceType) -> JsRes
                     position,
                 ));
             }
-            script.visit_with(&mut ResourceChecks)
+            script.visit_with(&mut checks)
         }
         SourceType::Module => {
             let module = parser
                 .parse_module(&scope, &mut interner)
                 .map_err(parse_error)?;
-            module.visit_with(&mut ResourceChecks)
+            module.visit_with(&mut checks)
         }
     };
-    match checks {
+    match result {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
