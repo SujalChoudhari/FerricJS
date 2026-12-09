@@ -114,3 +114,32 @@ gave the following counts.
 The newer async and module fixtures also produced identical output on
 FerricJS, Node, Bun, and Deno. Those fixtures exercise Promise ordering and
 cyclic modules independently of the performance battery.
+
+## Repeat run after prototypes and parameter initializers
+
+The compiler at `5b7ee13` used SHA-256
+`dd9f6ff1d7c66a4140bcd22c737f9073e6545b9b56ab5064dae312990b384a3a`.
+The same Ubuntu host and three samples per stress fixture were used.
+
+All four executors agreed on all 90 answers across the 45 workloads.
+All FerricJS workloads built directly without a Boa dependency. The
+[raw results](aoc/results_runtimes_5b7ee13.json) include every answer,
+timing sample, and compiler and runtime version. There were zero errors.
+
+| Runtime | AoC solver wins | AoC end-to-end wins | Algorithm solver wins | Algorithm end-to-end wins |
+| --- | ---: | ---: | ---: | ---: |
+| Node v24.21.0 | 6/15 | 11/15 | 28/30 | 30/30 |
+| Bun 1.4.5 | 6/15 | 10/15 | 28/30 | 30/30 |
+| Deno 2.9.6 | 4/15 | 11/15 | 30/30 | 30/30 |
+
+The separate language fixtures exercised function and var bindings, default
+and rest parameters, control flow, sparse arrays, ordinary prototypes, and
+Promise jobs. Their stdout matched across all four executors. The closure
+fixture matched on FerricJS, Node, and Deno. Running that file directly
+with Bun 1.4.5 exited with status 1 before executing the fixture because
+Bun diagnosed the assignment to `const fixed`. The other three executed
+the fixture and caught the `TypeError`.
+
+The workload battery measures correctness and timing for those workloads.
+The [pinned Test262 baseline](../tests/conformance/baseline.md) lists the
+remaining language coverage gaps.
