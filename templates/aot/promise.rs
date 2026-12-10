@@ -87,7 +87,7 @@ impl PromiseHandle {
                 match then {
                     Ok(then @ Value::Function(_)) => {
                         let target = self.clone();
-                        enqueue(move || call_executor(&target, then));
+                        enqueue(move || call_executor(&target, then, value));
                         return;
                     }
                     Err(error) => {
@@ -163,11 +163,11 @@ pub fn construct(executor: Value) -> JsResult<Value> {
         )));
     }
     let promise = PromiseHandle::default();
-    call_executor(&promise, executor);
+    call_executor(&promise, executor, Value::Undefined);
     Ok(Value::Promise(promise))
 }
 
-fn call_executor(promise: &PromiseHandle, executor: Value) {
+fn call_executor(promise: &PromiseHandle, executor: Value, receiver: Value) {
     let called = Rc::new(Cell::new(false));
     let resolve = {
         let called = called.clone();
@@ -191,7 +191,7 @@ fn call_executor(promise: &PromiseHandle, executor: Value) {
             Ok(Value::Undefined)
         })
     };
-    if let Err(error) = executor.call(&[resolve, reject])
+    if let Err(error) = executor.call_with_receiver(receiver, &[resolve, reject])
         && !called.replace(true)
     {
         promise.settle(Err(error));

@@ -94,7 +94,7 @@ impl Binding {
     }
 }
 
-type Callable = dyn Fn(&[Value]) -> JsResult<Value>;
+type Callable = dyn Fn(Value, &[Value]) -> JsResult<Value>;
 
 pub struct ErrorObject {
     name: &'static str,
@@ -116,12 +116,14 @@ pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     prototype: Option<ObjectHandle>,
+    boxed_primitive: Option<Value>,
 }
 
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
 
 thread_local! {
     static OBJECT_PROTOTYPE: ObjectHandle = Rc::default();
+    static GLOBAL_THIS: Value = Value::object();
 }
 
 impl ObjectStorage {
@@ -266,12 +268,20 @@ impl Value {
     }
 
     pub fn function(body: impl Fn(&[Value]) -> JsResult<Value> + 'static) -> Self {
+        Self::function_with_receiver(move |_, args| body(args))
+    }
+
+    pub fn function_with_receiver(body: impl Fn(Value, &[Value]) -> JsResult<Value> + 'static) -> Self {
         Self::Function(Rc::new(body))
     }
 
     pub fn call(self, args: &[Value]) -> JsResult<Value> {
+        self.call_with_receiver(Self::Undefined, args)
+    }
+
+    pub fn call_with_receiver(self, receiver: Self, args: &[Value]) -> JsResult<Value> {
         match self {
-            Self::Function(body) => body(args),
+            Self::Function(body) => body(receiver, args),
             _ => Err(JsError::Thrown(Self::error("TypeError", "value is not a function"))),
         }
     }
@@ -343,6 +353,8 @@ impl Value {
                 out.extend(buf.format(v).bytes().map(u16::from));
             }
             Self::Text(value) => out.extend_from_slice(value),
+            Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
+                object.borrow().boxed_primitive.as_ref().unwrap().primitive_text_into(out)?,
             _ => return Err("object-to-primitive conversion is outside the native subset".into()),
         }
         Ok(())
@@ -371,6 +383,8 @@ impl Value {
             Self::Null => 0.0,
             Self::Bool(value) => u8::from(*value).into(),
             Self::Text(value) => parse_number(&String::from_utf16_lossy(value)),
+            Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
+                object.borrow().boxed_primitive.as_ref().unwrap().number()?,
             _ => return Err("object-to-number conversion is outside the native subset".into()),
         })
     }
@@ -397,6 +411,24 @@ impl Value {
         } else {
             self
         }
+    }
+}
+
+pub fn global_this() -> Value {
+    GLOBAL_THIS.with(Clone::clone)
+}
+
+pub fn sloppy_receiver(value: Value) -> Value {
+    match value {
+        Value::Undefined | Value::Null => global_this(),
+        Value::Bool(_) | Value::Number(_) | Value::Text(_) => {
+            OBJECT_PROTOTYPE.with(|prototype| Value::Object(Rc::new(RefCell::new(ObjectStorage {
+                prototype: Some(prototype.clone()),
+                boxed_primitive: Some(value),
+                ..ObjectStorage::default()
+            }))))
+        }
+        _ => value,
     }
 }
 
@@ -899,6 +931,14 @@ fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     if let Some(value) = current.get(key) {
         return Some(value.clone());
     }
+    if let Some(Value::Text(text)) = &current.boxed_primitive {
+        if length_key(key) {
+            return Some(Value::Number(text.len() as f64));
+        }
+        if let Some(unit) = index(key).and_then(|index| text.get(index)) {
+            return Some(Value::text(&[*unit]));
+        }
+    }
     let mut prototype = current.prototype.clone();
     drop(current);
     while let Some(object) = prototype {
@@ -1024,6 +1064,29 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
     Ok(value)
 }
 
+pub enum MethodCall {
+    Property { receiver: Value, callee: Value },
+    Intrinsic { receiver: Value, name: &'static str },
+}
+
+impl MethodCall {
+    pub fn invoke(self, args: Vec<Value>) -> JsResult<Value> {
+        match self {
+            Self::Property { receiver, callee } => callee.call_with_receiver(receiver, &args),
+            Self::Intrinsic { receiver, name } => method(receiver, name, args),
+        }
+    }
+}
+
+pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCall> {
+    if matches!(receiver, Value::Array(_) | Value::Text(_) | Value::Promise(_)) {
+        Ok(MethodCall::Intrinsic { receiver, name })
+    } else {
+        let callee = get(&receiver, &Value::text_vec(name.encode_utf16().collect()))?;
+        Ok(MethodCall::Property { receiver, callee })
+    }
+}
+
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
     if let Value::Promise(promise) = target {
         let first = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1032,10 +1095,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             "catch" => Ok(promise.then(Value::Undefined, first)),
             _ => Err(JsError::Thrown(Value::error("TypeError", "unsupported Promise method"))),
         };
-    }
-    if matches!(key, "then" | "catch") && matches!(target, Value::Object(_) | Value::Namespace(_)) {
-        let name = Value::text_vec(key.encode_utf16().collect());
-        return get(&target, &name)?.call(&args);
     }
     match (target, key, args.as_slice()) {
         (Value::Array(values), "push", args) => Ok(values.push(args)),
