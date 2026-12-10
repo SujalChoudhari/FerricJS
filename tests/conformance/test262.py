@@ -289,6 +289,14 @@ def write_json(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def incomplete_profile(results):
+    return Counter(
+        result.status for result in results
+        if result.status != "passed"
+        and (result.status != "skipped" or not outside_profile(result.case))
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help=f"clean Test262 checkout at {REVISION}")
@@ -297,6 +305,8 @@ def main():
                         help="glob relative to Test262 test/, repeatable")
     parser.add_argument("--native-harness", action="store_true",
                         help="build non-raw cases with the pinned Test262 harness")
+    parser.add_argument("--require-complete-profile", action="store_true",
+                        help="fail if any in-profile variant does not pass")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--build-timeout", type=float, default=120)
     parser.add_argument("--run-timeout", type=float, default=10)
@@ -306,6 +316,8 @@ def main():
     args = parser.parse_args()
     if min(args.jobs, args.build_timeout, args.run_timeout) <= 0:
         parser.error("jobs and timeouts must be positive")
+    if args.require_complete_profile and (args.match or not args.native_harness):
+        parser.error("--require-complete-profile requires --native-harness and the full selection")
     baseline = None
     if args.baseline:
         if args.json and args.baseline.resolve() == args.json.resolve():
@@ -348,6 +360,8 @@ def main():
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
               "execution_path": DIRECT, "native_harness": args.native_harness, "summary": summary}
+    if args.require_complete_profile:
+        report["completion_gate"] = dict(incomplete_profile(results))
     if args.json:
         write_json(args.json, dict(report, results=[asdict(result) for result in results]))
     print(json.dumps(dict(report, summary={key: value for key, value in summary.items()
@@ -362,6 +376,8 @@ def main():
             print(f"REGRESSION {path} ({variant})")
         if regressions:
             return 1
+    if report.get("completion_gate"):
+        return 1
     return int(bool(summary["counts"]["infrastructure_error"] or summary["counts"]["timeout"]))
 
 

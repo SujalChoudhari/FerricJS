@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test262 import Case, cases_for, run_case, summarize
+from test262 import Case, Result, cases_for, incomplete_profile, run_case, summarize
 
 
 class Test262RunnerTests(unittest.TestCase):
@@ -152,6 +152,14 @@ class Test262RunnerTests(unittest.TestCase):
                 result = run_case(case, root, args, {})
             self.assertEqual(result.status, "passed")
             self.assertFalse(result.executed)
+
+    def test_completion_gate_accepts_only_documented_skips(self):
+        core = Case("language/test.js", "strict", (), (), False, None, None)
+        deferred = Case("language/eval-code/test.js", "strict", (), (), False, None, None)
+        self.assertEqual(incomplete_profile([Result(core, "passed"), Result(deferred, "skipped")]), {})
+        for status in ("skipped", "unsupported", "failed", "timeout", "infrastructure_error"):
+            with self.subTest(status=status):
+                self.assertEqual(incomplete_profile([Result(core, status)]), {status: 1})
 
     def test_blocked_cases_stay_visible(self):
         metadata = "/*---\nflags: [module, async]\nincludes: [compareArray.js]\n---*/"

@@ -96,3 +96,13 @@ dependency. The deployment check runs the generated binary offline on clean
 Ubuntu 24.04 without Node, Rust, Cargo, or the JavaScript source.
 
 The recorded full inventory is in [baseline.md](baseline.md).
+
+The release completion gate uses the full pinned selection with the native
+harness. It fails for unexpected failures, unsupported variants, timeouts,
+infrastructure errors, or skips without a documented profile exclusion.
+Use the JSON report to track cases that block the gate.
+
+```sh
+python3 tests/conformance/test262.py /tmp/ferricjs-test262 \
+  --native-harness --require-complete-profile --json /tmp/ferricjs-release-conformance.json
+```
