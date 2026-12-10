@@ -18,60 +18,70 @@ pub struct Module {
     pub dependencies: &'static [usize],
 }
 
+#[derive(Default)]
+struct Record {
+    discovery: Option<usize>,
+    ancestor: usize,
+    cycle_root: Option<usize>,
+    async_order: Option<usize>,
+    pending: usize,
+    parents: Vec<usize>,
+    result: Option<JsResult<()>>,
+}
+
 struct State {
     modules: &'static [Module],
+    records: Vec<Record>,
     bindings: Bindings,
     globals: Bindings,
-    parents: Vec<Vec<usize>>,
-    pending: Vec<usize>,
-    active: Vec<bool>,
-    results: Vec<Option<JsResult<()>>>,
+    next_async_order: usize,
+}
+
+struct Traversal {
+    stack: Vec<usize>,
+    next_index: usize,
 }
 
 impl State {
     fn new(modules: &'static [Module], bindings: Bindings, globals: Bindings) -> Self {
-        let mut parents = vec![Vec::new(); modules.len()];
-        for (index, module) in modules.iter().enumerate() {
-            for &dependency in module.dependencies {
-                parents[dependency].push(index);
-            }
-        }
         Self {
             modules,
+            records: (0..modules.len()).map(|_| Record::default()).collect(),
             bindings,
             globals,
-            parents,
-            pending: modules
-                .iter()
-                .map(|module| module.dependencies.len())
-                .collect(),
-            active: vec![false; modules.len()],
-            results: vec![None; modules.len()],
+            next_async_order: 0,
         }
     }
 
     fn reject(&mut self, index: usize, error: JsError) {
         let mut pending = vec![index];
         while let Some(module) = pending.pop() {
-            if self.results[module].is_none() {
-                self.results[module] = Some(Err(error.clone()));
-                pending.extend(&self.parents[module]);
+            let record = &mut self.records[module];
+            if record.result.is_none() {
+                record.result = Some(Err(error.clone()));
+                pending.extend(&record.parents);
             }
         }
     }
 
-    fn finish(&mut self, index: usize, outcome: JsResult<()>, ready: &mut BTreeSet<usize>) {
-        match outcome {
-            Err(error) => self.reject(index, error),
-            Ok(()) => {
-                self.results[index] = Some(Ok(()));
-                for &parent in &self.parents[index] {
-                    if self.results[parent].is_none() {
-                        self.pending[parent] -= 1;
-                        if self.active[parent] && self.pending[parent] == 0 {
-                            ready.insert(parent);
-                        }
-                    }
+    fn finish(
+        &mut self,
+        index: usize,
+        outcome: JsResult<()>,
+        ready: &mut BTreeSet<(usize, usize)>,
+    ) {
+        if let Err(error) = outcome {
+            self.reject(index, error);
+            return;
+        }
+        self.records[index].result = Some(Ok(()));
+        for parent_index in 0..self.records[index].parents.len() {
+            let parent = self.records[index].parents[parent_index];
+            let record = &mut self.records[parent];
+            if record.result.is_none() {
+                record.pending -= 1;
+                if record.pending == 0 {
+                    ready.insert((record.async_order.expect("async parent order"), parent));
                 }
             }
         }
@@ -99,9 +109,10 @@ fn start(state: &Rc<RefCell<State>>, index: usize) -> Option<JsResult<()>> {
                 state
                     .borrow_mut()
                     .finish(index, outcome.map(|_| ()), &mut ready);
-                // Ready ancestors run in DFS evaluation order in this job.
-                while let Some(index) = ready.pop_first() {
-                    let waiting = state.borrow().results[index].is_none();
+                // Synchronous ancestors made ready by this job run in the
+                // same job, ordered by the time their async evaluation began.
+                while let Some((_, index)) = ready.pop_first() {
+                    let waiting = state.borrow().records[index].result.is_none();
                     if waiting && let Some(result) = start(&state, index) {
                         state.borrow_mut().finish(index, result, &mut ready);
                     }
@@ -112,32 +123,96 @@ fn start(state: &Rc<RefCell<State>>, index: usize) -> Option<JsResult<()>> {
     }
 }
 
-pub fn evaluate(modules: &'static [Module], bindings: Bindings, globals: Bindings) -> JsResult<()> {
-    let state = Rc::new(RefCell::new(State::new(modules, bindings, globals)));
-    for index in 0..modules.len() {
-        let pending = {
-            let mut state = state.borrow_mut();
-            state.active[index] = true;
-            state.pending[index]
-        };
-        if pending == 0
-            && let Some(result) = start(&state, index)
-        {
-            if let Err(error) = result {
-                promise::drain_jobs();
-                return Err(error);
+// Linkage is already known, but evaluation computes cycle roots as it
+// traverses from the requested entry. Async edges into a finished traversal
+// point at its cycle root, while edges within the traversal target the member.
+fn visit(state: &Rc<RefCell<State>>, index: usize, walk: &mut Traversal) -> JsResult<()> {
+    let (dependencies, discovery) = {
+        let mut state = state.borrow_mut();
+        let record = &mut state.records[index];
+        if record.discovery.is_some() {
+            let root = record.cycle_root.unwrap_or(index);
+            if let Some(result) = &state.records[root].result {
+                return result.clone();
             }
-            state
-                .borrow_mut()
-                .finish(index, Ok(()), &mut BTreeSet::new());
+            return Ok(());
+        }
+        let discovery = walk.next_index;
+        walk.next_index += 1;
+        record.discovery = Some(discovery);
+        record.ancestor = discovery;
+        walk.stack.push(index);
+        (state.modules[index].dependencies, discovery)
+    };
+
+    for &dependency in dependencies {
+        visit(state, dependency, walk)?;
+        let mut state = state.borrow_mut();
+        let dependency = match state.records[dependency].cycle_root {
+            Some(root) => root,
+            None => {
+                let ancestor = state.records[dependency].ancestor;
+                state.records[index].ancestor = state.records[index].ancestor.min(ancestor);
+                dependency
+            }
+        };
+        let record = &mut state.records[dependency];
+        if record.result.is_none() && record.async_order.is_some() {
+            record.parents.push(index);
+            state.records[index].pending += 1;
         }
     }
+
+    let pending = {
+        let mut state = state.borrow_mut();
+        let pending = state.records[index].pending;
+        if pending > 0 || matches!(state.modules[index].body, Body::Async(_)) {
+            state.records[index].async_order = Some(state.next_async_order);
+            state.next_async_order += 1;
+        }
+        pending
+    };
+    if pending == 0
+        && let Some(result) = start(state, index)
+    {
+        result?;
+        state.borrow_mut().records[index].result = Some(Ok(()));
+    }
+
+    let mut state = state.borrow_mut();
+    if state.records[index].ancestor == discovery {
+        while let Some(member) = walk.stack.pop() {
+            state.records[member].cycle_root = Some(index);
+            if member == index {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn evaluate(
+    modules: &'static [Module],
+    entry: usize,
+    bindings: Bindings,
+    globals: Bindings,
+) -> JsResult<()> {
+    let state = Rc::new(RefCell::new(State::new(modules, bindings, globals)));
+    let mut walk = Traversal {
+        stack: Vec::new(),
+        next_index: 0,
+    };
+    if let Err(error) = visit(&state, entry, &mut walk) {
+        for index in walk.stack {
+            state.borrow_mut().records[index].result = Some(Err(error.clone()));
+        }
+        promise::drain_jobs();
+        return Err(error);
+    }
     promise::drain_jobs();
-    state
-        .borrow_mut()
-        .results
-        .last_mut()
-        .and_then(Option::take)
+    state.borrow().records[entry]
+        .result
+        .clone()
         .unwrap_or_else(|| {
             Err("top-level await remained pending after the native job queue drained".into())
         })

@@ -286,85 +286,6 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
     order.push(index);
 }
 
-/// The graph is fixed at build time, so the DFS cycle roots and pending
-/// asynchronous dependency edges can be computed before emitting Rust.
-struct AsyncOrder {
-    order: Vec<usize>,
-    dependencies: Vec<Vec<usize>>,
-    discovery: Vec<Option<usize>>,
-    ancestor: Vec<usize>,
-    cycle_root: Vec<Option<usize>>,
-    asynchronous: Vec<bool>,
-    stack: Vec<usize>,
-    next: usize,
-}
-
-impl AsyncOrder {
-    fn new(plans: &[Plan], entry: usize) -> Self {
-        let count = plans.len();
-        let mut graph = Self {
-            order: Vec::new(),
-            dependencies: vec![Vec::new(); count],
-            discovery: vec![None; count],
-            ancestor: vec![0; count],
-            cycle_root: vec![None; count],
-            asynchronous: vec![false; count],
-            stack: Vec::new(),
-            next: 0,
-        };
-        graph.visit(plans, entry);
-        graph
-    }
-
-    fn visit(&mut self, plans: &[Plan], module: usize) {
-        if self.discovery[module].is_some() {
-            return;
-        }
-        let index = self.next;
-        self.next += 1;
-        self.discovery[module] = Some(index);
-        self.ancestor[module] = index;
-        self.stack.push(module);
-        for &dependency in &plans[module].dependencies {
-            self.visit(plans, dependency);
-            let dependency = if let Some(root) = self.cycle_root[dependency] {
-                root
-            } else {
-                self.ancestor[module] = self.ancestor[module].min(self.ancestor[dependency]);
-                dependency
-            };
-            if self.asynchronous[dependency] {
-                self.dependencies[module].push(dependency);
-            }
-        }
-        self.asynchronous[module] = plans[module].has_await || !self.dependencies[module].is_empty();
-        self.order.push(module);
-        if self.ancestor[module] == index {
-            while let Some(member) = self.stack.pop() {
-                self.cycle_root[member] = Some(module);
-                if member == module {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn emit(&self, plans: &[Plan], output: &mut String) {
-        let positions: HashMap<_, _> = self.order.iter().copied().enumerate()
-            .map(|(position, module)| (module, position)).collect();
-        output.push_str("runtime::modules::evaluate(&[\n");
-        for &module in &self.order {
-            let body = if plans[module].has_await { "Async" } else { "Sync" };
-            let dependencies: Vec<_> = self.dependencies[module].iter()
-                .map(|dependency| positions[dependency]).collect();
-            writeln!(output,
-                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{module}), dependencies: &{dependencies:?} }},"
-            ).unwrap();
-        }
-        output.push_str("], bindings.into(), globals.into())?;\n");
-    }
-}
-
 pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
@@ -467,7 +388,15 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
         writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
     }
     if order.iter().any(|&index| plans[index].has_await) {
-        AsyncOrder::new(&plans, entry_index).emit(&plans, &mut output);
+        output.push_str("runtime::modules::evaluate(&[\n");
+        for (index, module) in plans.iter().enumerate() {
+            let body = if module.has_await { "Async" } else { "Sync" };
+            writeln!(output,
+                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{index}), dependencies: &{:?} }},",
+                module.dependencies,
+            ).unwrap();
+        }
+        writeln!(output, "], {entry_index}, bindings.into(), globals.into())?;").unwrap();
     } else {
         for index in order {
             writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
