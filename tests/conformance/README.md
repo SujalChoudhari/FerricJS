@@ -22,7 +22,7 @@ revision and refuses modified tests and harness files.
   /tmp/ferricjs-test262 --jobs 8 --json /tmp/ferricjs-test262-report.json
 ```
 
-To execute positive Script cases with the pinned Test262 assertion harness,
+To execute Script cases with the pinned Test262 assertion harness,
 enable `--native-harness` and select a focused group. This adds a native
 build per supported variant, so a full enabled run takes substantially longer
 than the frontend inventory.
@@ -36,9 +36,10 @@ python3 tests/conformance/test262.py /tmp/ferricjs-test262 --native-harness \
 The compiler loads `assert.js`, `sta.js`, the async completion helper when
 required, and metadata includes as separate scripts in the same native
 realm as the test. Each variant starts a fresh process and retains its own
-strict or sloppy Script goal. The runner checks the async completion signal.
-Module harness execution, typed runtime-negative matching, and the remaining
-`$262` host APIs are still pending.
+strict or sloppy Script goal. The runner checks the async completion signal. Runtime-negative Script cases
+must exit with an uncaught JavaScript exception whose constructor name
+matches the metadata. Module harness execution and the remaining `$262`
+host APIs are still pending.
 
 ## What the report measures
 
@@ -55,7 +56,7 @@ Module harness execution, typed runtime-negative matching, and the remaining
   `PATH`. It distinguishes unsupported lowering, unexpected parse or runtime
   results, timeouts, and failures of the build infrastructure.
 - The default inventory reports cases needing harness evaluation as
-  **unsupported**. Native harness mode attempts positive Script variants
+  **unsupported**. Native harness mode attempts Script variants
   and reports unsupported lowering separately. Their metadata is retained
   in the detailed result. All test execution uses generated native binaries.
 - Broader lexical semantics, asynchronous ES module evaluation, and general

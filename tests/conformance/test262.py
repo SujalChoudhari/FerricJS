@@ -23,6 +23,7 @@ TREES = ("language", "built-ins", "annexB", "intl402", "staging", "harness")
 COUNTS = ("passed", "unsupported", "failed", "skipped", "timeout", "infrastructure_error")
 DIRECT = "direct Rust compilation"
 FRONTMATTER = re.compile(r"/\*---\s*(.*?)\s*---\*/", re.DOTALL)
+UNCAUGHT_CONSTRUCTOR = "FerricJS:UncaughtConstructor:"
 ERROR_TYPE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*Error)(?::|$)")
 
 
@@ -197,6 +198,11 @@ def build_case(case, source_path, args, env):
             run = invoke([output], cwd=cwd, timeout=args.run_timeout, env=run_env)
         except subprocess.TimeoutExpired:
             return Result(case, "timeout", "run timeout", executed=True)
+        if case.phase == "runtime":
+            expected = UNCAUGHT_CONSTRUCTOR + json.dumps(case.error_type)
+            if run.returncode == 1 and run.stderr.splitlines()[:1] == [expected]:
+                return Result(case, "passed", "expected runtime exception", executed=True)
+            return Result(case, "failed", "unexpected runtime outcome", run.stderr.strip()[-1500:], True)
         if run.returncode:
             return Result(case, "failed", "unexpected process failure", run.stderr.strip()[-1500:], True)
         if case.async_test:
@@ -213,10 +219,10 @@ def run_case(case, root, args, env):
     if exclusion:
         return Result(case, "skipped", exclusion)
     if case.phase not in {"parse", "resolution"}:
-        if case.phase is not None:
-            return Result(case, "unsupported", f"native {case.phase} error type reporting")
         has_native_harness = (case.variant in {"strict", "sloppy"}
                               and getattr(args, "native_harness", False))
+        if case.phase == "runtime" and not has_native_harness:
+            return Result(case, "unsupported", "native runtime error type reporting")
         if not has_native_harness and case.variant not in {"raw", "raw-module"}:
             reason = ("Test262 async harness and job completion" if case.async_test
                       else "Test262 realm and harness evaluation")
@@ -255,6 +261,9 @@ def summarize(results):
         ),
         "passed_resolution_negatives": sum(
             result.status == "passed" and result.case.phase == "resolution" for result in results
+        ),
+        "passed_runtime_negatives": sum(
+            result.status == "passed" and result.case.phase == "runtime" for result in results
         ),
         "executed_binaries": sum(result.executed for result in results),
         "passed_binaries": sum(result.status == "passed" and result.executed for result in results),

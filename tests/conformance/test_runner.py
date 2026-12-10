@@ -99,6 +99,34 @@ class Test262RunnerTests(unittest.TestCase):
             with patch("test262.invoke", side_effect=invoke):
                 self.assertEqual(run_case(case, root, args, {}).status, "passed")
 
+    def test_runtime_negative_requires_typed_uncaught_exception(self):
+        case = Case("language/test.js", "strict", (), (), False, "runtime", "TypeError")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "language").mkdir()
+            (root / "language/test.js").write_text("throw 'TypeError';", encoding="utf-8")
+            args = SimpleNamespace(shipment="shipment", build_timeout=1, run_timeout=1,
+                                   native_harness=True, harness=root / "harness")
+            for code, stderr, status in [
+                (1, 'FerricJS:UncaughtConstructor:"TypeError"\n', "passed"),
+                (1, 'FerricJS:UncaughtConstructor:"ReferenceError"\n', "failed"),
+                (1, "TypeError\n", "failed"),
+                (1, 'FerricJS:UncaughtConstructor:null\nFerricJS:UncaughtConstructor:"TypeError"\n',
+                 "failed"),
+                (0, "", "failed"),
+            ]:
+                with self.subTest(code=code, stderr=stderr):
+                    def invoke(argv, **options):
+                        if len(argv) == 1:
+                            return subprocess.CompletedProcess(argv, code, "", stderr)
+                        argv[4].touch()
+                        return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
+
+                    with patch("test262.invoke", side_effect=invoke):
+                        result = run_case(case, root, args, {})
+                    self.assertEqual(result.status, status)
+                    self.assertTrue(result.executed)
+
     def test_module_resolution_stages_source_and_fixtures(self):
         args = SimpleNamespace(shipment="shipment", build_timeout=1)
         case = Case("language/entry.js", "module", (), (), False, "resolution", "SyntaxError")

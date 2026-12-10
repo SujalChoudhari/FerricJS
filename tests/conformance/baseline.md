@@ -79,3 +79,9 @@ all in the array map selection. The failures include array named
 properties, calls through unimplemented array methods, and object
 coercion. The selection passed the regression gate against its first
 native harness run.
+
+With typed runtime exception checking enabled, the Script selection for
+`let` and `const` use before initialization and line-terminator comments
+passed all 24 native executions. That includes 22 expected runtime
+exceptions (eight `ReferenceError` and 14 `Test262Error`) and two regular
+execution variants.
