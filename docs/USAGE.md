@@ -55,9 +55,14 @@ bindings before initialization throws a catchable ReferenceError. Closures share
 use the general native lowering. Simple identifier parameters support default
 expressions and rest arrays. Defaults are evaluated left to right when their
 arguments are missing or `undefined`. Named function expressions, block-level
-function declarations, destructured parameters, and dynamic receivers remain
-outside this subset. Explicit throws preserve their JavaScript values across
-calls and can be handled by native `try`, `catch`, and `finally`.
+function declarations and destructured parameters remain outside this subset.
+A call such as `object.method()` passes the object as `this`, including for
+computed names and inherited methods. Arrows capture the enclosing `this`.
+A bare strict call receives `undefined`. A bare sloppy call receives the
+same native global object as `globalThis`. The global object and boxed
+primitive prototypes currently expose a subset of standard properties.
+Explicit throws preserve their JavaScript values across calls and can be
+handled by native `try`, `catch`, and `finally`.
 
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and

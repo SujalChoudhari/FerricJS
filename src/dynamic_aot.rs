@@ -10,7 +10,7 @@ use boa_ast::{
     Declaration, Expression, Script, Spanned, Statement, StatementListItem,
     declaration::{Binding, LexicalDeclaration, VarDeclaration},
     expression::{
-        Identifier,
+        Identifier, This,
         access::{PropertyAccess, PropertyAccessField},
         literal::{LiteralKind, PropertyDefinition},
         operator::{
@@ -50,6 +50,8 @@ pub fn lower_module_body(
     bindings: &[(Sym, usize, bool)],
 ) -> Result<(String, String)> {
     let mut compiler = Compiler::new(interner, false, true);
+    compiler.strict = true;
+    compiler.receiver = "Value::Undefined";
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {
@@ -64,7 +66,7 @@ pub fn lower_module_body(
         match item {
             ModuleStatement::Item(item) => {
                 if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
-                    let value = compiler.closure(parameters, body, &locals, asynchronous)?;
+                    let value = compiler.closure(parameters, body, &locals, asynchronous, false)?;
                     writeln!(initialize, "v{}.initialize({value});", symbol.get()).unwrap();
                 } else {
                     compiler.item(item, &mut locals, false, &mut evaluate)?;
@@ -117,10 +119,15 @@ impl Visitor<'_> for ClosureFinder {
 }
 
 #[derive(Default)]
-struct ReferencedNames(BTreeSet<Sym>);
+struct ReferencedNames(BTreeSet<Sym>, bool);
 
 impl Visitor<'_> for ReferencedNames {
     type BreakTy = std::convert::Infallible;
+
+    fn visit_this(&mut self, _: &This) -> ControlFlow<Self::BreakTy> {
+        self.1 = true;
+        ControlFlow::Continue(())
+    }
 
     fn visit_identifier(&mut self, name: &Identifier) -> ControlFlow<Self::BreakTy> {
         self.0.insert(name.sym());
@@ -159,6 +166,7 @@ fn lower_items(
     let items = script.statements().statements();
     let specialize = specialize && !shared_bindings;
     let mut compiler = Compiler::new(interner, specialize, shared_bindings);
+    compiler.strict = script.strict();
     let intrinsics = compiler.intrinsics;
     if !shared_bindings {
         for item in items {
@@ -250,6 +258,8 @@ struct Compiler<'a> {
     completion_boundary: Option<usize>,
     shared_bindings: bool,
     asynchronous: bool,
+    strict: bool,
+    receiver: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +317,8 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             shared_bindings,
             asynchronous: false,
+            strict: false,
+            receiver: "runtime::global_this()",
             specialize,
         }
     }
@@ -630,7 +642,7 @@ impl<'a> Compiler<'a> {
         }
         locals.extend(declarations);
         for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
-            let value = self.closure(parameters, body, locals, asynchronous)?;
+            let value = self.closure(parameters, body, locals, asynchronous, false)?;
             writeln!(out, "v{}.initialize({value});", symbol.get()).unwrap();
         }
         Ok(())
@@ -2467,21 +2479,23 @@ impl<'a> Compiler<'a> {
                         Some("undefined") => "Value::Undefined".into(),
                         Some("Infinity") => number(f64::INFINITY),
                         Some("NaN") => number(f64::NAN),
+                        Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
             }
+            Expression::This(_) if self.shared_bindings => self.receiver.into(),
             Expression::ArrowFunction(function) => {
-                self.closure(function.parameters(), function.body(), locals, false)?
+                self.closure(function.parameters(), function.body(), locals, false, true)?
             }
             Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, false)?
+                self.closure(function.parameters(), function.body(), locals, false, false)?
             }
             Expression::AsyncArrowFunction(function) => {
-                self.closure(function.parameters(), function.body(), locals, true)?
+                self.closure(function.parameters(), function.body(), locals, true, true)?
             }
             Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, true)?
+                self.closure(function.parameters(), function.body(), locals, true, false)?
             }
             Expression::Await(await_) if self.asynchronous => {
                 let operand = self.expression(await_.target(), locals)?;
@@ -3037,6 +3051,7 @@ impl<'a> Compiler<'a> {
                     && let Expression::PropertyAccess(PropertyAccess::Simple(property)) =
                         call.function()
                     && let PropertyAccessField::Const(name) = property.field()
+                    && self.facts.expression(property.target()) == Fact::String
                 {
                     if Some(name.sym()) == self.intrinsics.trim && call.args().is_empty() {
                         let receiver = self.value_ref_expression(property.target(), locals)?;
@@ -3089,8 +3104,15 @@ impl<'a> Compiler<'a> {
                     Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
                         let PropertyAccessField::Const(name) = property.field() else {
                             if self.shared_bindings {
-                                let target = self.expression(call.function(), locals)?;
-                                return Ok(format!("({target}).call(&[{}])?", args.join(", ")));
+                                let PropertyAccessField::Expr(key) = property.field() else {
+                                    unreachable!();
+                                };
+                                let receiver = self.expression(property.target(), locals)?;
+                                let key = self.expression(key, locals)?;
+                                return Ok(format!(
+                                    "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                    args.join(", "),
+                                ));
                             }
                             return Err(unsupported());
                         };
@@ -3193,12 +3215,16 @@ impl<'a> Compiler<'a> {
                         ) {
                             let receiver = self.expression(property.target(), locals)?;
                             format!(
-                                "runtime::method({receiver}, {method:?}, vec![{}])?",
+                                "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
                         } else if self.shared_bindings {
-                            let target = self.expression(call.function(), locals)?;
-                            format!("({target}).call(&[{}])?", args.join(", "))
+                            let receiver = self.expression(property.target(), locals)?;
+                            let key = self.text(name.sym());
+                            format!(
+                                "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                args.join(", "),
+                            )
                         } else {
                             return Err(at(expr, "method is outside the native subset"));
                         }
@@ -3249,6 +3275,7 @@ impl<'a> Compiler<'a> {
         body: &FunctionBody,
         captures: &Locals,
         asynchronous: bool,
+        arrow: bool,
     ) -> Result<String> {
         let mut compiler = Self {
             interner: self.interner,
@@ -3267,6 +3294,8 @@ impl<'a> Compiler<'a> {
             specialize: false,
             shared_bindings: true,
             asynchronous,
+            strict: self.strict || body.strict(),
+            receiver: "js_this.clone()",
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");
@@ -3284,7 +3313,20 @@ impl<'a> Compiler<'a> {
         for id in &captured {
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
-        expression.push_str("Value::function(move |args| {\n");
+        if arrow && names.1 {
+            writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
+        }
+        expression.push_str("Value::function_with_receiver(move |receiver, args| {\n");
+        if names.1 {
+            let receiver = if arrow {
+                "lexical_this.clone()"
+            } else if compiler.strict {
+                "receiver"
+            } else {
+                "runtime::sloppy_receiver(receiver)"
+            };
+            writeln!(expression, "let js_this = {receiver};").unwrap();
+        }
         if asynchronous {
             for id in &captured {
                 writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
