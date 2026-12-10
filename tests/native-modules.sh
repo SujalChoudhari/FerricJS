@@ -28,6 +28,9 @@ node "$scratch/source/async/entry.mjs" > "$scratch/async.expected"
     grep -F '(direct Rust compilation)'
 "$shipment" build "$scratch/source/async/reject.mjs" -o "$scratch/reject" |
     grep -F '(direct Rust compilation)'
+node "$scratch/source/dynamic/entry.mjs" > "$scratch/dynamic.expected"
+"$shipment" build "$scratch/source/dynamic/entry.mjs" -o "$scratch/dynamic" |
+    grep -F '(direct Rust compilation)'
 rm -r "$scratch/source" "$scratch/project"
 docker run --rm --network none \
     --mount "type=bind,source=$scratch/program,target=/native,readonly" \
@@ -45,6 +48,11 @@ docker run --rm --network none \
 [[ "$status" == 1 ]]
 printf 'rejecting\n' | cmp - "$scratch/reject.out"
 printf 'module rejected\n' | cmp - "$scratch/reject.err"
+
+docker run --rm --network none \
+    --mount "type=bind,source=$scratch/dynamic,target=/native,readonly" \
+    ubuntu:24.04 /native > "$scratch/dynamic.actual"
+cmp "$scratch/dynamic.expected" "$scratch/dynamic.actual"
 
 cat > "$scratch/harness.js" <<'JS'
 var counter = 1;

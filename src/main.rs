@@ -103,7 +103,7 @@ fn run(command: Command) -> Result<()> {
             if source_type == SourceType::Module {
                 let config = native_config::Config::load(&input)?;
                 let entry = input.canonicalize()?;
-                let modules = collect_modules(&input, &entry, &source, &config)?;
+                let modules = collect_modules(&input, &entry, &source, &config, false)?;
                 if !config.is_empty() {
                     let workspace = tempfile::tempdir()?;
                     write_project(
@@ -213,7 +213,7 @@ fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
-        let modules = collect_modules(input, &path, &source, &config)?;
+        let modules = collect_modules(input, &path, &source, &config, !embedded)?;
         (path, modules, config)
     } else {
         (
@@ -259,8 +259,9 @@ fn collect_modules(
     entry: &Path,
     source: &str,
     config: &native_config::Config,
+    include_dynamic: bool,
 ) -> Result<Vec<(PathBuf, String)>> {
-    packaging::collect(entry, source.to_owned(), config)
+    packaging::collect(entry, source.to_owned(), config, include_dynamic)
         .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
 }
 

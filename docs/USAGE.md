@@ -30,7 +30,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for dynamic import, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for runtime source loading, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -83,8 +83,15 @@ namespace objects before evaluating the modules. Top-level await suspends depend
 modules while independent dependencies can run, including in cyclic
 graphs. A rejected async module prevents its dependents from evaluating.
 The standalone process reports a pending module error if its native job
-queue drains before the entry module settles. Dynamic import requires
-embedded mode.
+queue drains before the entry module settles.
+
+Inside a directly compiled module, `import(specifier)` loads targets from the
+precompiled graph. Relative string literals add their linkable target and
+its dependencies at build time. Computed strings can select a target
+already in the graph. An unavailable target rejects with a `TypeError`.
+Repeated imports share the same namespace, live exports, and evaluation
+result. Import attributes and runtime loading of new source are outside
+this path.
 
 Ordinary objects support inherited data-property reads, `Object.create`,
 `Object.getPrototypeOf`, `Object.setPrototypeOf`, and own-property checks.

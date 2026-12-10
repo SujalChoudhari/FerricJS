@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
@@ -9,8 +10,10 @@ use boa_ast::{
     declaration::{
         ExportDeclaration, ExportEntry, ImportName, LexicalDeclaration, ReExportImportName,
     },
+    expression::{ImportCall, ImportPhase, literal::LiteralKind},
     operations::{ContainsSymbol, bound_names, contains, var_declared_names},
     scope::Scope,
+    visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, Sym};
 use boa_parser::{Parser, Source};
@@ -35,12 +38,52 @@ struct Plan {
     statements: Vec<ModuleStatement>,
     dependencies: Vec<usize>,
     has_await: bool,
+    has_dynamic: bool,
+    literal_imports: Vec<(String, usize)>,
     local: BTreeMap<Sym, (usize, bool)>,
     var_symbols: BTreeSet<Sym>,
     imports: BTreeMap<Sym, Import>,
     exports: HashMap<ExportName, Export>,
     stars: Vec<usize>,
     namespace: usize,
+}
+
+#[derive(Default)]
+struct DynamicRequests {
+    present: bool,
+    literals: BTreeSet<Sym>,
+}
+
+impl Visitor<'_> for DynamicRequests {
+    type BreakTy = std::convert::Infallible;
+
+    fn visit_import_call(&mut self, call: &ImportCall) -> ControlFlow<Self::BreakTy> {
+        if call.phase() == ImportPhase::Evaluation {
+            self.present = true;
+            let mut specifier = call.specifier();
+            while let boa_ast::Expression::Parenthesized(inner) = specifier {
+                specifier = inner.expression();
+            }
+            if let boa_ast::Expression::Literal(literal) = specifier
+                && let LiteralKind::String(symbol) = literal.kind()
+            {
+                self.literals.insert(*symbol);
+            }
+        }
+        call.visit_with(self)
+    }
+}
+
+pub fn literal_dynamic_requests(path: &Path, source: &str) -> Result<Vec<String>> {
+    let mut interner = Interner::default();
+    let module = Parser::new(Source::from_bytes(source).with_path(path))
+        .parse_module(&Scope::new_global(), &mut interner)
+        .map_err(|error| error.to_string())?;
+    let mut requests = DynamicRequests::default();
+    let _ = module.visit_with(&mut requests);
+    Ok(requests.literals.into_iter().filter_map(|symbol| {
+        String::from_utf16(&name(&interner, symbol)).ok()
+    }).collect())
 }
 
 fn name(interner: &Interner, symbol: Sym) -> ExportName {
@@ -59,6 +102,8 @@ fn parse_plan(
         .parse_module(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let locals = module.items();
+    let mut requests = DynamicRequests::default();
+    let _ = module.visit_with(&mut requests);
 
     let resolve = |symbol: Sym| {
         let text = interner.resolve_expect(symbol);
@@ -78,6 +123,10 @@ fn parse_plan(
             .ok_or_else(|| format!("module {specifier:?} is missing from the build graph"))
     };
 
+    let literal_imports = requests.literals.into_iter().filter_map(|symbol| {
+        let path = interner.resolve_expect(symbol).utf8()?.to_owned();
+        Some((path, resolve(symbol).ok()?))
+    }).collect();
     let dependencies = locals
         .requests()
         .into_iter()
@@ -183,6 +232,8 @@ fn parse_plan(
         statements,
         dependencies,
         has_await: contains(&module, ContainsSymbol::AwaitExpression),
+        has_dynamic: requests.present,
+        literal_imports,
         local,
         var_symbols,
         imports,
@@ -286,85 +337,6 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
     order.push(index);
 }
 
-/// The graph is fixed at build time, so the DFS cycle roots and pending
-/// asynchronous dependency edges can be computed before emitting Rust.
-struct AsyncOrder {
-    order: Vec<usize>,
-    dependencies: Vec<Vec<usize>>,
-    discovery: Vec<Option<usize>>,
-    ancestor: Vec<usize>,
-    cycle_root: Vec<Option<usize>>,
-    asynchronous: Vec<bool>,
-    stack: Vec<usize>,
-    next: usize,
-}
-
-impl AsyncOrder {
-    fn new(plans: &[Plan], entry: usize) -> Self {
-        let count = plans.len();
-        let mut graph = Self {
-            order: Vec::new(),
-            dependencies: vec![Vec::new(); count],
-            discovery: vec![None; count],
-            ancestor: vec![0; count],
-            cycle_root: vec![None; count],
-            asynchronous: vec![false; count],
-            stack: Vec::new(),
-            next: 0,
-        };
-        graph.visit(plans, entry);
-        graph
-    }
-
-    fn visit(&mut self, plans: &[Plan], module: usize) {
-        if self.discovery[module].is_some() {
-            return;
-        }
-        let index = self.next;
-        self.next += 1;
-        self.discovery[module] = Some(index);
-        self.ancestor[module] = index;
-        self.stack.push(module);
-        for &dependency in &plans[module].dependencies {
-            self.visit(plans, dependency);
-            let dependency = if let Some(root) = self.cycle_root[dependency] {
-                root
-            } else {
-                self.ancestor[module] = self.ancestor[module].min(self.ancestor[dependency]);
-                dependency
-            };
-            if self.asynchronous[dependency] {
-                self.dependencies[module].push(dependency);
-            }
-        }
-        self.asynchronous[module] = plans[module].has_await || !self.dependencies[module].is_empty();
-        self.order.push(module);
-        if self.ancestor[module] == index {
-            while let Some(member) = self.stack.pop() {
-                self.cycle_root[member] = Some(module);
-                if member == module {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn emit(&self, plans: &[Plan], output: &mut String) {
-        let positions: HashMap<_, _> = self.order.iter().copied().enumerate()
-            .map(|(position, module)| (module, position)).collect();
-        output.push_str("runtime::modules::evaluate(&[\n");
-        for &module in &self.order {
-            let body = if plans[module].has_await { "Async" } else { "Sync" };
-            let dependencies: Vec<_> = self.dependencies[module].iter()
-                .map(|dependency| positions[dependency]).collect();
-            writeln!(output,
-                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{module}), dependencies: &{dependencies:?} }},"
-            ).unwrap();
-        }
-        output.push_str("], bindings.into(), globals.into())?;\n");
-    }
-}
-
 pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
@@ -412,7 +384,7 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
             bindings.push((symbol, slot, false));
         }
         let (initialize, evaluate) =
-            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await)
+            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await, index)
                 .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
         writeln!(output, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
             .unwrap();
@@ -429,6 +401,11 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
         &mut vec![false; plans.len()],
         &mut order,
     );
+    let uses_dynamic = plans.iter().any(|module| module.has_dynamic);
+    if uses_dynamic {
+        let mut linked: HashSet<_> = order.iter().copied().collect();
+        order.extend((0..plans.len()).filter(|index| linked.insert(*index)));
+    }
     writeln!(output, "fn run() -> JsResult<Value> {{\nlet bindings: Vec<_> = (0..{next_slot}).map(|_| runtime::Binding::uninitialized()).collect();").unwrap();
     if prelude.is_some() {
         output.push_str("let globals = test_prelude()?;\n");
@@ -466,8 +443,16 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
     for index in &order {
         writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
     }
-    if order.iter().any(|&index| plans[index].has_await) {
-        AsyncOrder::new(&plans, entry_index).emit(&plans, &mut output);
+    if uses_dynamic || order.iter().any(|&index| plans[index].has_await) {
+        output.push_str("runtime::modules::evaluate(&[\n");
+        for (index, module) in plans.iter().enumerate() {
+            let body = if module.has_await { "Async" } else { "Sync" };
+            writeln!(output,
+                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{index}), dependencies: &{:?}, path: {:?}, namespace: {}, literal_imports: &{:?} }},",
+                module.dependencies, sources[index].0.to_str().ok_or("module path must be UTF-8")?, module.namespace, module.literal_imports,
+            ).unwrap();
+        }
+        writeln!(output, "], {entry_index}, bindings.into(), globals.into())?;").unwrap();
     } else {
         for index in order {
             writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
