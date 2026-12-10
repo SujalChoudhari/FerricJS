@@ -10,7 +10,7 @@ use boa_ast::{
     Declaration, Expression, Script, Spanned, Statement, StatementListItem,
     declaration::{Binding, LexicalDeclaration, VarDeclaration},
     expression::{
-        Identifier, This,
+        Identifier, NewTarget, This,
         access::{PropertyAccess, PropertyAccessField},
         literal::{LiteralKind, PropertyDefinition},
         operator::{
@@ -24,7 +24,7 @@ use boa_ast::{
         FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
     },
     operations::var_declared_names,
-    property::PropertyName,
+    property::{MethodDefinitionKind, PropertyName},
     scope::Scope,
     statement::{Block, Switch, Try},
     visitor::{VisitWith, Visitor},
@@ -66,7 +66,7 @@ pub fn lower_module_body(
         match item {
             ModuleStatement::Item(item) => {
                 if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
-                    let value = compiler.closure(parameters, body, &locals, asynchronous, false)?;
+                    let value = compiler.closure(parameters, body, &locals, asynchronous, FunctionKind::Ordinary)?;
                     writeln!(initialize, "v{}.initialize({value});", symbol.get()).unwrap();
                 } else {
                     compiler.item(item, &mut locals, false, &mut evaluate)?;
@@ -119,18 +119,27 @@ impl Visitor<'_> for ClosureFinder {
 }
 
 #[derive(Default)]
-struct ReferencedNames(BTreeSet<Sym>, bool);
+struct ReferencedNames {
+    bindings: BTreeSet<Sym>,
+    receiver: bool,
+    new_target: bool,
+}
 
 impl Visitor<'_> for ReferencedNames {
     type BreakTy = std::convert::Infallible;
 
     fn visit_this(&mut self, _: &This) -> ControlFlow<Self::BreakTy> {
-        self.1 = true;
+        self.receiver = true;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_new_target(&mut self, _: &NewTarget) -> ControlFlow<Self::BreakTy> {
+        self.new_target = true;
         ControlFlow::Continue(())
     }
 
     fn visit_identifier(&mut self, name: &Identifier) -> ControlFlow<Self::BreakTy> {
-        self.0.insert(name.sym());
+        self.bindings.insert(name.sym());
         ControlFlow::Continue(())
     }
 }
@@ -241,6 +250,13 @@ fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterLi
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionKind {
+    Ordinary,
+    Arrow,
+    Method,
+}
+
 struct Compiler<'a> {
     interner: &'a Interner,
     functions: HashMap<Sym, usize>,
@@ -260,6 +276,7 @@ struct Compiler<'a> {
     asynchronous: bool,
     strict: bool,
     receiver: &'static str,
+    new_target: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,6 +336,7 @@ impl<'a> Compiler<'a> {
             asynchronous: false,
             strict: false,
             receiver: "runtime::global_this()",
+            new_target: "Value::Undefined",
             specialize,
         }
     }
@@ -642,7 +660,7 @@ impl<'a> Compiler<'a> {
         }
         locals.extend(declarations);
         for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
-            let value = self.closure(parameters, body, locals, asynchronous, false)?;
+            let value = self.closure(parameters, body, locals, asynchronous, FunctionKind::Ordinary)?;
             writeln!(out, "v{}.initialize({value});", symbol.get()).unwrap();
         }
         Ok(())
@@ -2485,17 +2503,18 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expression::This(_) if self.shared_bindings => self.receiver.into(),
+            Expression::NewTarget(_) if self.shared_bindings => self.new_target.into(),
             Expression::ArrowFunction(function) => {
-                self.closure(function.parameters(), function.body(), locals, false, true)?
+                self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Arrow)?
             }
             Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, false, false)?
+                self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Ordinary)?
             }
             Expression::AsyncArrowFunction(function) => {
-                self.closure(function.parameters(), function.body(), locals, true, true)?
+                self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Arrow)?
             }
             Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, true, false)?
+                self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Ordinary)?
             }
             Expression::Await(await_) if self.asynchronous => {
                 let operand = self.expression(await_.target(), locals)?;
@@ -2534,14 +2553,30 @@ impl<'a> Compiler<'a> {
             Expression::ObjectLiteral(object) => {
                 let mut code = String::from("{ let object = Value::object();");
                 for property in object.properties() {
-                    let PropertyDefinition::Property(name, value) = property else {
-                        return Err(at(expr, "object literal requires ordinary data properties"));
+                    let (name, value) = match property {
+                        PropertyDefinition::Property(name, value) => {
+                            (name, self.expression(value, locals)?)
+                        }
+                        PropertyDefinition::MethodDefinition(method)
+                            if self.shared_bindings && matches!(
+                                method.kind(), MethodDefinitionKind::Ordinary | MethodDefinitionKind::Async
+                            ) =>
+                        {
+                            let value = self.closure(
+                                method.parameters(),
+                                method.body(),
+                                locals,
+                                method.kind() == MethodDefinitionKind::Async,
+                                FunctionKind::Method,
+                            )?;
+                            (method.name(), value)
+                        }
+                        _ => return Err(at(expr, "object literal requires data properties or ordinary methods")),
                     };
                     let key = match name {
                         PropertyName::Literal(name) => self.text(name.sym()),
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
-                    let value = self.expression(value, locals)?;
                     write!(code, "runtime::set(&object, &({key}), {value})?;").unwrap();
                 }
                 code.push_str("object }");
@@ -3257,6 +3292,11 @@ impl<'a> Compiler<'a> {
                         "runtime::promise::construct([{}].first().cloned().unwrap_or(Value::Undefined))?",
                         args.join(", ")
                     )
+                } else if self.shared_bindings {
+                    let target = self.expression(call.function(), locals)?;
+                    let args = call.args().iter().map(|arg| self.expression(arg, locals))
+                        .collect::<Result<Vec<_>>>()?;
+                    format!("({target}).construct(&[{}])?", args.join(", "))
                 } else {
                     return Err(unsupported());
                 }
@@ -3275,7 +3315,7 @@ impl<'a> Compiler<'a> {
         body: &FunctionBody,
         captures: &Locals,
         asynchronous: bool,
-        arrow: bool,
+        kind: FunctionKind,
     ) -> Result<String> {
         let mut compiler = Self {
             interner: self.interner,
@@ -3296,6 +3336,7 @@ impl<'a> Compiler<'a> {
             asynchronous,
             strict: self.strict || body.strict(),
             receiver: "js_this.clone()",
+            new_target: "js_new_target.clone()",
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");
@@ -3306,18 +3347,23 @@ impl<'a> Compiler<'a> {
                 let _ = names.visit_expression(initializer);
             }
         }
-        let captured = names.0.iter()
+        let captured = names.bindings.iter()
             .filter(|symbol| captures.contains_key(symbol))
             .map(|symbol| symbol.get())
             .collect::<Vec<_>>();
         for id in &captured {
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
-        if arrow && names.1 {
+        let arrow = kind == FunctionKind::Arrow;
+        if arrow && names.receiver {
             writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
         }
-        expression.push_str("Value::function_with_receiver(move |receiver, args| {\n");
-        if names.1 {
+        if arrow && names.new_target {
+            writeln!(expression, "let lexical_new_target = {};", self.new_target).unwrap();
+        }
+        let constructable = kind == FunctionKind::Ordinary && !asynchronous;
+        writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
+        if names.receiver {
             let receiver = if arrow {
                 "lexical_this.clone()"
             } else if compiler.strict {
@@ -3326,6 +3372,10 @@ impl<'a> Compiler<'a> {
                 "runtime::sloppy_receiver(receiver)"
             };
             writeln!(expression, "let js_this = {receiver};").unwrap();
+        }
+        if names.new_target {
+            let target = if arrow { "lexical_new_target.clone()" } else { "new_target" };
+            writeln!(expression, "let js_new_target = {target};").unwrap();
         }
         if asynchronous {
             for id in &captured {
@@ -3445,6 +3495,9 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         }
         BinaryOp::Relational(RelationalOp::StrictNotEqual) => {
             format!("Value::Bool(!({left}).equals(&({right})))")
+        }
+        BinaryOp::Relational(RelationalOp::InstanceOf) => {
+            format!("runtime::instance_of({left}, {right})?")
         }
         BinaryOp::Relational(RelationalOp::In) => {
             format!("runtime::has_property({left}, {right})?")

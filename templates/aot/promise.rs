@@ -82,7 +82,7 @@ impl PromiseHandle {
 
     fn resolve(&self, value: Value) {
         let Value::Promise(other) = value else {
-            if matches!(value, Value::Object(_) | Value::Namespace(_)) {
+            if matches!(value, Value::Object(_) | Value::Function(_) | Value::Namespace(_)) {
                 let then = get(&value, &Value::static_text(&[116, 104, 101, 110]));
                 match then {
                     Ok(then @ Value::Function(_)) => {
