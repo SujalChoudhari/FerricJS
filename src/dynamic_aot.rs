@@ -23,7 +23,7 @@ use boa_ast::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
         FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
     },
-    operations::var_declared_names,
+    operations::{lexically_declared_names, var_declared_names},
     property::{MethodDefinitionKind, PropertyName},
     scope::Scope,
     statement::{Block, Switch, Try},
@@ -166,6 +166,66 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
     }
 }
 
+/// Compile separately parsed scripts into a shared native realm.
+pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
+    let mut interner = Interner::default();
+    let scripts = preludes.iter().map(String::as_str).chain([entry])
+        .map(|source| {
+            Parser::new(Source::from_bytes(source))
+                .parse_script(&Scope::new_global(), &mut interner)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut compiler = Compiler::new(&interner, false, true);
+    compiler.test_host = true;
+    let mut locals = Locals::new();
+    let mut out = String::from(RUST_PREAMBLE);
+    out.push_str("fn run() -> JsResult<Value> {\n");
+    // Allocate future global slots before emitting closures. The slots become
+    // visible to JavaScript only when their own Script is instantiated.
+    for script in &scripts {
+        let mut declarations = Locals::new();
+        for name in var_declared_names(script).into_iter().chain(lexically_declared_names(script)) {
+            if locals.contains_key(&name) || compiler.reserved(name) {
+                return Err("redeclaring a prior binding or shadowing a native built-in is outside the native subset".into());
+            }
+            declarations.insert(name, true);
+        }
+        for item in script.statements().statements() {
+            if let StatementListItem::Declaration(declaration) = item
+                && let Declaration::Lexical(LexicalDeclaration::Const(variables)) = declaration.as_ref()
+            {
+                for variable in variables.as_ref() {
+                    if let Binding::Identifier(name) = variable.binding() {
+                        declarations.insert(name.sym(), false);
+                    }
+                }
+            }
+        }
+        for name in declarations.keys().copied().collect::<BTreeSet<_>>() {
+            writeln!(out, "let v{} = runtime::Binding::pending_global();", name.get()).unwrap();
+        }
+        locals.extend(declarations);
+    }
+    for script in &scripts {
+        compiler.strict = script.strict();
+        let items = script.statements().statements();
+        for name in var_declared_names(script).into_iter().collect::<BTreeSet<_>>() {
+            writeln!(out, "v{}.initialize(Value::Undefined);", name.get()).unwrap();
+        }
+        for name in lexically_declared_names(script) {
+            writeln!(out, "v{}.enter_tdz();", name.get()).unwrap();
+        }
+        compiler.initialize_functions(items, &locals, &mut out)?;
+        for item in items {
+            compiler.item(item, &mut locals, false, &mut out)?;
+        }
+    }
+    out.push_str("Ok(Value::Undefined)\n}\n");
+    out.push_str(RUST_MAIN);
+    Ok(out)
+}
+
 fn lower_items(
     script: &Script,
     interner: &Interner,
@@ -277,6 +337,7 @@ struct Compiler<'a> {
     strict: bool,
     receiver: &'static str,
     new_target: &'static str,
+    test_host: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,6 +398,7 @@ impl<'a> Compiler<'a> {
             strict: false,
             receiver: "runtime::global_this()",
             new_target: "Value::Undefined",
+            test_host: false,
             specialize,
         }
     }
@@ -363,6 +425,7 @@ impl<'a> Compiler<'a> {
                     | "Error"
                     | "performance"
                     | "Promise"
+                    | "JSON"
             )
         )
     }
@@ -659,6 +722,10 @@ impl<'a> Compiler<'a> {
             }
         }
         locals.extend(declarations);
+        self.initialize_functions(items, locals, out)
+    }
+
+    fn initialize_functions(&self, items: &[StatementListItem], locals: &Locals, out: &mut String) -> Result<()> {
         for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
             let value = self.closure(parameters, body, locals, asynchronous, FunctionKind::Ordinary)?;
             writeln!(out, "v{}.initialize({value});", symbol.get()).unwrap();
@@ -2498,6 +2565,8 @@ impl<'a> Compiler<'a> {
                         Some("Infinity") => number(f64::INFINITY),
                         Some("NaN") => number(f64::NAN),
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
+                        Some("JSON") => "runtime::json_object()".into(),
+                        Some("String") => "runtime::string_function()".into(),
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
@@ -2585,11 +2654,15 @@ impl<'a> Compiler<'a> {
             Expression::PropertyAccess(property) => {
                 if let PropertyAccess::Simple(property) = property
                     && let Expression::Identifier(object) = property.target()
-                    && self.name(object.sym()) == Some("Object")
+                    && matches!(self.name(object.sym()), Some("Object" | "Array"))
                     && let PropertyAccessField::Const(name) = property.field()
                     && self.name(name.sym()) == Some("prototype")
                 {
-                    return Ok("runtime::object_prototype()".into());
+                    return Ok(if self.name(object.sym()) == Some("Object") {
+                        "runtime::object_prototype()".into()
+                    } else {
+                        "runtime::array_prototype()".into()
+                    });
                 }
                 if self.specialize
                     && let Some((receiver, row, col)) = self.matrix_number_access(property, locals)?
@@ -3025,6 +3098,12 @@ impl<'a> Compiler<'a> {
                 format!("(if {c} {{ {t} }} else {{ {f} }})")
             }
             Expression::Unary(unary) => {
+                if self.shared_bindings && unary.op() == UnaryOp::TypeOf
+                    && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
+                    && locals.contains_key(&name.sym())
+                {
+                    return Ok(format!("v{}.type_of()?", name.sym().get()));
+                }
                 let target = self.expression(unary.target(), locals)?;
                 match unary.op() {
                     UnaryOp::Plus => format!("Value::Number(({target}).number()?)"),
@@ -3117,6 +3196,7 @@ impl<'a> Compiler<'a> {
                     Expression::Identifier(name) => {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
+                            (Some("print"), [value]) if self.test_host => format!("runtime::log({value})?"),
                             (Some("Number"), [arg]) => format!("Value::Number(({arg}).number()?)"),
                             (Some("String"), [arg]) => format!("runtime::to_string({arg})?"),
                             (Some("parseInt"), [arg]) => {
@@ -3337,6 +3417,7 @@ impl<'a> Compiler<'a> {
             strict: self.strict || body.strict(),
             receiver: "js_this.clone()",
             new_target: "js_new_target.clone()",
+            test_host: self.test_host,
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");

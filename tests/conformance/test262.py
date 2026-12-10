@@ -118,6 +118,14 @@ def diagnostic(stderr, source, kind):
     return None
 
 
+def harness_files(case, root):
+    names = ["assert.js", "sta.js"]
+    if case.async_test:
+        names.append("doneprintHandle.js")
+    names.extend(case.includes)
+    return [root / name for name in dict.fromkeys(names)]
+
+
 def build_case(case, source_path, args, env):
     with tempfile.TemporaryDirectory(prefix="ferricjs-test262-") as directory:
         cwd = Path(directory)
@@ -146,6 +154,9 @@ def build_case(case, source_path, args, env):
         argv = [args.shipment, command, entry, "-o", output]
         if not frontend_only:
             argv.append("--aot-only")
+            if case.variant in {"sloppy", "strict"} and args.native_harness:
+                for script in harness_files(case, args.harness):
+                    argv.extend(("--test-script", script))
         # Cargo publishes a fixed binary name. Isolate targets so parallel
         # tests cannot replace another build's artifact before shipment copies it.
         build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
@@ -188,12 +199,12 @@ def build_case(case, source_path, args, env):
             return Result(case, "timeout", "run timeout", executed=True)
         if run.returncode:
             return Result(case, "failed", "unexpected process failure", run.stderr.strip()[-1500:], True)
-        if case.async_test and "Test262:AsyncTestComplete" not in run.stdout.splitlines():
-            return Result(case, "failed", "missing async completion signal", executed=True)
-        if case.async_test and any(
-            line.startswith("Test262:AsyncTestFailure:") for line in run.stdout.splitlines()
-        ):
-            return Result(case, "failed", "async failure signal", run.stdout.strip()[-1500:], True)
+        if case.async_test:
+            lines = run.stdout.splitlines()
+            if any(line.startswith("Test262:AsyncTestFailure:") for line in lines):
+                return Result(case, "failed", "async failure signal", run.stdout.strip()[-1500:], True)
+            if lines.count("Test262:AsyncTestComplete") != 1:
+                return Result(case, "failed", "expected one async completion signal", executed=True)
         return Result(case, "passed", executed=True)
 
 
@@ -204,10 +215,12 @@ def run_case(case, root, args, env):
     if case.phase not in {"parse", "resolution"}:
         if case.phase is not None:
             return Result(case, "unsupported", f"native {case.phase} error type reporting")
-        if case.async_test and case.variant not in {"raw", "raw-module"}:
-            return Result(case, "unsupported", "Test262 async harness and job completion")
-        if case.includes or case.variant not in {"raw", "raw-module"}:
-            return Result(case, "unsupported", "Test262 realm and harness evaluation")
+        has_native_harness = (case.variant in {"strict", "sloppy"}
+                              and getattr(args, "native_harness", False))
+        if not has_native_harness and case.variant not in {"raw", "raw-module"}:
+            reason = ("Test262 async harness and job completion" if case.async_test
+                      else "Test262 realm and harness evaluation")
+            return Result(case, "unsupported", reason)
     try:
         return build_case(case, root / case.path, args, env)
     except subprocess.TimeoutExpired:
@@ -273,6 +286,8 @@ def main():
     parser.add_argument("--shipment", type=Path, default=Path("target/debug/shipment"))
     parser.add_argument("--match", action="append", default=[],
                         help="glob relative to Test262 test/, repeatable")
+    parser.add_argument("--native-harness", action="store_true",
+                        help="build non-raw Script cases with the pinned Test262 harness")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--build-timeout", type=float, default=120)
     parser.add_argument("--run-timeout", type=float, default=10)
@@ -304,6 +319,7 @@ def main():
     if dirty:
         parser.error("Test262 test/ and harness/ must match the pinned checkout")
     root = checkout / "test"
+    args.harness = checkout / "harness"
 
     selected = []
     for file in sorted(file for tree in TREES for file in (root / tree).rglob("*.js")):
@@ -322,7 +338,7 @@ def main():
 
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
-              "execution_path": DIRECT, "summary": summary}
+              "execution_path": DIRECT, "native_harness": args.native_harness, "summary": summary}
     if args.json:
         write_json(args.json, dict(report, results=[asdict(result) for result in results]))
     print(json.dumps(dict(report, summary={key: value for key, value in summary.items()

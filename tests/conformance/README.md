@@ -22,6 +22,24 @@ revision and refuses modified tests and harness files.
   /tmp/ferricjs-test262 --jobs 8 --json /tmp/ferricjs-test262-report.json
 ```
 
+To execute positive Script cases with the pinned Test262 assertion harness,
+enable `--native-harness` and select a focused group. This adds a native
+build per supported variant, so a full enabled run takes substantially longer
+than the frontend inventory.
+
+```sh
+python3 tests/conformance/test262.py /tmp/ferricjs-test262 --native-harness \
+  --match 'language/expressions/addition/S11.6.1_A3.1_T*' \
+  --match 'language/expressions/await/*'
+```
+
+The compiler loads `assert.js`, `sta.js`, the async completion helper when
+required, and metadata includes as separate scripts in the same native
+realm as the test. Each variant starts a fresh process and retains its own
+strict or sloppy Script goal. The runner checks the async completion signal.
+Module harness execution, typed runtime-negative matching, and the remaining
+`$262` host APIs are still pending.
+
 ## What the report measures
 
 - A case variant is a file and parse mode. The default selects the pinned suite's
@@ -36,11 +54,10 @@ revision and refuses modified tests and harness files.
   The runner verifies the execution path and runs the artifact with an empty
   `PATH`. It distinguishes unsupported lowering, unexpected parse or runtime
   results, timeouts, and failures of the build infrastructure.
-- Cases that require evaluation of the Test262 harness in the same realm,
-  typed runtime errors, or a host for async jobs are
-  reported as **unsupported** until those capabilities exist. Their metadata is
-  retained in the detailed result. The runner never substitutes Boa
-  execution for a native case.
+- The default inventory reports cases needing harness evaluation as
+  **unsupported**. Native harness mode attempts positive Script variants
+  and reports unsupported lowering separately. Their metadata is retained
+  in the detailed result. All test execution uses generated native binaries.
 - Broader lexical semantics, asynchronous ES module evaluation, and general
   prototype and accessor semantics are implementation gaps tracked
   in [#26](https://github.com/SujalChoudhari/FerricJS/issues/26). DOM and Node

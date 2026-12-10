@@ -193,5 +193,5 @@ Run `bash tests/inference.sh` to compare emitted types and runtime behavior agai
 
 - [Usage Guide](docs/USAGE.md) — `shipment` CLI, direct AOT JavaScript subset, embedded modules, and browser/host embedding (`HostEventLoop`).
 - [Development & Performance](docs/DEVELOPMENT.md) — compiler architecture, implemented optimizations, roadmap, and benchmark summaries.
-- [Direct ECMAScript Conformance](tests/conformance/README.md) — pinned Test262 baseline and native regression checks.
+- [Direct ECMAScript Conformance](tests/conformance/README.md) — pinned Test262 baseline, opt-in native assertion harness, and regression checks.
 - [AoC & 30-Problem Benchmarks](benchmarks/AOC-BENCHMARK.md) — detailed 15-problem AoC and 30-problem algorithmic/DP results vs Node.js.

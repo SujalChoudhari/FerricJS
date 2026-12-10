@@ -74,6 +74,31 @@ class Test262RunnerTests(unittest.TestCase):
             self.assertEqual(result.status, "infrastructure_error")
             self.assertFalse(result.executed)
 
+    def test_native_harness_stages_separate_scripts_in_order(self):
+        case = Case("language/test.js", "strict", (), ("helper.js", "assert.js"), True, None, None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "language").mkdir()
+            harness = root / "harness"
+            source = b"// test source\n"
+            (root / "language/test.js").write_bytes(source)
+            args = SimpleNamespace(shipment="shipment", build_timeout=1, run_timeout=1,
+                                   native_harness=True, harness=harness)
+
+            def invoke(argv, **options):
+                if len(argv) == 1:
+                    return subprocess.CompletedProcess(argv, 0, "Test262:AsyncTestComplete\n", "")
+                self.assertEqual(argv[2].read_bytes(), b'"use strict";\n' + source)
+                self.assertEqual(argv[6::2], ["--test-script"] * 4)
+                self.assertEqual(argv[7::2], [harness / name for name in (
+                    "assert.js", "sta.js", "doneprintHandle.js", "helper.js",
+                )])
+                argv[4].touch()
+                return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
+
+            with patch("test262.invoke", side_effect=invoke):
+                self.assertEqual(run_case(case, root, args, {}).status, "passed")
+
     def test_module_resolution_stages_source_and_fixtures(self):
         args = SimpleNamespace(shipment="shipment", build_timeout=1)
         case = Case("language/entry.js", "module", (), (), False, "resolution", "SyntaxError")

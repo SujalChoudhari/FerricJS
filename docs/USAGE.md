@@ -72,6 +72,11 @@ prototype chains. Object literals support ordinary and async method syntax
 with dynamic receivers. Classes, `super`, and exotic prototype chains
 remain pending.
 
+Callable values support `.call(receiver, ...args)`. The direct runtime
+provides `Object.prototype.toString`, generic `Array.prototype.map` for
+arrays and ordinary array-like objects, and compact `JSON.stringify`
+for native values. JSON replacers and indentation are pending.
+
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and
 namespace objects before evaluating the modules. This preserves synchronous
