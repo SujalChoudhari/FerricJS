@@ -54,6 +54,7 @@ for mode in specialized general; do
     compare receivers "$mode"
     compare constructors "$mode"
     compare harness-builtins "$mode"
+    compare errors "$mode"
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"

@@ -461,6 +461,12 @@ impl<'a> Compiler<'a> {
         self.interner.resolve_expect(symbol).utf8()
     }
 
+    fn error_name(&self, symbol: Sym) -> Option<&str> {
+        self.name(symbol).filter(|name| matches!(*name,
+            "Error" | "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError"
+        ))
+    }
+
     fn reserved(&self, symbol: Sym) -> bool {
         matches!(
             self.name(symbol),
@@ -624,7 +630,11 @@ impl<'a> Compiler<'a> {
         )
         .unwrap();
         out.push_str(&setup);
-        self.statement_list(function.body().statements(), &mut locals, true, out)?;
+        let enclosing_strict = self.strict;
+        self.strict |= function.body().strict();
+        let body = self.statement_list(function.body().statements(), &mut locals, true, out);
+        self.strict = enclosing_strict;
+        body?;
         if self.returns_boolean {
             out.push_str("Ok(false)\n");
         } else if !self.returns_int && !self.returns_number && !self.returns_number_opt {
@@ -2615,6 +2625,9 @@ impl<'a> Compiler<'a> {
                         format!("v{}.clone()", symbol.get())
                     }
                 } else {
+                    if let Some(name) = self.error_name(symbol) {
+                        return Ok(format!("runtime::error_constructor({name:?})"));
+                    }
                     match self.name(symbol) {
                         Some("undefined") => "Value::Undefined".into(),
                         Some("Infinity") => number(f64::INFINITY),
@@ -2880,7 +2893,7 @@ impl<'a> Compiler<'a> {
                                 return Ok(format!("({receiver}).set_numeric({index}, {value})?"));
                             }
                             let (target, key) = self.property_ref(property, locals)?;
-                            format!("runtime::set({target}, {key}, {value})?")
+                            format!("runtime::set_property({target}, {key}, {value}, {})?", self.strict)
                         }
                         _ => {
                             return Err(at(
@@ -3042,7 +3055,7 @@ impl<'a> Compiler<'a> {
                             let cur = format!("runtime::get(&_t, &_k)?");
                             let op_expr = binary_code(bin_op, &cur, &rhs).ok_or_else(unsupported)?;
                             format!(
-                                "{{ let _t = {target}; let _k = {key}; let _v = {op_expr}; runtime::set(&_t, &_k, _v)? }}"
+                                "{{ let _t = {target}; let _k = {key}; let _v = {op_expr}; runtime::set_property(&_t, &_k, _v, {})? }}", self.strict
                             )
                         }
                         _ => {
@@ -3138,11 +3151,11 @@ impl<'a> Compiler<'a> {
                         let (target, key) = self.property(property, locals)?;
                         if is_post {
                             format!(
-                                "{{ let _t = {target}; let _k = {key}; let _old = runtime::get(&_t, &_k)?.number()?; runtime::set(&_t, &_k, Value::Number(_old + {delta}))?; Value::Number(_old) }}"
+                                "{{ let _t = {target}; let _k = {key}; let _old = runtime::get(&_t, &_k)?.number()?; runtime::set_property(&_t, &_k, Value::Number(_old + {delta}), {})?; Value::Number(_old) }}", self.strict
                             )
                         } else {
                             format!(
-                                "{{ let _t = {target}; let _k = {key}; let _new = runtime::get(&_t, &_k)?.number()? + {delta}; runtime::set(&_t, &_k, Value::Number(_new))?; Value::Number(_new) }}"
+                                "{{ let _t = {target}; let _k = {key}; let _new = runtime::get(&_t, &_k)?.number()? + {delta}; runtime::set_property(&_t, &_k, Value::Number(_new), {})?; Value::Number(_new) }}", self.strict
                             )
                         }
                     }
@@ -3254,6 +3267,10 @@ impl<'a> Compiler<'a> {
                         if self.shared_bindings && locals.contains_key(&name.sym()) =>
                     {
                         format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
+                    }
+                    Expression::Identifier(name) if self.error_name(name.sym()).is_some() => {
+                        let name = self.error_name(name.sym()).unwrap();
+                        format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
                     }
                     Expression::Identifier(name) => {
                         match (self.name(name.sym()), args.as_slice()) {
