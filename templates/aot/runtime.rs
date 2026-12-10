@@ -221,6 +221,30 @@ thread_local! {
                 has_own(receiver, key)
             }),
         );
+        storage.insert_hidden(
+            JsText::Static(&[118, 97, 108, 117, 101, 79, 102]),
+            Value::compiled_function(false, |receiver, _, _| object_receiver(receiver))
+                .with_builtin_signature("valueOf", 0),
+        );
+        storage.insert_hidden(
+            JsText::Static(&[105, 115, 80, 114, 111, 116, 111, 116, 121, 112, 101, 79, 102]),
+            Value::compiled_function(false, |receiver, _, args| {
+                let mut candidate = args.first().cloned().unwrap_or(Value::Undefined);
+                if !candidate.is_object() {
+                    return Ok(Value::Bool(false));
+                }
+                let prototype = object_receiver(receiver)?;
+                loop {
+                    candidate = get_prototype_of(candidate)?;
+                    if matches!(candidate, Value::Null) {
+                        return Ok(Value::Bool(false));
+                    }
+                    if candidate.equals(&prototype) {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+            }).with_builtin_signature("isPrototypeOf", 1),
+        );
         Rc::new(RefCell::new(storage))
     };
     static ERROR_INTRINSICS: HashMap<&'static str, Value> = make_error_intrinsics();
@@ -615,6 +639,13 @@ pub fn expose_global_binding(name: Value, binding: Binding) -> JsResult<()> {
         storage.global_bindings.insert(key, binding);
     }
     Ok(())
+}
+
+fn object_receiver(value: Value) -> JsResult<Value> {
+    if matches!(value, Value::Null | Value::Undefined) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot convert null or undefined to an object")));
+    }
+    Ok(sloppy_receiver(value))
 }
 
 pub fn sloppy_receiver(value: Value) -> Value {

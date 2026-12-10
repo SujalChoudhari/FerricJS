@@ -3268,7 +3268,9 @@ impl<'a> Compiler<'a> {
                     {
                         format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
                     }
-                    Expression::Identifier(name) if self.error_name(name.sym()).is_some() => {
+                    Expression::Identifier(name)
+                        if !locals.contains_key(&name.sym()) && self.error_name(name.sym()).is_some() =>
+                    {
                         let name = self.error_name(name.sym()).unwrap();
                         format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
                     }
