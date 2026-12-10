@@ -77,6 +77,13 @@ provides `Object.prototype.toString`, generic `Array.prototype.map` for
 arrays and ordinary array-like objects, and compact `JSON.stringify`
 for native values. JSON replacers and indentation are pending.
 
+The native runtime provides `Error`, `EvalError`, `RangeError`,
+`ReferenceError`, `SyntaxError`, `TypeError`, and `URIError`. They support
+calls and construction, prototype identity, optional messages and causes,
+and `Error.isError`. A runtime-generated error uses the same constructor
+as the equivalent error created by JavaScript. Aggregate errors and
+error subclasses remain pending.
+
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and
 namespace objects before evaluating the modules. Top-level await suspends dependent

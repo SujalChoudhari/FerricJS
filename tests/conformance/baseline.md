@@ -112,3 +112,13 @@ variants, and zero failures. The module traversal change retained all
 regression run. An offline Ubuntu 24.04 build loaded a package-only
 target with top-level await, reused a static namespace on dynamic import,
 and cached both successful and rejected evaluations.
+
+## Native Error constructors
+
+The first `built-ins/Error/*` and `built-ins/NativeErrors/*` run passed
+110 of 374 variants, with 254 unsupported variants and ten runtime
+failures. Rechecking the ten failures after updating method metadata,
+prototype helpers, and string coercion produced eight passes. The
+two remaining failures exercise `Error.constructor.length` through the
+shared Function prototype. A separate dynamic import selection passed
+seven of 12 variants, up from five, including a typed runtime rejection.
