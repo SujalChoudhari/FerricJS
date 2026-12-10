@@ -30,7 +30,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for top-level await, dynamic import, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for dynamic import, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -79,9 +79,12 @@ for native values. JSON replacers and indentation are pending.
 
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and
-namespace objects before evaluating the modules. This preserves synchronous
-dependency order and supports cycles. Top-level await and dynamic import
-still require embedded mode.
+namespace objects before evaluating the modules. Top-level await suspends dependent
+modules while independent dependencies can run, including in cyclic
+graphs. A rejected async module prevents its dependents from evaluating.
+The standalone process reports a pending module error if its native job
+queue drains before the entry module settles. Dynamic import requires
+embedded mode.
 
 Ordinary objects support inherited data-property reads, `Object.create`,
 `Object.getPrototypeOf`, `Object.setPrototypeOf`, and own-property checks.

@@ -67,6 +67,10 @@ impl PromiseHandle {
         }
     }
 
+    pub fn observe(&self, callback: impl FnOnce(JsResult<Value>) + 'static) {
+        self.react(Reaction::Call(Box::new(callback)));
+    }
+
     fn settle(&self, outcome: JsResult<Value>) {
         let mut state = self.0.borrow_mut();
         if state.outcome.is_some() {

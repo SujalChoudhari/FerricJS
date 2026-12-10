@@ -333,6 +333,10 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             src.join("promise.rs"),
             include_str!("../templates/aot/promise.rs"),
         )?;
+        fs::write(
+            src.join("modules.rs"),
+            include_str!("../templates/aot/modules.rs"),
+        )?;
         return Ok(());
     }
 

@@ -38,7 +38,7 @@ required, and metadata includes as separate scripts in the same native
 realm as the test. Each variant starts a fresh process and retains its own
 strict or sloppy Script goal or its Module goal. The runner checks the async completion signal. Runtime-negative cases
 must exit with an uncaught JavaScript exception whose constructor name
-matches the metadata. The remaining `$262` host APIs and async module evaluation are still pending.
+matches the metadata. The remaining `$262` host APIs and native dynamic import are still pending.
 
 ## What the report measures
 
@@ -58,7 +58,7 @@ matches the metadata. The remaining `$262` host APIs and async module evaluation
   **unsupported**. Native harness mode attempts Script and Module variants
   and reports unsupported lowering separately. Their metadata is retained
   in the detailed result. All test execution uses generated native binaries.
-- Broader lexical semantics, asynchronous ES module evaluation, and general
+- Broader lexical semantics, dynamic import, and general
   prototype and accessor semantics are implementation gaps tracked
   in [#26](https://github.com/SujalChoudhari/FerricJS/issues/26). DOM and Node
   APIs belong to separate host compatibility targets.

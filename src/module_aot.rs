@@ -9,7 +9,7 @@ use boa_ast::{
     declaration::{
         ExportDeclaration, ExportEntry, ImportName, LexicalDeclaration, ReExportImportName,
     },
-    operations::{bound_names, var_declared_names},
+    operations::{ContainsSymbol, bound_names, contains, var_declared_names},
     scope::Scope,
 };
 use boa_interner::{Interner, Sym};
@@ -34,6 +34,7 @@ struct Plan {
     interner: Interner,
     statements: Vec<ModuleStatement>,
     dependencies: Vec<usize>,
+    has_await: bool,
     local: BTreeMap<Sym, (usize, bool)>,
     var_symbols: BTreeSet<Sym>,
     imports: BTreeMap<Sym, Import>,
@@ -181,6 +182,7 @@ fn parse_plan(
         interner,
         statements,
         dependencies,
+        has_await: contains(&module, ContainsSymbol::AwaitExpression),
         local,
         var_symbols,
         imports,
@@ -284,6 +286,85 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
     order.push(index);
 }
 
+/// The graph is fixed at build time, so the DFS cycle roots and pending
+/// asynchronous dependency edges can be computed before emitting Rust.
+struct AsyncOrder {
+    order: Vec<usize>,
+    dependencies: Vec<Vec<usize>>,
+    discovery: Vec<Option<usize>>,
+    ancestor: Vec<usize>,
+    cycle_root: Vec<Option<usize>>,
+    asynchronous: Vec<bool>,
+    stack: Vec<usize>,
+    next: usize,
+}
+
+impl AsyncOrder {
+    fn new(plans: &[Plan], entry: usize) -> Self {
+        let count = plans.len();
+        let mut graph = Self {
+            order: Vec::new(),
+            dependencies: vec![Vec::new(); count],
+            discovery: vec![None; count],
+            ancestor: vec![0; count],
+            cycle_root: vec![None; count],
+            asynchronous: vec![false; count],
+            stack: Vec::new(),
+            next: 0,
+        };
+        graph.visit(plans, entry);
+        graph
+    }
+
+    fn visit(&mut self, plans: &[Plan], module: usize) {
+        if self.discovery[module].is_some() {
+            return;
+        }
+        let index = self.next;
+        self.next += 1;
+        self.discovery[module] = Some(index);
+        self.ancestor[module] = index;
+        self.stack.push(module);
+        for &dependency in &plans[module].dependencies {
+            self.visit(plans, dependency);
+            let dependency = if let Some(root) = self.cycle_root[dependency] {
+                root
+            } else {
+                self.ancestor[module] = self.ancestor[module].min(self.ancestor[dependency]);
+                dependency
+            };
+            if self.asynchronous[dependency] {
+                self.dependencies[module].push(dependency);
+            }
+        }
+        self.asynchronous[module] = plans[module].has_await || !self.dependencies[module].is_empty();
+        self.order.push(module);
+        if self.ancestor[module] == index {
+            while let Some(member) = self.stack.pop() {
+                self.cycle_root[member] = Some(module);
+                if member == module {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn emit(&self, plans: &[Plan], output: &mut String) {
+        let positions: HashMap<_, _> = self.order.iter().copied().enumerate()
+            .map(|(position, module)| (module, position)).collect();
+        output.push_str("runtime::modules::evaluate(&[\n");
+        for &module in &self.order {
+            let body = if plans[module].has_await { "Async" } else { "Sync" };
+            let dependencies: Vec<_> = self.dependencies[module].iter()
+                .map(|dependency| positions[dependency]).collect();
+            writeln!(output,
+                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{module}), dependencies: &{dependencies:?} }},"
+            ).unwrap();
+        }
+        output.push_str("], bindings.into(), globals.into())?;\n");
+    }
+}
+
 pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
@@ -331,12 +412,15 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
             bindings.push((symbol, slot, false));
         }
         let (initialize, evaluate) =
-            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals)
+            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await)
                 .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
         writeln!(output, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
             .unwrap();
-        writeln!(output, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}")
-            .unwrap();
+        if module.has_await {
+            writeln!(output, "fn eval{index}(bindings: std::rc::Rc<[runtime::Binding]>, globals: std::rc::Rc<[runtime::Binding]>) -> Value {{\nruntime::promise::spawn(async move {{\n{evaluate}\nOk(Value::Undefined)\n}})\n}}").unwrap();
+        } else {
+            writeln!(output, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}").unwrap();
+        }
     }
     let mut order = Vec::new();
     evaluation_order(
@@ -382,8 +466,12 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
     for index in &order {
         writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
     }
-    for index in order {
-        writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
+    if order.iter().any(|&index| plans[index].has_await) {
+        AsyncOrder::new(&plans, entry_index).emit(&plans, &mut output);
+    } else {
+        for index in order {
+            writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
+        }
     }
     output.push_str("Ok(Value::Undefined)\n}\n");
     output.push_str(if prelude.is_some() { dynamic_aot::TEST_MAIN } else { dynamic_aot::RUST_MAIN });
