@@ -53,6 +53,8 @@ enum Command {
         /// Require direct JavaScript-to-Rust compilation (the default).
         #[arg(long, hide = true, conflicts_with = "embedded")]
         aot_only: bool,
+        #[arg(long, hide = true, conflicts_with = "embedded")]
+        test_script: Vec<PathBuf>,
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
@@ -136,7 +138,7 @@ fn run(command: Command) -> Result<()> {
             embedded,
             no_type_specialization,
         } => {
-            let program = read_program(&input, embedded, !no_type_specialization)?;
+            let program = read_program(&input, embedded, !no_type_specialization, &[])?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -155,13 +157,17 @@ fn run(command: Command) -> Result<()> {
             input,
             output,
             aot_only: _,
+            test_script,
             embedded,
             release,
             no_type_specialization,
         } => {
             let output = output.map_or_else(|| default_executable_path(&input), Ok)?;
             validate_executable_destination(&input, &output)?;
-            let program = read_program(&input, embedded, !no_type_specialization)?;
+            for script in &test_script {
+                validate_executable_destination(script, &output)?;
+            }
+            let program = read_program(&input, embedded, !no_type_specialization, &test_script)?;
             for (module, _) in &program.modules {
                 validate_executable_destination(module, &output)?;
             }
@@ -198,9 +204,15 @@ impl Program {
     }
 }
 
-fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Program> {
+fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[PathBuf]) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
+    if !test_scripts.is_empty() && source_type != SourceType::Script {
+        return Err(format!("{}: direct compilation unavailable: test scripts require a Script entry", input.display()).into());
+    }
+    let preludes = test_scripts.iter()
+        .map(|script| read_and_check(script, SourceType::Script))
+        .collect::<Result<Vec<_>>>()?;
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
@@ -221,6 +233,7 @@ fn read_program(input: &Path, embedded: bool, specialize: bool) -> Result<Progra
     } else {
         Some(
             match source_type {
+                SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source),
                 SourceType::Script if specialize => {
                     aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
                 }

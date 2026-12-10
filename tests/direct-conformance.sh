@@ -53,6 +53,7 @@ for mode in specialized general; do
     compare parameter-initializers "$mode"
     compare receivers "$mode"
     compare constructors "$mode"
+    compare harness-builtins "$mode"
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"
@@ -85,3 +86,24 @@ if grep -Eq '^.*\bboa([_ -]|$)' "$scratch/dependencies"; then
     echo 'Generated direct project unexpectedly depends on Boa.' >&2
     exit 1
 fi
+
+cat > "$scratch/prelude.js" <<'JS'
+const beforeEntry = typeof entryBinding;
+var preludeVar = 1;
+function preludeFunction() {
+    return this === globalThis && entryBinding === 7;
+}
+JS
+cat > "$scratch/entry.js" <<'JS'
+"use strict";
+let entryBinding = 7;
+function entryFunction() { return this; }
+globalThis.preludeVar = 2;
+console.log(beforeEntry === "undefined" && preludeFunction() && entryFunction() === undefined
+    && preludeVar === 2 && globalThis.preludeFunction === preludeFunction
+    && !Object.prototype.hasOwnProperty.call(globalThis, "entryBinding"));
+JS
+"$shipment" build "$scratch/entry.js" --test-script "$scratch/prelude.js" -o "$scratch/direct" |
+    grep -F '(direct Rust compilation)'
+PATH= "$scratch/direct" > "$scratch/native.out"
+grep -Fx true "$scratch/native.out"

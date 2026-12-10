@@ -55,19 +55,35 @@ pub enum Completion {
 }
 
 #[derive(Clone)]
-pub struct Binding(Rc<RefCell<Option<Value>>>);
+pub struct Binding(Rc<RefCell<BindingState>>);
+
+#[derive(Default)]
+enum BindingState {
+    PendingGlobal,
+    #[default]
+    Uninitialized,
+    Initialized(Value),
+}
 
 impl Binding {
     pub fn new(value: Value) -> Self {
-        Self(Rc::new(RefCell::new(Some(value))))
+        Self(Rc::new(RefCell::new(BindingState::Initialized(value))))
     }
 
     pub fn uninitialized() -> Self {
         Self(Rc::default())
     }
 
+    pub fn pending_global() -> Self {
+        Self(Rc::new(RefCell::new(BindingState::PendingGlobal)))
+    }
+
+    pub fn enter_tdz(&self) {
+        *self.0.borrow_mut() = BindingState::Uninitialized;
+    }
+
     pub fn initialize(&self, value: Value) {
-        *self.0.borrow_mut() = Some(value);
+        *self.0.borrow_mut() = BindingState::Initialized(value);
     }
 
     fn before_initialization() -> JsError {
@@ -78,18 +94,30 @@ impl Binding {
     }
 
     pub fn get(&self) -> JsResult<Value> {
-        self.0.borrow().clone().ok_or_else(Self::before_initialization)
+        match &*self.0.borrow() {
+            BindingState::Initialized(value) => Ok(value.clone()),
+            BindingState::Uninitialized => Err(Self::before_initialization()),
+            BindingState::PendingGlobal => Err(JsError::Thrown(Value::error("ReferenceError", "global binding does not exist yet"))),
+        }
+    }
+
+    pub fn type_of(&self) -> JsResult<Value> {
+        match &*self.0.borrow() {
+            BindingState::Initialized(value) => Ok(value.type_of()),
+            BindingState::Uninitialized => Err(Self::before_initialization()),
+            BindingState::PendingGlobal => Ok(Value::Undefined.type_of()),
+        }
     }
 
     pub fn set(&self, value: Value, mutable: bool) -> JsResult<Value> {
         let mut slot = self.0.borrow_mut();
-        if slot.is_none() {
+        if !matches!(*slot, BindingState::Initialized(_)) {
             return Err(Self::before_initialization());
         }
         if !mutable {
             return Err(JsError::Thrown(Value::error("TypeError", "assignment to a constant binding")));
         }
-        *slot = Some(value.clone());
+        *slot = BindingState::Initialized(value.clone());
         Ok(value)
     }
 }
@@ -139,6 +167,7 @@ pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     non_enumerable: HashSet<JsText, FxBuildHasher>,
+    global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<ObjectHandle>,
     boxed_primitive: Option<Value>,
 }
@@ -146,7 +175,41 @@ pub struct ObjectStorage {
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
 
 thread_local! {
-    static OBJECT_PROTOTYPE: ObjectHandle = Rc::default();
+    static OBJECT_PROTOTYPE: ObjectHandle = {
+        let mut storage = ObjectStorage::default();
+        storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
+            Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver))));
+        storage.insert_hidden(
+            JsText::Static(&[104, 97, 115, 79, 119, 110, 80, 114, 111, 112, 101, 114, 116, 121]),
+            Value::compiled_function(false, |receiver, _, args| {
+                let key = args.first().cloned().unwrap_or(Value::Undefined);
+                has_own(receiver, key)
+            }),
+        );
+        Rc::new(RefCell::new(storage))
+    };
+    static ARRAY_PROTOTYPE: ObjectHandle = {
+        let Value::Object(object) = Value::object() else { unreachable!() };
+        object.borrow_mut().insert_hidden(JsText::Static(&[109, 97, 112]),
+            Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args)));
+        object
+    };
+    static FUNCTION_CALL: Value = Value::compiled_function(false, |receiver, _, args| {
+        let (this, rest) = args.split_first().unwrap_or((&Value::Undefined, &[]));
+        receiver.call_with_receiver(this.clone(), rest)
+    });
+    static STRING_FUNCTION: Value = Value::function(|args| match args.first() {
+        Some(value) => to_string(value.clone()),
+        None => Ok(Value::static_text(&[])),
+    });
+    static JSON: Value = {
+        let object = Value::object();
+        if let Value::Object(storage) = &object {
+            storage.borrow_mut().insert_hidden(JsText::Static(&[115, 116, 114, 105, 110, 103, 105, 102, 121]),
+                Value::function(json_stringify));
+        }
+        object
+    };
     static GLOBAL_THIS: Value = Value::object();
 }
 
@@ -479,6 +542,16 @@ impl Value {
 
 pub fn global_this() -> Value {
     GLOBAL_THIS.with(Clone::clone)
+}
+
+pub fn expose_global_binding(name: Value, binding: Binding) -> JsResult<()> {
+    let key = name.key_rc()?;
+    if let Value::Object(object) = global_this() {
+        let mut storage = object.borrow_mut();
+        storage.insert(key.clone(), Value::Undefined);
+        storage.global_bindings.insert(key, binding);
+    }
+    Ok(())
 }
 
 pub fn sloppy_receiver(value: Value) -> Value {
@@ -970,7 +1043,10 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             if length_key(&key) {
                 return Ok(Value::Number(values.len()));
             }
-            Ok(index(&key).map_or(Value::Undefined, |index| values.at(index)))
+            if let Some(index) = index(&key) {
+                return Ok(values.at(index));
+            }
+            Ok(ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined))
         }
         Value::Text(text) => {
             if length_key(&key) {
@@ -985,7 +1061,13 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             if key == PROTOTYPE_KEY {
                 function.ensure_prototype();
             }
-            Ok(function.properties.borrow().get(&key).cloned().unwrap_or(Value::Undefined))
+            if let Some(value) = function.properties.borrow().get(&key) {
+                return Ok(value.clone());
+            }
+            if key == [99, 97, 108, 108] {
+                return Ok(FUNCTION_CALL.with(Clone::clone));
+            }
+            Ok(OBJECT_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined))
         }
         Value::Namespace(exports) => exports
             .iter()
@@ -997,6 +1079,9 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 
 fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     let current = object.borrow();
+    if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
+        return binding.get().ok();
+    }
     if let Some(value) = current.get(key) {
         return Some(value.clone());
     }
@@ -1012,12 +1097,78 @@ fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     drop(current);
     while let Some(object) = prototype {
         let current = object.borrow();
+        if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
+            return binding.get().ok();
+        }
         if let Some(value) = current.get(key) {
             return Some(value.clone());
         }
         prototype = current.prototype.clone();
     }
     None
+}
+
+pub fn array_prototype() -> Value {
+    ARRAY_PROTOTYPE.with(|prototype| Value::Object(prototype.clone()))
+}
+
+pub fn string_function() -> Value {
+    STRING_FUNCTION.with(Clone::clone)
+}
+
+pub fn json_object() -> Value {
+    JSON.with(Clone::clone)
+}
+
+fn object_to_string(value: &Value) -> Value {
+    let tag = match value {
+        Value::Undefined | Value::Hole => "Undefined",
+        Value::Null => "Null",
+        Value::Bool(_) => "Boolean",
+        Value::Number(_) => "Number",
+        Value::Text(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Function(_) => "Function",
+        Value::Error(_) => "Error",
+        Value::Promise(_) => "Promise",
+        Value::Namespace(_) => "Module",
+        Value::Object(object) => match &object.borrow().boxed_primitive {
+            Some(Value::Bool(_)) => "Boolean",
+            Some(Value::Number(_)) => "Number",
+            Some(Value::Text(_)) => "String",
+            _ => "Object",
+        },
+    };
+    Value::text_vec(format!("[object {tag}]").encode_utf16().collect())
+}
+
+fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
+    if matches!(receiver, Value::Undefined | Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "map requires a receiver")));
+    }
+    let receiver = sloppy_receiver(receiver);
+    let length = get(&receiver, &Value::static_text(&[108, 101, 110, 103, 116, 104]))?
+        .number()?.max(0.0).floor();
+    let callback = args.first().cloned().unwrap_or(Value::Undefined);
+    if !matches!(callback, Value::Function(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "map callback must be callable")));
+    }
+    if length > f64::from(u32::MAX) {
+        return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
+    }
+    let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let mut result = Vec::new();
+    result.try_reserve_exact(length as usize).map_err(|_| "array length exceeds available memory")?;
+    for index in 0..length as usize {
+        let position = Value::Number(index as f64);
+        result.push(if has_property(position.clone(), receiver.clone())?.truthy() {
+            let value = get(&receiver, &position)?;
+            callback.clone().call_with_receiver(this_arg.clone(), &[value, position, receiver.clone()])?
+        } else {
+            Value::Hole
+        });
+    }
+    Ok(Value::array(result))
 }
 
 pub fn object_prototype() -> Value {
@@ -1097,7 +1248,10 @@ pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
 
 fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
     match target {
-        Value::Object(object) => Ok(object.borrow().get(key).is_some()),
+        Value::Object(object) => {
+            let object = object.borrow();
+            Ok(object.global_bindings.contains_key(key) || object.get(key).is_some())
+        }
         Value::Function(function) => {
             Ok((function.constructable && key == PROTOTYPE_KEY)
                 || function.properties.borrow().get(key).is_some())
@@ -1167,7 +1321,12 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
             if key.iter().copied().eq("__proto__".encode_utf16()) {
                 return Err("prototype mutation is outside the native subset".into());
             }
-            values.borrow_mut().insert(key, value.clone());
+            let mut storage = values.borrow_mut();
+            if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
+                binding.set(value.clone(), true)?;
+            } else {
+                storage.insert(key, value.clone());
+            }
         }
         _ => return Err("property assignment requires an array or object".into()),
     }
@@ -1921,4 +2080,118 @@ pub fn monotonic_millis() -> Value {
     use std::{sync::OnceLock, time::Instant};
     static START: OnceLock<Instant> = OnceLock::new();
     Value::Number(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0)
+}
+
+fn json_stringify(args: &[Value]) -> JsResult<Value> {
+    if args.iter().skip(1).any(|arg| !matches!(arg, Value::Undefined | Value::Null)) {
+        return Err("JSON.stringify replacer and spacing are outside the native subset".into());
+    }
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    let mut output = Vec::new();
+    if json_write(value, &Value::static_text(&[]), &mut output, &mut Vec::new())? {
+        Ok(Value::text_vec(output))
+    } else {
+        Ok(Value::Undefined)
+    }
+}
+
+fn json_write(
+    mut value: Value,
+    key: &Value,
+    output: &mut Vec<u16>,
+    ancestors: &mut Vec<Value>,
+) -> JsResult<bool> {
+    if matches!(value, Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Namespace(_)) {
+        let method = get(&value, &Value::static_text(&[116, 111, 74, 83, 79, 78]))?;
+        if matches!(method, Value::Function(_)) {
+            value = method.call_with_receiver(value, std::slice::from_ref(key))?;
+        }
+    }
+    let primitive = match &value {
+        Value::Object(object) => object.borrow().boxed_primitive.clone(),
+        _ => None,
+    };
+    if let Some(primitive) = primitive {
+        value = primitive;
+    }
+    match &value {
+        Value::Undefined | Value::Hole | Value::Function(_) => return Ok(false),
+        Value::Text(text) => json_quote(text, output),
+        Value::Number(number) if !number.is_finite() => output.extend("null".encode_utf16()),
+        Value::Array(_) | Value::Object(_) | Value::Error(_) | Value::Promise(_) | Value::Namespace(_) => {
+            if ancestors.iter().any(|ancestor| ancestor.equals(&value)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "cyclic JSON value")));
+            }
+            ancestors.push(value.clone());
+            if let Value::Array(array) = &value {
+                output.push(u16::from(b'['));
+                let length = array.len_int();
+                for index in 0..length {
+                    if index != 0 {
+                        output.push(u16::from(b','));
+                    }
+                    let element = get(&value, &Value::Number(index as f64))?;
+                    let key = Value::text_vec(index.to_string().encode_utf16().collect());
+                    if !json_write(element, &key, output, ancestors)? {
+                        output.extend("null".encode_utf16());
+                    }
+                }
+                output.push(u16::from(b']'));
+            } else {
+                let keys = match &value {
+                    Value::Object(object) => object.borrow().keys(),
+                    Value::Namespace(exports) => exports.iter().map(|(key, _)| Value::Text(key.clone())).collect(),
+                    _ => Vec::new(),
+                };
+                output.push(u16::from(b'{'));
+                let mut first = true;
+                for key in keys {
+                    let before = output.len();
+                    if !first {
+                        output.push(u16::from(b','));
+                    }
+                    json_quote(&key.primitive_text()?, output);
+                    output.push(u16::from(b':'));
+                    if json_write(get(&value, &key)?, &key, output, ancestors)? {
+                        first = false;
+                    } else {
+                        output.truncate(before);
+                    }
+                }
+                output.push(u16::from(b'}'));
+            }
+            ancestors.pop();
+        }
+        _ => value.primitive_text_into(output)?,
+    }
+    Ok(true)
+}
+
+fn json_quote(text: &[u16], output: &mut Vec<u16>) {
+    output.push(u16::from(b'"'));
+    let mut units = text.iter().copied().peekable();
+    while let Some(unit) = units.next() {
+        let escape = match unit {
+            0x08 => Some(r"\b"),
+            0x09 => Some(r"\t"),
+            0x0a => Some(r"\n"),
+            0x0c => Some(r"\f"),
+            0x0d => Some(r"\r"),
+            0x22 => Some(r#"\""#),
+            0x5c => Some(r"\\"),
+            _ => None,
+        };
+        if let Some(escape) = escape {
+            output.extend(escape.encode_utf16());
+        } else if (0xd800..=0xdbff).contains(&unit)
+            && let Some(low) = units.next_if(|low| (0xdc00..=0xdfff).contains(low))
+        {
+            output.extend([unit, low]);
+        } else if unit < 0x20 || (0xd800..=0xdfff).contains(&unit) {
+            output.extend(format!("\\u{unit:04x}").encode_utf16());
+        } else {
+            output.push(unit);
+        }
+    }
+    output.push(u16::from(b'"'));
 }
