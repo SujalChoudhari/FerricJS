@@ -30,7 +30,15 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project
   ```
-- **Build with the embedded Boa engine (for runtime source loading, `ferric:*`, `rust:*`)**:
+- **Build with `FerricVM` forced alongside direct AOT (for dynamic `eval` / `Function` / `globalThis` lookup)**:
+  ```sh
+  ./target/debug/shipment build --release --vm input.js -o my-vm-app
+  ```
+- **Forbid bundling `FerricVM` (strictly require pure native AOT)**:
+  ```sh
+  ./target/debug/shipment build --release --aot-only input.js -o my-aot-app
+  ```
+- **Build with the embedded Boa engine (for runtime module loading, `ferric:*`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -77,8 +85,7 @@ Callable values share `Function.prototype`. The prototype provides
 constructor link is available for reflection. Ordinary objects can
 inherit from callable prototypes. `new String(value)` creates a wrapper
 with indexed characters, a read-only length, and room for own properties.
-Runtime-created source through the Function constructor remains deferred. The direct runtime
-provides `Object.prototype.toString`, generic `Array.prototype.map` for
+Runtime-created JavaScript through direct/indirect `eval` and `new Function(...)` automatically bundles `FerricVM` (+ `boa_parser`) alongside native AOT with a build-time warning (pass `--aot-only` to forbid bundling the VM/parser, or `--vm` to force it). The direct runtime provides `Object.prototype.toString`, generic `Array.prototype.map` for
 arrays and ordinary array-like objects, and compact `JSON.stringify`
 for native values. JSON replacers and indentation are pending.
 

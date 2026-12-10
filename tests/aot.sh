@@ -61,3 +61,20 @@ JS
 "$scratch/values" > "$scratch/values.out"
 node "$scratch/values.js" > "$scratch/values.reference"
 cmp "$scratch/values.reference" "$scratch/values.out"
+
+cat > "$scratch/vm.js" <<'JS'
+const x = 10;
+console.log(eval("x * 3 + 7"));
+console.log((0, eval)("20 + 22"));
+const fn = new Function("a", "b", "return (a * 3 + b) % 1000000007;");
+console.log(fn(10, 5));
+console.log(fn.toString().includes("return (a * 3 + b)"));
+JS
+if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
+    echo 'AOT-only build unexpectedly accepted eval/Function' >&2
+    exit 1
+fi
+"$shipment" build "$scratch/vm.js" -o "$scratch/vm-bin" | grep -F 'direct Rust compilation + FerricVM'
+"$scratch/vm-bin" > "$scratch/vm.out"
+node "$scratch/vm.js" > "$scratch/vm.reference"
+cmp "$scratch/vm.reference" "$scratch/vm.out"

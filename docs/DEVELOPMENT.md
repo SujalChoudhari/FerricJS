@@ -7,7 +7,9 @@
 | [src/aot_inference.rs](file:///tmp/ferricjs-aoc/src/aot_inference.rs) | Flow- and call-graph type inference, tuple element tracking, `UnboxedVec` / `Vec<i32>` / `Vec<i64>` / conditional-alias analysis |
 | [src/dynamic_aot.rs](file:///tmp/ferricjs-aoc/src/dynamic_aot.rs) | Direct JS AST -> specialized Rust codegen |
 | [templates/aot/runtime.rs](file:///tmp/ferricjs-aoc/templates/aot/runtime.rs) | Native AOT runtime (`Value`, `JsText`, `ArrayHandle`, `FxBuildHasher`, unboxed `vec_*` / `str_*` / `fmod_fast` helpers) |
+| [templates/aot/ferric_vm.rs](file:///root/RustScript/templates/aot/ferric_vm.rs) | Pure-Rust `FerricVM` bytecode compiler & executor over `runtime::Value` and `runtime::Binding` (zero-alloc `exec_sync_fast` path, `EvalScope`, generator/async frame suspension) |
 | [templates/aot/Cargo.toml](file:///tmp/ferricjs-aoc/templates/aot/Cargo.toml) | Emitted binary Cargo manifest (`ryu-js` dependency, `codegen-units = 1` release profile) |
+| [templates/aot/Cargo.vm.toml](file:///root/RustScript/templates/aot/Cargo.vm.toml) | Emitted Cargo manifest when `FerricVM` needs runtime `boa_parser` (`--features parser`, LTO + `panic = "abort"` + `strip = true`) |
 | [src/host.rs](file:///tmp/ferricjs-aoc/src/host.rs) | `HostModuleLoader`, `native_module`, standalone `ferric:*` capabilities, and `HostEventLoop` (`setTimeout`, `clearTimeout`, `queueMicrotask`, `performance.now`) |
 | [src/lib.rs](file:///tmp/ferricjs-aoc/src/lib.rs) | Library embedding API (`Context`, `evaluate_script`, `evaluate_module`, `run_jobs`) |
 | [src/main.rs](file:///tmp/ferricjs-aoc/src/main.rs) | `shipment` CLI (`check`, `emit-rust`, `build`) |
@@ -78,6 +80,22 @@ Platform: Linux x86-64 (`glibc 2.39`, `AMD EPYC 9354P`), `rustc 1.98.1`, `Node v
 - **15/15 faster** in `typed` than `--no-type-specialization` (up to **10.35×** on `2022-24` and **7.41×** on `2022-17`).
 - **11/15 faster than Node on CLI**; **7/15 faster on solver-only** (highlights: `2024-21` `5.36×`, `2022-17` `3.82×`, `2021-19` `1.77×`, `2023-25` `1.73×`, `2015-22` `1.37×`, `2024-24` `1.32×`, `2020-20` `1.01×`).
 - Full tables and reproduction commands are in [AOC-BENCHMARK.md](file:///tmp/ferricjs-aoc/benchmarks/AOC-BENCHMARK.md).
+
+---
+
+### Hybrid AOT + `FerricVM` Benchmarks (vs. Bun 1.4.5 & Node v24.21.0)
+
+Static compute stays compiled to native Rust AOT while `eval` / `new Function(...)` execute in `FerricVM` directly on `runtime::Value` and `runtime::Binding`:
+
+| Workload | FerricJS Size | FerricJS Time | FerricJS RSS | Bun 1.4.5 Time (RSS) | Node v24.21.0 Time (RSS) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure AOT startup (`console.log(42)`) | **0.35 MiB** | **1.40 ms** | **2.00 MiB** | 11.74 ms (21.75 MiB) | 43.26 ms (43.12 MiB) |
+| `FerricVM` startup (`new Function`) | **2.28 MiB** | **2.34 ms** | **4.12 MiB** | 11.39 ms (22.25 MiB) | 41.55 ms (43.18 MiB) |
+| Hybrid AOT+VM compute (`20M` iter + `new Function` rule) | **2.31 MiB** | **71.17 ms** | **4.25 MiB** | 86.62 ms (30.38 MiB) | 123.12 ms (50.80 MiB) |
+| Dynamic `eval` + `500k` `Function` calls (cached) | **2.32 MiB** | 192.58 ms | **4.12 MiB** | 18.11 ms (31.38 MiB) | 60.06 ms (52.30 MiB) |
+| Dynamic `eval` + `500k` `Function` calls (3k uncached) | **2.32 MiB** | 200.77 ms | **5.50 MiB** | 31.71 ms (36.38 MiB) | 70.24 ms (54.55 MiB) |
+
+*(Note: When `eval` is not in the same lexical scope as a hot loop, `FerricJS` keeps `specialize = true` for static functions — e.g., Hybrid AOT+VM compute beats both Bun and Node while using **7×–12× less RSS**.)*
 
 ---
 

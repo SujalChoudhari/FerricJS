@@ -174,24 +174,74 @@ impl Visitor<'_> for ReferencedNames {
     }
 }
 
+pub struct LoweredScript {
+    pub rust: String,
+    pub uses_ferric_vm: bool,
+    pub vm_needs_parser: bool,
+}
+
+struct EvalOrDynamicFinder {
+    eval: Option<Sym>,
+}
+
+impl Visitor<'_> for EvalOrDynamicFinder {
+    type BreakTy = ();
+
+    fn visit_identifier(&mut self, name: &Identifier) -> ControlFlow<()> {
+        if Some(name.sym()) == self.eval {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn lower(source: &str, specialize: bool) -> Result<String> {
+    Ok(lower_with_vm(source, specialize, false, false)?.rust)
+}
+
+pub fn lower_with_vm(
+    source: &str,
+    specialize: bool,
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+) -> Result<LoweredScript> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let items = script.statements().statements();
+    let mut eval_finder = EvalOrDynamicFinder {
+        eval: interner.get("eval"),
+    };
+    let has_direct_eval = allow_ferric_vm
+        && items
+            .iter()
+            .any(|item| item.visit_with(&mut eval_finder).is_break());
     // Closures can mutate captured bindings, and unwinding can bypass assignments.
-    let shared_bindings = items.iter().any(|item| {
-        item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
-    });
-    let lowered = lower_items(&script, &interner, specialize, shared_bindings);
+    // Note: `new Function(...)` only accesses global scope, so it does not require shared_bindings.
+    let shared_bindings = force_ferric_vm
+        || has_direct_eval
+        || items.iter().any(|item| {
+            item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
+        });
+    let lowered = lower_items(
+        &script,
+        &interner,
+        specialize,
+        shared_bindings,
+        allow_ferric_vm,
+        force_ferric_vm,
+    );
     if shared_bindings {
         lowered
     } else {
         // Direct calls keep their specialized signatures. A function used as
         // a value requires the general calling convention and lexical slots.
         lowered.or_else(|original| {
-            lower_items(&script, &interner, false, true).map_err(|_| original)
+            lower_items(&script, &interner, false, true, allow_ferric_vm, force_ferric_vm)
+                .map_err(|_| original)
         })
     }
 }
@@ -283,10 +333,15 @@ fn lower_items(
     interner: &Interner,
     specialize: bool,
     shared_bindings: bool,
-) -> Result<String> {
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+) -> Result<LoweredScript> {
     let items = script.statements().statements();
     let specialize = specialize && !shared_bindings;
     let mut compiler = Compiler::new(interner, specialize, shared_bindings);
+    compiler.allow_ferric_vm = allow_ferric_vm;
+    compiler.uses_ferric_vm.set(force_ferric_vm);
+    compiler.vm_needs_parser.set(force_ferric_vm);
     compiler.strict = script.strict();
     let intrinsics = compiler.intrinsics;
     if !shared_bindings {
@@ -309,11 +364,11 @@ fn lower_items(
         let functions = items.iter().filter_map(function).collect::<Vec<_>>();
         compiler.signatures = aot_inference::signatures(items, &functions, intrinsics);
     }
-    let mut out = String::from(RUST_PREAMBLE);
+    let mut body = String::new();
     if !shared_bindings {
         for item in items {
             if let Some(function) = function(item) {
-                compiler.function(function, &mut out)?;
+                compiler.function(function, &mut body)?;
             }
         }
     }
@@ -322,20 +377,32 @@ fn lower_items(
     } else {
         Facts::default()
     };
-    out.push_str("fn run() -> JsResult<Value> {\n");
+    body.push_str("fn run() -> JsResult<Value> {\n");
+    if force_ferric_vm {
+        body.push_str("ferric_vm::install_globals()?;\n");
+    }
     let mut locals = Locals::new();
     if shared_bindings {
-        compiler.declare_var_scope(var_declared_names(script), items, &Locals::new(), &mut locals, &mut out)?;
+        compiler.declare_var_scope(var_declared_names(script), items, &Locals::new(), &mut locals, &mut body)?;
     }
-    compiler.declare_shared_scope(items, &mut locals, &mut out)?;
+    compiler.declare_shared_scope(items, &mut locals, &mut body)?;
     for item in items {
         if function(item).is_none() {
-            compiler.item(item, &mut locals, false, &mut out)?;
+            compiler.item(item, &mut locals, false, &mut body)?;
         }
     }
-    out.push_str("Ok(Value::Undefined)\n}\n");
-    out.push_str(RUST_MAIN);
-    Ok(out)
+    body.push_str("Ok(Value::Undefined)\n}\n");
+    body.push_str(RUST_MAIN);
+    let mut out = String::from(RUST_PREAMBLE);
+    if compiler.uses_ferric_vm.get() {
+        out.push_str("mod ferric_vm;\n");
+    }
+    out.push_str(&body);
+    Ok(LoweredScript {
+        rust: out,
+        uses_ferric_vm: compiler.uses_ferric_vm.get(),
+        vm_needs_parser: compiler.vm_needs_parser.get(),
+    })
 }
 
 fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
@@ -392,6 +459,9 @@ struct Compiler<'a> {
     new_target: &'static str,
     test_host: bool,
     module_referrer: Option<usize>,
+    allow_ferric_vm: bool,
+    uses_ferric_vm: std::cell::Cell<bool>,
+    vm_needs_parser: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,6 +526,9 @@ impl<'a> Compiler<'a> {
             test_host: false,
             module_referrer: None,
             specialize,
+            allow_ferric_vm: false,
+            uses_ferric_vm: std::cell::Cell::new(false),
+            vm_needs_parser: std::cell::Cell::new(false),
         }
     }
 
@@ -3185,6 +3258,16 @@ impl<'a> Compiler<'a> {
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
                         Some("String") => "runtime::string_function()".into(),
+                        Some("eval") if self.allow_ferric_vm => {
+                            self.uses_ferric_vm.set(true);
+                            self.vm_needs_parser.set(true);
+                            "Value::compiled_function(false, |_, _, args| ferric_vm::indirect_eval(args))".into()
+                        }
+                        Some("Function") if self.allow_ferric_vm => {
+                            self.uses_ferric_vm.set(true);
+                            self.vm_needs_parser.set(true);
+                            "Value::compiled_function(true, |_, _, args| ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, args))".into()
+                        }
                         Some("Function") => "runtime::function_constructor()".into(),
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
@@ -3777,6 +3860,9 @@ impl<'a> Compiler<'a> {
                 }
                 let left = self.expression(binary.lhs(), locals)?;
                 let right = self.expression(binary.rhs(), locals)?;
+                if matches!(binary.op(), BinaryOp::Comma) {
+                    return Ok(format!("{{ let _ = {left}; {right} }}"));
+                }
                 binary_code(binary.op(), &left, &right).ok_or_else(unsupported)?
             }
             Expression::Call(call) => {
@@ -3824,10 +3910,48 @@ impl<'a> Compiler<'a> {
                         format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
                     }
                     Expression::Identifier(name)
+                        if !self.shared_bindings && locals.contains_key(&name.sym()) =>
+                    {
+                        format!("v{}.clone().call(&[{}])?", name.sym().get(), args.join(", "))
+                    }
+                    Expression::Identifier(name)
                         if !locals.contains_key(&name.sym()) && self.error_name(name.sym()).is_some() =>
                     {
                         let name = self.error_name(name.sym()).unwrap();
                         format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
+                    }
+                    Expression::Identifier(name)
+                        if self.allow_ferric_vm
+                            && !locals.contains_key(&name.sym())
+                            && self.name(name.sym()) == Some("eval") =>
+                    {
+                        self.uses_ferric_vm.set(true);
+                        self.vm_needs_parser.set(true);
+                        let mut env_pairs = Vec::new();
+                        for sym in locals.keys() {
+                            if let Some(ident) = self.name(*sym) {
+                                env_pairs.push(format!("({ident:?}, v{}.clone())", sym.get()));
+                            }
+                        }
+                        format!(
+                            "ferric_vm::direct_eval(&[{}], &[{}], {}, {})?",
+                            args.join(", "),
+                            env_pairs.join(", "),
+                            self.strict,
+                            self.receiver,
+                        )
+                    }
+                    Expression::Identifier(name)
+                        if self.allow_ferric_vm
+                            && !locals.contains_key(&name.sym())
+                            && self.name(name.sym()) == Some("Function") =>
+                    {
+                        self.uses_ferric_vm.set(true);
+                        self.vm_needs_parser.set(true);
+                        format!(
+                            "ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, &[{}])?",
+                            args.join(", "),
+                        )
                     }
                     Expression::Identifier(name) => {
                         match (self.name(name.sym()), args.as_slice()) {
@@ -3993,6 +4117,19 @@ impl<'a> Compiler<'a> {
                     && self.name(name.sym()) == Some("Function")
                     && !locals.contains_key(&name.sym())
                 {
+                    if self.allow_ferric_vm {
+                        self.uses_ferric_vm.set(true);
+                        self.vm_needs_parser.set(true);
+                        let args = call
+                            .args()
+                            .iter()
+                            .map(|arg| self.expression(arg, locals))
+                            .collect::<Result<Vec<_>>>()?;
+                        return Ok(format!(
+                            "ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, &[{}])?",
+                            args.join(", "),
+                        ));
+                    }
                     return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
                 }
                 if let Expression::Identifier(name) = call.function()
@@ -4062,6 +4199,9 @@ impl<'a> Compiler<'a> {
             new_target: "js_new_target.clone()",
             test_host: self.test_host,
             module_referrer: self.module_referrer,
+            allow_ferric_vm: self.allow_ferric_vm,
+            uses_ferric_vm: std::cell::Cell::new(false),
+            vm_needs_parser: std::cell::Cell::new(false),
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");
@@ -4173,6 +4313,12 @@ impl<'a> Compiler<'a> {
             expression.push_str("}))\n");
         }
         expression.push_str("})\n}");
+        if compiler.uses_ferric_vm.get() {
+            self.uses_ferric_vm.set(true);
+        }
+        if compiler.vm_needs_parser.get() {
+            self.vm_needs_parser.set(true);
+        }
         Ok(expression)
     }
 }

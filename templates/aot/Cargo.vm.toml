@@ -1,0 +1,21 @@
+[package]
+name = "ferricjs-program"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+
+[features]
+default = []
+parser = ["dep:boa_ast", "dep:boa_interner", "dep:boa_parser"]
+
+[dependencies]
+ryu-js = "=1.0.4"
+boa_ast = { version = "=0.22.0", optional = true }
+boa_interner = { version = "=0.22.0", optional = true }
+boa_parser = { version = "=0.22.0", optional = true }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

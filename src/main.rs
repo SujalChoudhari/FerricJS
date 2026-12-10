@@ -41,6 +41,9 @@ enum Command {
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
+        /// Force bundling FerricVM alongside direct Rust compilation.
+        #[arg(long, conflicts_with = "embedded")]
+        vm: bool,
         /// Disable inference-based native specialization.
         #[arg(long, conflicts_with = "embedded")]
         no_type_specialization: bool,
@@ -58,6 +61,9 @@ enum Command {
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
+        /// Force bundling FerricVM alongside direct Rust compilation.
+        #[arg(long, conflicts_with = "embedded", conflicts_with = "aot_only")]
+        vm: bool,
         /// Disable inference-based native specialization.
         #[arg(long, conflicts_with = "embedded")]
         no_type_specialization: bool,
@@ -114,6 +120,8 @@ fn run(command: Command) -> Result<()> {
                             modules,
                             config,
                             direct_rust: None,
+                            uses_ferric_vm: false,
+                            vm_needs_parser: false,
                         },
                     )?;
                     cargo_command()
@@ -136,9 +144,10 @@ fn run(command: Command) -> Result<()> {
             input,
             output,
             embedded,
+            vm,
             no_type_specialization,
         } => {
-            let program = read_program(&input, embedded, !no_type_specialization, &[])?;
+            let program = read_program(&input, embedded, false, vm, !no_type_specialization, &[])?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -156,9 +165,10 @@ fn run(command: Command) -> Result<()> {
         Command::Build {
             input,
             output,
-            aot_only: _,
+            aot_only,
             test_script,
             embedded,
+            vm,
             release,
             no_type_specialization,
         } => {
@@ -167,13 +177,13 @@ fn run(command: Command) -> Result<()> {
             for script in &test_script {
                 validate_executable_destination(script, &output)?;
             }
-            let program = read_program(&input, embedded, !no_type_specialization, &test_script)?;
+            let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
             for (module, _) in &program.modules {
                 validate_executable_destination(module, &output)?;
             }
             let workspace = tempfile::tempdir()?;
             write_project(workspace.path(), &program)?;
-            let executable = compile(workspace.path(), release)?;
+            let executable = compile(workspace.path(), release, program.vm_needs_parser)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let staged_executable = staging.path().join("program");
             fs::copy(executable, &staged_executable)?;
@@ -191,12 +201,16 @@ struct Program {
     source: String,
     modules: Vec<(PathBuf, String)>,
     direct_rust: Option<String>,
+    uses_ferric_vm: bool,
+    vm_needs_parser: bool,
     config: native_config::Config,
 }
 
 impl Program {
     fn execution_path(&self) -> &'static str {
-        if self.direct_rust.is_some() {
+        if self.uses_ferric_vm {
+            "direct Rust compilation + FerricVM"
+        } else if self.direct_rust.is_some() {
             "direct Rust compilation"
         } else {
             "embedded Boa runtime"
@@ -204,7 +218,14 @@ impl Program {
     }
 }
 
-fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[PathBuf]) -> Result<Program> {
+fn read_program(
+    input: &Path,
+    embedded: bool,
+    aot_only: bool,
+    vm: bool,
+    specialize: bool,
+    test_scripts: &[PathBuf],
+) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
     let preludes = test_scripts.iter()
@@ -225,31 +246,67 @@ fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[
     if entry.to_str().is_none() || modules.iter().any(|(path, _)| path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
     }
+    let mut uses_ferric_vm = false;
+    let mut vm_needs_parser = false;
     let direct_rust = if embedded {
         None
     } else {
-        Some(
-            match source_type {
-                SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source),
-                SourceType::Script if specialize => {
-                    aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
+        let rust = match source_type {
+            SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source),
+            SourceType::Script => {
+                let allow_vm = !aot_only;
+                if vm {
+                    dynamic_aot::lower_with_vm(&source, specialize, true, true).map(|lowered| {
+                        uses_ferric_vm = lowered.uses_ferric_vm;
+                        vm_needs_parser = lowered.vm_needs_parser;
+                        lowered.rust
+                    })
+                } else if specialize {
+                    aot::lower(&source).or_else(|_| {
+                        dynamic_aot::lower_with_vm(&source, true, allow_vm, false).map(|lowered| {
+                            uses_ferric_vm = lowered.uses_ferric_vm;
+                            vm_needs_parser = lowered.vm_needs_parser;
+                            lowered.rust
+                        })
+                    })
+                } else {
+                    dynamic_aot::lower_with_vm(&source, false, allow_vm, false).map(|lowered| {
+                        uses_ferric_vm = lowered.uses_ferric_vm;
+                        vm_needs_parser = lowered.vm_needs_parser;
+                        lowered.rust
+                    })
                 }
-                SourceType::Script => dynamic_aot::lower(&source, false),
-                SourceType::Module => module_aot::lower(&entry, &modules, &preludes),
             }
-            .map_err(|reason| {
-                format!(
-                    "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
+            SourceType::Module => module_aot::lower(&entry, &modules, &preludes),
+        }
+        .map_err(|reason| {
+            format!(
+                "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
+                input.display()
+            )
+        })?;
+        if uses_ferric_vm {
+            if vm_needs_parser {
+                eprintln!(
+                    "warning: {}: bundling FerricVM (+ boa_parser) for runtime JavaScript source; pass --aot-only to forbid",
                     input.display()
-                )
-            })?,
-        )
+                );
+            } else {
+                eprintln!(
+                    "warning: {}: bundling FerricVM bytecode runtime; pass --aot-only to forbid",
+                    input.display()
+                );
+            }
+        }
+        Some(rust)
     };
     Ok(Program {
         entry,
         source,
         modules,
         direct_rust,
+        uses_ferric_vm,
+        vm_needs_parser,
         config,
     })
 }
@@ -313,14 +370,25 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
     let src = directory.join("src");
     fs::create_dir_all(&src)?;
     if let Some(rust) = &program.direct_rust {
-        fs::write(
-            directory.join("Cargo.toml"),
-            include_str!("../templates/aot/Cargo.toml"),
-        )?;
-        fs::write(
-            directory.join("Cargo.lock"),
-            include_str!("../templates/aot/Cargo.lock"),
-        )?;
+        if program.vm_needs_parser {
+            fs::write(
+                directory.join("Cargo.toml"),
+                include_str!("../templates/aot/Cargo.vm.toml"),
+            )?;
+            fs::write(
+                directory.join("Cargo.lock"),
+                include_str!("../templates/aot/Cargo.vm.lock"),
+            )?;
+        } else {
+            fs::write(
+                directory.join("Cargo.toml"),
+                include_str!("../templates/aot/Cargo.toml"),
+            )?;
+            fs::write(
+                directory.join("Cargo.lock"),
+                include_str!("../templates/aot/Cargo.lock"),
+            )?;
+        }
         fs::write(
             directory.join("README.md"),
             include_str!("../templates/aot/README.md"),
@@ -338,6 +406,12 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             src.join("modules.rs"),
             include_str!("../templates/aot/modules.rs"),
         )?;
+        if program.uses_ferric_vm {
+            fs::write(
+                src.join("ferric_vm.rs"),
+                include_str!("../templates/aot/ferric_vm.rs"),
+            )?;
+        }
         return Ok(());
     }
 
@@ -349,6 +423,7 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
     fs::write(directory.join("Cargo.toml"), manifest)?;
     fs::write(directory.join("Cargo.lock"), include_str!("../Cargo.lock"))?;
     fs::write(src.join("lib.rs"), include_str!("lib.rs"))?;
+    fs::write(src.join("early_errors.rs"), include_str!("early_errors.rs"))?;
     fs::write(src.join("host.rs"), include_str!("host.rs"))?;
     fs::write(
         src.join("main.rs"),
@@ -395,15 +470,19 @@ fn cargo_command() -> Process {
     Process::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-fn compile(directory: &Path, release: bool) -> Result<PathBuf> {
+fn compile(directory: &Path, release: bool, vm_parser: bool) -> Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Process::new(&cargo);
     command.args([
         "build",
         "--locked",
+        "--offline",
         "--no-default-features",
         "--message-format=json-render-diagnostics",
     ]);
+    if vm_parser {
+        command.args(["--features", "parser"]);
+    }
     if release {
         command.arg("--release");
     }

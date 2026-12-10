@@ -853,6 +853,12 @@ fn length_key(key: &[u16]) -> bool {
 #[derive(Clone)]
 pub struct ArrayHandle(Rc<RefCell<ArrayStorage>>);
 
+impl ArrayHandle {
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 enum ArrayStorage {
     Packed(Vec<f64>),
     General(Vec<Value>),
