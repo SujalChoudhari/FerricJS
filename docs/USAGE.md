@@ -72,7 +72,10 @@ prototype chains. Object literals support ordinary and async method syntax
 with dynamic receivers. Classes, `super`, and exotic prototype chains
 remain pending.
 
-Callable values support `.call(receiver, ...args)`. The direct runtime
+Callable values share `Function.prototype`. The prototype provides
+`.call(receiver, ...args)` and `.apply(receiver, arrayLike)`, and its
+constructor link is available for reflection. Runtime-created source
+through the Function constructor remains deferred. The direct runtime
 provides `Object.prototype.toString`, generic `Array.prototype.map` for
 arrays and ordinary array-like objects, and compact `JSON.stringify`
 for native values. JSON replacers and indentation are pending.

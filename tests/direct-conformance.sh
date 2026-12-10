@@ -55,6 +55,7 @@ for mode in specialized general; do
     compare constructors "$mode"
     compare harness-builtins "$mode"
     compare errors "$mode"
+    compare function-prototype "$mode"
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"
