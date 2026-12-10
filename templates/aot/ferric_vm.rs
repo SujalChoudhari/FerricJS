@@ -30,6 +30,7 @@ pub enum Op {
     StoreLocal(u16),
     LoadBinding(u16),
     StoreBinding(u16),
+    InitBinding(u16),
     LoadGlobal(u16),
     StoreGlobal(u16),
     LoadThis,
@@ -197,6 +198,10 @@ impl VmFrame {
                 Op::StoreBinding(idx) => {
                     let v = self.stack.last().cloned().unwrap_or(Value::Undefined);
                     self.bindings[idx as usize].set(v, true)?;
+                }
+                Op::InitBinding(idx) => {
+                    let v = self.stack.last().cloned().unwrap_or(Value::Undefined);
+                    self.bindings[idx as usize].initialize(v);
                 }
                 Op::LoadGlobal(idx) => {
                     let name = &names[idx as usize];
@@ -570,6 +575,15 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
         "Function" => Some(Value::compiled_function(true, |_, _, args| {
             dynamic_function(FunctionKind::Normal, args)
         })),
+        "AsyncFunction" => Some(Value::compiled_function(true, |_, _, args| {
+            dynamic_function(FunctionKind::Async, args)
+        })),
+        "GeneratorFunction" => Some(Value::compiled_function(true, |_, _, args| {
+            dynamic_function(FunctionKind::Generator, args)
+        })),
+        "AsyncGeneratorFunction" => Some(Value::compiled_function(true, |_, _, args| {
+            dynamic_function(FunctionKind::AsyncGenerator, args)
+        })),
         "eval" => Some(Value::compiled_function(false, |_, _, args| {
             indirect_eval(args)
         })),
@@ -578,6 +592,20 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
         "ReferenceError" => Some(runtime::error_constructor("ReferenceError")),
         "SyntaxError" => Some(runtime::error_constructor("SyntaxError")),
         "RangeError" => Some(runtime::error_constructor("RangeError")),
+        "Promise" => {
+            let ctor = Value::compiled_function(true, |_, _, args| {
+                runtime::promise::construct(args.first().cloned().unwrap_or(Value::Undefined))
+            });
+            let resolve_fn = Value::compiled_function(false, |_, _, args| {
+                Ok(runtime::promise::resolved(args.first().cloned().unwrap_or(Value::Undefined)))
+            });
+            let reject_fn = Value::compiled_function(false, |_, _, args| {
+                Ok(runtime::promise::rejected(args.first().cloned().unwrap_or(Value::Undefined)))
+            });
+            let _ = runtime::set(&ctor, &Value::text(&"resolve".encode_utf16().collect::<Vec<_>>()), resolve_fn);
+            let _ = runtime::set(&ctor, &Value::text(&"reject".encode_utf16().collect::<Vec<_>>()), reject_fn);
+            Some(ctor)
+        }
         "parseInt" => Some(Value::compiled_function(false, |_, _, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
             let r = args.get(1).cloned();
@@ -718,6 +746,9 @@ fn exec_sync_fast(
             }
             Op::StoreBinding(idx) => {
                 bindings[idx as usize].set(stack[sp - 1].clone(), true)?;
+            }
+            Op::InitBinding(idx) => {
+                bindings[idx as usize].initialize(stack[sp - 1].clone());
             }
             Op::LoadGlobal(idx) => {
                 stack[sp] = load_global(&names[idx as usize])?;
@@ -1152,9 +1183,38 @@ pub fn install_globals() -> JsResult<()> {
     let fn_ctor = Value::compiled_function(true, |_, _, args| {
         dynamic_function(FunctionKind::Normal, args)
     });
+    let async_fn_ctor = Value::compiled_function(true, |_, _, args| {
+        dynamic_function(FunctionKind::Async, args)
+    });
+    let gen_fn_ctor = Value::compiled_function(true, |_, _, args| {
+        dynamic_function(FunctionKind::Generator, args)
+    });
+    let async_gen_fn_ctor = Value::compiled_function(true, |_, _, args| {
+        dynamic_function(FunctionKind::AsyncGenerator, args)
+    });
     runtime::set(&g, &Value::text(&"eval".encode_utf16().collect::<Vec<_>>()), eval_fn)?;
     runtime::set(&g, &Value::text(&"Function".encode_utf16().collect::<Vec<_>>()), fn_ctor)?;
+    runtime::set(&g, &Value::text(&"AsyncFunction".encode_utf16().collect::<Vec<_>>()), async_fn_ctor)?;
+    runtime::set(&g, &Value::text(&"GeneratorFunction".encode_utf16().collect::<Vec<_>>()), gen_fn_ctor)?;
+    runtime::set(&g, &Value::text(&"AsyncGeneratorFunction".encode_utf16().collect::<Vec<_>>()), async_gen_fn_ctor)?;
     Ok(())
+}
+
+pub fn import_runtime_module(referrer_path: &str, request: &str) -> Value {
+    #[cfg(feature = "parser")]
+    {
+        compiler::load_runtime_module(referrer_path, request)
+    }
+    #[cfg(not(feature = "parser"))]
+    {
+        let _ = (referrer_path, request);
+        runtime::promise::spawn(async move {
+            Err(JsError::Thrown(Value::error(
+                "TypeError",
+                "FerricVM: runtime parser feature is not enabled for dynamic module loading",
+            )))
+        })
+    }
 }
 
 pub fn direct_eval(
@@ -1222,6 +1282,223 @@ mod compiler {
 
     thread_local! {
         static EVAL_CACHE: RefCell<HashMap<(String, bool, usize), Rc<Bytecode>>> = RefCell::new(HashMap::new());
+        static RUNTIME_MODULES: RefCell<HashMap<std::path::PathBuf, Value>> = RefCell::new(HashMap::new());
+    }
+
+    pub fn load_runtime_module(referrer_path: &str, request: &str) -> Value {
+        use std::path::{Component, Path, PathBuf};
+        if !request.starts_with("./") && !request.starts_with("../") {
+            let msg = format!("unsupported runtime module import {request:?}");
+            return runtime::promise::spawn(async move {
+                Err(JsError::Thrown(Value::error("TypeError", msg)))
+            });
+        }
+        let base = Path::new(referrer_path).parent().unwrap_or_else(|| Path::new("."));
+        let joined = base.join(request);
+        let mut norm = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                Component::ParentDir => { norm.pop(); }
+                Component::CurDir => {}
+                other => norm.push(other),
+            }
+        }
+        let canonical = std::fs::canonicalize(&norm).unwrap_or(norm);
+        if let Some(cached) = RUNTIME_MODULES.with(|m| m.borrow().get(&canonical).cloned()) {
+            return cached;
+        }
+        let source = match std::fs::read_to_string(&canonical) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("failed to load module {request:?}: {err}");
+                return runtime::promise::spawn(async move {
+                    Err(JsError::Thrown(Value::error("TypeError", msg)))
+                });
+            }
+        };
+        let promise = eval_runtime_module(&source, &canonical);
+        RUNTIME_MODULES.with(|m| {
+            m.borrow_mut().insert(canonical, promise.clone());
+        });
+        promise
+    }
+
+    fn eval_runtime_module(source: &str, _path: &std::path::Path) -> Value {
+        use boa_ast::{ModuleItem, ModuleItemList};
+        let mut interner = Interner::default();
+        let scope = Scope::new_global();
+        let module = match Parser::new(Source::from_bytes(source)).parse_module(&scope, &mut interner) {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = err.to_string();
+                return runtime::promise::spawn(async move {
+                    Err(JsError::Thrown(Value::error("SyntaxError", msg)))
+                });
+            }
+        };
+
+        let mut items: Vec<StatementListItem> = Vec::new();
+        let mut exported_names: Vec<(String, Sym)> = Vec::new();
+        let mut default_sym: Option<Sym> = None;
+        let mut default_expr: Option<Expression> = None;
+
+        let list: &ModuleItemList = module.items();
+        for item in list.items() {
+            match item {
+                ModuleItem::StatementListItem(s) => items.push(s.clone()),
+                ModuleItem::ExportDeclaration(exp) => {
+                    use boa_ast::declaration::ExportDeclaration;
+                    match exp.as_ref() {
+                        ExportDeclaration::Declaration(decl) => {
+                            match decl {
+                                Declaration::Lexical(LexicalDeclaration::Let(vars))
+                                | Declaration::Lexical(LexicalDeclaration::Const(vars)) => {
+                                    for v in vars.as_ref() {
+                                        if let AstBinding::Identifier(id) = v.binding() {
+                                            let sym = id.sym();
+                                            let s = interner.resolve_expect(sym);
+                                            let name = s.utf8().map(str::to_owned).unwrap_or_else(|| String::from_utf16_lossy(s.utf16()));
+                                            exported_names.push((name, sym));
+                                        }
+                                    }
+                                }
+                                Declaration::FunctionDeclaration(f) => {
+                                    let sym = f.name().sym();
+                                    let s = interner.resolve_expect(sym);
+                                    let name = s.utf8().map(str::to_owned).unwrap_or_else(|| String::from_utf16_lossy(s.utf16()));
+                                    exported_names.push((name, sym));
+                                }
+                                _ => {}
+                            }
+                            items.push(StatementListItem::Declaration(Box::new(decl.clone())));
+                        }
+                        ExportDeclaration::DefaultFunctionDeclaration(f) => {
+                            let sym = f.name().sym();
+                            default_sym = Some(sym);
+                            items.push(StatementListItem::Declaration(Box::new(
+                                Declaration::FunctionDeclaration(f.clone()),
+                            )));
+                        }
+                        ExportDeclaration::DefaultAssignmentExpression(expr) => {
+                            let sym = interner.get_or_intern("__ferric_default__");
+                            default_sym = Some(sym);
+                            default_expr = Some(expr.clone());
+                        }
+                        _ => {
+                            return runtime::promise::spawn(async move {
+                                Err(JsError::Thrown(Value::error(
+                                    "SyntaxError",
+                                    "unsupported export syntax in runtime module",
+                                )))
+                            });
+                        }
+                    }
+                }
+                ModuleItem::ImportDeclaration(_) => {
+                    return runtime::promise::spawn(async move {
+                        Err(JsError::Thrown(Value::error(
+                            "SyntaxError",
+                            "static import inside runtime-loaded module is not yet supported",
+                        )))
+                    });
+                }
+            }
+        }
+
+        let mut env_bindings: Vec<(String, Binding)> = Vec::new();
+        for (name, _) in &exported_names {
+            env_bindings.push((name.clone(), Binding::uninitialized()));
+        }
+        if default_sym.is_some() {
+            env_bindings.push(("__ferric_default__".to_string(), Binding::uninitialized()));
+        }
+
+        let mut ns_entries: Vec<(runtime::JsText, Binding)> = Vec::new();
+        for (i, (name, _)) in exported_names.iter().enumerate() {
+            ns_entries.push((
+                runtime::JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                env_bindings[i].1.clone(),
+            ));
+        }
+        if let Some(_) = default_sym {
+            let b = env_bindings.last().unwrap().1.clone();
+            ns_entries.push((
+                runtime::JsText::Static(&[100, 101, 102, 97, 117, 108, 116]),
+                b,
+            ));
+        }
+
+        let env_refs: Vec<(&str, Binding)> = env_bindings
+            .iter()
+            .map(|(k, b)| (k.as_str(), b.clone()))
+            .collect();
+        let has_await = source.contains("await");
+        let kind = if has_await {
+            FunctionKind::Async
+        } else {
+            FunctionKind::Normal
+        };
+        let mut bc = match compile_body(&items, &[], &env_refs, kind, true, None, &interner) {
+            Ok(bc) => bc,
+            Err(err) => {
+                return runtime::promise::spawn(async move {
+                    Err(JsError::Thrown(Value::error("SyntaxError", err)))
+                });
+            }
+        };
+        if let Some(expr) = default_expr {
+            let mut emitter = Emitter {
+                interner: &interner,
+                ops: Vec::new(),
+                consts: bc.consts,
+                names: bc.names,
+                name_map: HashMap::new(),
+                params: HashMap::new(),
+                locals: HashMap::new(),
+                env_syms: env_refs.iter().filter_map(|(k, _)| interner.get(*k).map(|s| (s, (*k).to_string()))).collect(),
+                captured: HashMap::new(),
+                captured_names: bc.captured_names,
+                loops: Vec::new(),
+                strict: true,
+            };
+            for (i, n) in emitter.captured_names.iter().enumerate() {
+                if let Some(s) = interner.get(n.as_str()) {
+                    emitter.captured.insert(s, i as u16);
+                }
+            }
+            if let Err(err) = emitter.compile_expr(&expr) {
+                return runtime::promise::spawn(async move {
+                    Err(JsError::Thrown(Value::error("SyntaxError", err)))
+                });
+            }
+            if let Some(sym) = default_sym
+                && let Some(b_slot) = emitter.get_or_capture_binding(sym)
+            {
+                emitter.ops.push(Op::InitBinding(b_slot));
+                emitter.ops.push(Op::Pop);
+            }
+            // Splice default export init before trailing LoadConst(Undefined)+Return
+            let insert_at = bc.ops.len().saturating_sub(2);
+            bc.ops.splice(insert_at..insert_at, emitter.ops);
+            bc.consts = emitter.consts;
+            bc.names = emitter.names;
+            bc.captured_names = emitter.captured_names;
+        }
+        let bc = Rc::new(bc);
+        let bindings: Vec<Binding> = bc
+            .captured_names
+            .iter()
+            .filter_map(|name| env_refs.iter().find(|(k, _)| *k == name).map(|(_, b)| b.clone()))
+            .collect();
+        let ns = Value::namespace(ns_entries);
+        match exec_bytecode(bc, Value::Undefined, &[], bindings) {
+            Ok(Value::Promise(p)) => runtime::promise::spawn(async move {
+                runtime::promise::await_value(Value::Promise(p)).await?;
+                Ok(ns)
+            }),
+            Ok(_) => runtime::promise::resolved(ns),
+            Err(err) => runtime::promise::spawn(async move { Err(err) }),
+        }
     }
 
     pub fn eval_source(
@@ -1434,14 +1711,19 @@ mod compiler {
                         let AstBinding::Identifier(id) = var.binding() else {
                             return Err("unsupported destructuring declaration".into());
                         };
-                        let slot = self.alloc_local(id.sym());
+                        let sym = id.sym();
                         if let Some(init) = var.init() {
                             self.compile_expr(init)?;
                         } else {
                             let idx = self.add_const(ConstVal::Undefined);
                             self.ops.push(Op::LoadConst(idx));
                         }
-                        self.ops.push(Op::StoreLocal(slot));
+                        if let Some(b_slot) = self.get_or_capture_binding(sym) {
+                            self.ops.push(Op::InitBinding(b_slot));
+                        } else {
+                            let slot = self.alloc_local(sym);
+                            self.ops.push(Op::StoreLocal(slot));
+                        }
                         self.ops.push(Op::Pop);
                     }
                 }
@@ -1466,8 +1748,43 @@ mod compiler {
                     )?;
                     let c_idx = self.add_const(ConstVal::Fn(Rc::new(sub_bc)));
                     self.ops.push(Op::MakeClosure(c_idx));
-                    let slot = self.alloc_local(f.name().sym());
-                    self.ops.push(Op::StoreLocal(slot));
+                    let sym = f.name().sym();
+                    if let Some(b_slot) = self.get_or_capture_binding(sym) {
+                        self.ops.push(Op::InitBinding(b_slot));
+                    } else {
+                        let slot = self.alloc_local(sym);
+                        self.ops.push(Op::StoreLocal(slot));
+                    }
+                    self.ops.push(Op::Pop);
+                }
+                Declaration::AsyncFunctionDeclaration(f) => {
+                    let params: Vec<String> = f
+                        .parameters()
+                        .as_ref()
+                        .iter()
+                        .map(|p| match p.variable().binding() {
+                            AstBinding::Identifier(id) => Ok(self.sym_str(id.sym())),
+                            _ => Err("unsupported function param".to_string()),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let sub_bc = compile_body(
+                        f.body().statements(),
+                        &params,
+                        &[],
+                        FunctionKind::Async,
+                        self.strict,
+                        None,
+                        self.interner,
+                    )?;
+                    let c_idx = self.add_const(ConstVal::Fn(Rc::new(sub_bc)));
+                    self.ops.push(Op::MakeClosure(c_idx));
+                    let sym = f.name().sym();
+                    if let Some(b_slot) = self.get_or_capture_binding(sym) {
+                        self.ops.push(Op::InitBinding(b_slot));
+                    } else {
+                        let slot = self.alloc_local(sym);
+                        self.ops.push(Op::StoreLocal(slot));
+                    }
                     self.ops.push(Op::Pop);
                 }
                 _ => return Err("unsupported declaration".into()),

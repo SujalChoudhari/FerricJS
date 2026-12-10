@@ -50,6 +50,11 @@ struct Traversal {
 
 thread_local! {
     static GRAPH: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+    static RUNTIME_LOADER: RefCell<Option<fn(&str, &str) -> Value>> = const { RefCell::new(None) };
+}
+
+pub fn set_runtime_loader(loader: fn(&str, &str) -> Value) {
+    RUNTIME_LOADER.with(|cell| *cell.borrow_mut() = Some(loader));
 }
 
 impl State {
@@ -314,7 +319,24 @@ pub fn import(referrer: usize, specifier: Value, options: Value) -> Value {
         let target = state
             .as_ref()
             .and_then(|state| import_target(state.borrow().modules, referrer, &request));
-        let (Some(state), Some(target)) = (state, target) else {
+        let Some(state) = state else {
+            result.finish(Err(JsError::Thrown(Value::error(
+                "TypeError",
+                format!("module {request:?} is unavailable in the compiled graph"),
+            ))));
+            return;
+        };
+        let Some(target) = target else {
+            let referrer_path = state.borrow().modules[referrer].path;
+            if let Some(loader) = RUNTIME_LOADER.with(|cell| *cell.borrow()) {
+                let loaded = loader(referrer_path, &request);
+                if let Value::Promise(pending) = loaded {
+                    pending.observe(move |outcome| result.finish(outcome));
+                } else {
+                    result.finish(Ok(loaded));
+                }
+                return;
+            }
             result.finish(Err(JsError::Thrown(Value::error(
                 "TypeError",
                 format!("module {request:?} is unavailable in the compiled graph"),

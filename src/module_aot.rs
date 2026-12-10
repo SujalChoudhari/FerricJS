@@ -337,7 +337,18 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
     order.push(index);
 }
 
+#[allow(dead_code)]
 pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
+    Ok(lower_with_vm(entry, sources, test_scripts, false, false)?.rust)
+}
+
+pub fn lower_with_vm(
+    entry: &Path,
+    sources: &[(PathBuf, String)],
+    test_scripts: &[String],
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+) -> Result<dynamic_aot::LoweredScript> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
         let canonical = path
@@ -357,14 +368,16 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut output = String::from(dynamic_aot::RUST_PREAMBLE);
+    let mut uses_ferric_vm = force_ferric_vm;
+    let mut vm_needs_parser = force_ferric_vm;
+    let mut modules_out = String::new();
     let prelude = if test_scripts.is_empty() {
         None
     } else {
         Some(dynamic_aot::lower_test_prelude(test_scripts)?)
     };
     if let Some(prelude) = &prelude {
-        writeln!(output, "fn test_prelude() -> JsResult<Vec<runtime::Binding>> {{\n{}\n}}", prelude.rust).unwrap();
+        writeln!(modules_out, "fn test_prelude() -> JsResult<Vec<runtime::Binding>> {{\n{}\n}}", prelude.rust).unwrap();
     }
     let globals = prelude.as_ref().map(|prelude| prelude.bindings.as_slice());
     for (index, module) in plans.iter().enumerate() {
@@ -383,17 +396,35 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
             };
             bindings.push((symbol, slot, false));
         }
-        let (initialize, evaluate) =
-            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await, index)
-                .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
-        writeln!(output, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
+        let lowered =
+            dynamic_aot::lower_module_body_with_vm(
+                &module.interner,
+                &module.statements,
+                &bindings,
+                globals,
+                module.has_await,
+                index,
+                allow_ferric_vm,
+                force_ferric_vm,
+            )
+            .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
+        uses_ferric_vm |= lowered.uses_ferric_vm;
+        vm_needs_parser |= lowered.vm_needs_parser;
+        let initialize = lowered.initialize;
+        let evaluate = lowered.evaluate;
+        writeln!(modules_out, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
             .unwrap();
         if module.has_await {
-            writeln!(output, "fn eval{index}(bindings: std::rc::Rc<[runtime::Binding]>, globals: std::rc::Rc<[runtime::Binding]>) -> Value {{\nruntime::promise::spawn(async move {{\n{evaluate}\nOk(Value::Undefined)\n}})\n}}").unwrap();
+            writeln!(modules_out, "fn eval{index}(bindings: std::rc::Rc<[runtime::Binding]>, globals: std::rc::Rc<[runtime::Binding]>) -> Value {{\nruntime::promise::spawn(async move {{\n{evaluate}\nOk(Value::Undefined)\n}})\n}}").unwrap();
         } else {
-            writeln!(output, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}").unwrap();
+            writeln!(modules_out, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}").unwrap();
         }
     }
+    let mut output = String::from(dynamic_aot::RUST_PREAMBLE);
+    if uses_ferric_vm {
+        output.push_str("mod ferric_vm;\n");
+    }
+    output.push_str(&modules_out);
     let mut order = Vec::new();
     evaluation_order(
         &plans,
@@ -406,7 +437,14 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
         let mut linked: HashSet<_> = order.iter().copied().collect();
         order.extend((0..plans.len()).filter(|index| linked.insert(*index)));
     }
-    writeln!(output, "fn run() -> JsResult<Value> {{\nlet bindings: Vec<_> = (0..{next_slot}).map(|_| runtime::Binding::uninitialized()).collect();").unwrap();
+    writeln!(output, "fn run() -> JsResult<Value> {{").unwrap();
+    if uses_ferric_vm {
+        output.push_str("runtime::modules::set_runtime_loader(ferric_vm::import_runtime_module);\n");
+        if force_ferric_vm {
+            output.push_str("ferric_vm::install_globals()?;\n");
+        }
+    }
+    writeln!(output, "let bindings: Vec<_> = (0..{next_slot}).map(|_| runtime::Binding::uninitialized()).collect();").unwrap();
     if prelude.is_some() {
         output.push_str("let globals = test_prelude()?;\n");
     } else {
@@ -460,5 +498,9 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
     }
     output.push_str("Ok(Value::Undefined)\n}\n");
     output.push_str(if prelude.is_some() { dynamic_aot::TEST_MAIN } else { dynamic_aot::RUST_MAIN });
-    Ok(output)
+    Ok(dynamic_aot::LoweredScript {
+        rust: output,
+        uses_ferric_vm,
+        vm_needs_parser,
+    })
 }

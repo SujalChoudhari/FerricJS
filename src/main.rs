@@ -277,7 +277,18 @@ fn read_program(
                     })
                 }
             }
-            SourceType::Module => module_aot::lower(&entry, &modules, &preludes),
+            SourceType::Module => module_aot::lower_with_vm(
+                &entry,
+                &modules,
+                &preludes,
+                !aot_only && preludes.is_empty(),
+                vm,
+            )
+            .map(|lowered| {
+                uses_ferric_vm = lowered.uses_ferric_vm;
+                vm_needs_parser = lowered.vm_needs_parser;
+                lowered.rust
+            }),
         }
         .map_err(|reason| {
             format!(

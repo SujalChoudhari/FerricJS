@@ -48,6 +48,14 @@ pub enum ModuleStatement {
     Default(Expression),
 }
 
+pub struct LoweredModuleBody {
+    pub initialize: String,
+    pub evaluate: String,
+    pub uses_ferric_vm: bool,
+    pub vm_needs_parser: bool,
+}
+
+#[allow(dead_code)]
 pub fn lower_module_body(
     interner: &Interner,
     items: &[ModuleStatement],
@@ -56,12 +64,38 @@ pub fn lower_module_body(
     has_await: bool,
     referrer: usize,
 ) -> Result<(String, String)> {
+    let lowered = lower_module_body_with_vm(
+        interner,
+        items,
+        bindings,
+        globals,
+        has_await,
+        referrer,
+        false,
+        false,
+    )?;
+    Ok((lowered.initialize, lowered.evaluate))
+}
+
+pub fn lower_module_body_with_vm(
+    interner: &Interner,
+    items: &[ModuleStatement],
+    bindings: &[(Sym, usize, bool)],
+    globals: Option<&[(Vec<u16>, bool)]>,
+    has_await: bool,
+    referrer: usize,
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+) -> Result<LoweredModuleBody> {
     let mut compiler = Compiler::new(interner, false, true);
     compiler.strict = true;
     compiler.module_referrer = Some(referrer);
     compiler.asynchronous = has_await;
     compiler.receiver = "Value::Undefined";
     compiler.test_host = globals.is_some();
+    compiler.allow_ferric_vm = allow_ferric_vm;
+    compiler.uses_ferric_vm.set(force_ferric_vm);
+    compiler.vm_needs_parser.set(force_ferric_vm);
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {
@@ -108,7 +142,12 @@ pub fn lower_module_body(
             }
         }
     }
-    Ok((initialize, evaluate))
+    Ok(LoweredModuleBody {
+        initialize,
+        evaluate,
+        uses_ferric_vm: compiler.uses_ferric_vm.get(),
+        vm_needs_parser: compiler.vm_needs_parser.get(),
+    })
 }
 
 
@@ -3263,10 +3302,11 @@ impl<'a> Compiler<'a> {
                             self.vm_needs_parser.set(true);
                             "Value::compiled_function(false, |_, _, args| ferric_vm::indirect_eval(args))".into()
                         }
-                        Some("Function") if self.allow_ferric_vm => {
+                        Some(ctor_name) if self.allow_ferric_vm && dynamic_function_kind(ctor_name).is_some() => {
+                            let kind = dynamic_function_kind(ctor_name).unwrap();
                             self.uses_ferric_vm.set(true);
                             self.vm_needs_parser.set(true);
-                            "Value::compiled_function(true, |_, _, args| ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, args))".into()
+                            format!("Value::compiled_function(true, |_, _, args| ferric_vm::dynamic_function({kind}, args))")
                         }
                         Some("Function") => "runtime::function_constructor()".into(),
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
@@ -3289,6 +3329,15 @@ impl<'a> Compiler<'a> {
             }
             Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
                 let referrer = self.module_referrer.ok_or_else(unsupported)?;
+                if self.allow_ferric_vm
+                    && !matches!(
+                        unwrap_parens_expr(call.specifier()),
+                        Expression::Literal(lit) if matches!(lit.kind(), LiteralKind::String(_))
+                    )
+                {
+                    self.uses_ferric_vm.set(true);
+                    self.vm_needs_parser.set(true);
+                }
                 let specifier = self.expression(call.specifier(), locals)?;
                 let options = call.options().map(|options| self.expression(options, locals))
                     .transpose()?.unwrap_or_else(|| "Value::Undefined".into());
@@ -3944,12 +3993,13 @@ impl<'a> Compiler<'a> {
                     Expression::Identifier(name)
                         if self.allow_ferric_vm
                             && !locals.contains_key(&name.sym())
-                            && self.name(name.sym()) == Some("Function") =>
+                            && self.name(name.sym()).and_then(dynamic_function_kind).is_some() =>
                     {
+                        let kind = self.name(name.sym()).and_then(dynamic_function_kind).unwrap();
                         self.uses_ferric_vm.set(true);
                         self.vm_needs_parser.set(true);
                         format!(
-                            "ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, &[{}])?",
+                            "ferric_vm::dynamic_function({kind}, &[{}])?",
                             args.join(", "),
                         )
                     }
@@ -4114,8 +4164,8 @@ impl<'a> Compiler<'a> {
             Expression::New(new_expr) => {
                 let call = new_expr.call();
                 if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
-                    && self.name(name.sym()) == Some("Function")
                     && !locals.contains_key(&name.sym())
+                    && let Some(kind) = self.name(name.sym()).and_then(dynamic_function_kind)
                 {
                     if self.allow_ferric_vm {
                         self.uses_ferric_vm.set(true);
@@ -4126,11 +4176,13 @@ impl<'a> Compiler<'a> {
                             .map(|arg| self.expression(arg, locals))
                             .collect::<Result<Vec<_>>>()?;
                         return Ok(format!(
-                            "ferric_vm::dynamic_function(ferric_vm::FunctionKind::Normal, &[{}])?",
+                            "ferric_vm::dynamic_function({kind}, &[{}])?",
                             args.join(", "),
                         ));
                     }
-                    return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                    if self.name(name.sym()) == Some("Function") {
+                        return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                    }
                 }
                 if let Expression::Identifier(name) = call.function()
                     && self.name(name.sym()) == Some("Array")
@@ -4320,6 +4372,16 @@ impl<'a> Compiler<'a> {
             self.vm_needs_parser.set(true);
         }
         Ok(expression)
+    }
+}
+
+fn dynamic_function_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "Function" => Some("ferric_vm::FunctionKind::Normal"),
+        "AsyncFunction" => Some("ferric_vm::FunctionKind::Async"),
+        "GeneratorFunction" => Some("ferric_vm::FunctionKind::Generator"),
+        "AsyncGeneratorFunction" => Some("ferric_vm::FunctionKind::AsyncGenerator"),
+        _ => None,
     }
 }
 
