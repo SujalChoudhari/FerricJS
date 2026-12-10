@@ -39,6 +39,9 @@ pub const RUST_PREAMBLE: &str =
 pub const RUST_MAIN: &str =
     "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
 
+const TEST_MAIN: &str =
+    "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { runtime::report_test_error(&error); std::process::ExitCode::FAILURE }\n}\n}\n";
+
 pub enum ModuleStatement {
     Item(StatementListItem),
     Default(Expression),
@@ -223,7 +226,7 @@ pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
         }
     }
     out.push_str("Ok(Value::Undefined)\n}\n");
-    out.push_str(RUST_MAIN);
+    out.push_str(TEST_MAIN);
     Ok(out)
 }
 
@@ -729,7 +732,8 @@ impl<'a> Compiler<'a> {
     fn initialize_functions(&self, items: &[StatementListItem], locals: &Locals, out: &mut String) -> Result<()> {
         for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
             let value = self.closure(parameters, body, locals, asynchronous, FunctionKind::Ordinary)?;
-            writeln!(out, "v{}.initialize({value});", symbol.get()).unwrap();
+            let name = self.text(symbol);
+            writeln!(out, "v{}.initialize(({value}).with_function_name({name}));", symbol.get()).unwrap();
         }
         Ok(())
     }

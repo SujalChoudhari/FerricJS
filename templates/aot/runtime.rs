@@ -47,6 +47,35 @@ impl fmt::Display for JsError {
     }
 }
 
+pub fn report_test_error(error: &JsError) {
+    let constructor = match error {
+        JsError::Thrown(Value::Error(error)) => Some(error.name.to_owned()),
+        JsError::Thrown(value) if value.is_object() => {
+            get(value, &Value::static_text(CONSTRUCTOR_KEY)).ok()
+                .filter(|constructor| matches!(constructor, Value::Function(_)))
+                .and_then(|constructor| get(&constructor, &Value::static_text(NAME_KEY)).ok())
+                .and_then(|name| match name {
+                    Value::Text(text) => Some(String::from_utf16_lossy(&text)),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    if let Some(constructor) = constructor {
+        // Quoting keeps arbitrary JavaScript names out of the line protocol.
+        eprintln!("FerricJS:UncaughtConstructor:{constructor:?}");
+    } else {
+        eprintln!("FerricJS:UncaughtConstructor:null");
+    }
+    if let JsError::Thrown(Value::Object(object)) = error
+        && let Some(Value::Text(message)) = object_lookup(object, &[109, 101, 115, 115, 97, 103, 101])
+    {
+        eprintln!("{}", String::from_utf16_lossy(&message));
+    } else {
+        eprintln!("{error}");
+    }
+}
+
 pub enum Completion {
     Normal,
     Return(Value),
@@ -131,6 +160,7 @@ pub struct Callable {
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
+const NAME_KEY: &[u16] = &[110, 97, 109, 101];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
 impl Callable {
@@ -375,6 +405,13 @@ impl Value {
             properties: RefCell::default(),
             constructable,
         }))
+    }
+
+    pub fn with_function_name(self, name: Value) -> Self {
+        if let Self::Function(function) = &self {
+            function.properties.borrow_mut().insert_hidden(JsText::Static(NAME_KEY), name);
+        }
+        self
     }
 
     pub fn call(self, args: &[Value]) -> JsResult<Value> {
