@@ -131,3 +131,7 @@ Error reflection files, initially passed 30 of 182 variants. It recorded
 on a targeted rerun after allowing callable prototypes and boxed String
 receivers. All four Error reflection variants passed, including the
 previously failing `Error.constructor.length` variants.
+
+The complete 182-variant regression rerun passed 38 native executions
+with 144 unsupported variants and zero failures. All 30 prior passes
+were retained.
