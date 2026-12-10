@@ -207,9 +207,6 @@ impl Program {
 fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[PathBuf]) -> Result<Program> {
     let source_type = SourceType::from_path(input);
     let source = read_and_check(input, source_type)?;
-    if !test_scripts.is_empty() && source_type != SourceType::Script {
-        return Err(format!("{}: direct compilation unavailable: test scripts require a Script entry", input.display()).into());
-    }
     let preludes = test_scripts.iter()
         .map(|script| read_and_check(script, SourceType::Script))
         .collect::<Result<Vec<_>>>()?;
@@ -238,7 +235,7 @@ fn read_program(input: &Path, embedded: bool, specialize: bool, test_scripts: &[
                     aot::lower(&source).or_else(|_| dynamic_aot::lower(&source, true))
                 }
                 SourceType::Script => dynamic_aot::lower(&source, false),
-                SourceType::Module => module_aot::lower(&entry, &modules),
+                SourceType::Module => module_aot::lower(&entry, &modules, &preludes),
             }
             .map_err(|reason| {
                 format!(

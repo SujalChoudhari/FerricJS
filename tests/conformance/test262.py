@@ -155,7 +155,7 @@ def build_case(case, source_path, args, env):
         argv = [args.shipment, command, entry, "-o", output]
         if not frontend_only:
             argv.append("--aot-only")
-            if case.variant in {"sloppy", "strict"} and args.native_harness:
+            if case.variant in {"sloppy", "strict", "module"} and args.native_harness:
                 for script in harness_files(case, args.harness):
                     argv.extend(("--test-script", script))
         # Cargo publishes a fixed binary name. Isolate targets so parallel
@@ -219,7 +219,7 @@ def run_case(case, root, args, env):
     if exclusion:
         return Result(case, "skipped", exclusion)
     if case.phase not in {"parse", "resolution"}:
-        has_native_harness = (case.variant in {"strict", "sloppy"}
+        has_native_harness = (case.variant in {"strict", "sloppy", "module"}
                               and getattr(args, "native_harness", False))
         if case.phase == "runtime" and not has_native_harness:
             return Result(case, "unsupported", "native runtime error type reporting")
@@ -296,7 +296,7 @@ def main():
     parser.add_argument("--match", action="append", default=[],
                         help="glob relative to Test262 test/, repeatable")
     parser.add_argument("--native-harness", action="store_true",
-                        help="build non-raw Script cases with the pinned Test262 harness")
+                        help="build non-raw cases with the pinned Test262 harness")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--build-timeout", type=float, default=120)
     parser.add_argument("--run-timeout", type=float, default=10)

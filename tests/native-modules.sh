@@ -28,3 +28,30 @@ docker run --rm --network none \
     --mount "type=bind,source=$scratch/program,target=/native,readonly" \
     ubuntu:24.04 /native > "$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
+
+cat > "$scratch/harness.js" <<'JS'
+var counter = 1;
+let check = function (value) {
+    if (!value) throw "module harness assertion failed";
+    counter++;
+};
+JS
+cat > "$scratch/bridge.mjs" <<'JS'
+export function observe() {
+    check(this === undefined && counter === 1);
+}
+JS
+cat > "$scratch/with-harness.mjs" <<'JS'
+import { observe } from "./bridge.mjs";
+const counter = 3;
+observe();
+check(this === undefined && counter === 3 && globalThis.counter === 2);
+console.log(globalThis.counter);
+JS
+"$shipment" build "$scratch/with-harness.mjs" --test-script "$scratch/harness.js" -o "$scratch/with-harness" |
+    grep -F '(direct Rust compilation)'
+rm "$scratch/harness.js" "$scratch/bridge.mjs" "$scratch/with-harness.mjs"
+docker run --rm --network none \
+    --mount "type=bind,source=$scratch/with-harness,target=/native,readonly" \
+    ubuntu:24.04 /native > "$scratch/actual"
+grep -Fx '3' "$scratch/actual"
