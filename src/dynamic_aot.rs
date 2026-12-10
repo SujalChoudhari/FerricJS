@@ -378,6 +378,7 @@ struct Compiler<'a> {
     signatures: Signatures,
     borrowed_arrays: std::collections::HashSet<Sym>,
     unboxed_vec_params: HashMap<Sym, VecMode>,
+    int_overrides: std::collections::HashSet<Sym>,
     returns_int: bool,
     returns_number: bool,
     returns_number_opt: bool,
@@ -440,6 +441,7 @@ impl<'a> Compiler<'a> {
             signatures: Signatures::default(),
             borrowed_arrays: std::collections::HashSet::new(),
             unboxed_vec_params: HashMap::new(),
+            int_overrides: std::collections::HashSet::new(),
             returns_int: false,
             returns_number: false,
             returns_number_opt: false,
@@ -549,6 +551,7 @@ impl<'a> Compiler<'a> {
         };
         self.borrowed_arrays.clear();
         self.unboxed_vec_params.clear();
+        self.int_overrides.clear();
         let mut setup = String::new();
         let args = parameter_facts
             .iter()
@@ -570,6 +573,14 @@ impl<'a> Compiler<'a> {
                     self.unboxed_vec_params.insert(*sym, VecMode::MutRef);
                     return format!("v{name}: &mut Vec<f64>");
                 }
+                if vec_mode == VecMode::U8Ref {
+                    self.unboxed_vec_params.insert(*sym, VecMode::U8Ref);
+                    return format!("v{name}: &[u8]");
+                }
+                if vec_mode == VecMode::U8MutRef {
+                    self.unboxed_vec_params.insert(*sym, VecMode::U8MutRef);
+                    return format!("v{name}: &mut Vec<u8>");
+                }
                 if vec_mode == VecMode::I32MutRef {
                     self.unboxed_vec_params.insert(*sym, VecMode::I32MutRef);
                     return format!("v{name}: &mut Vec<i32>");
@@ -586,7 +597,7 @@ impl<'a> Compiler<'a> {
                     Fact::Number => ("f64", "Number"),
                     Fact::NumberOrUndefined => ("Option<f64>", "NumberOpt"),
                     Fact::Boolean => ("bool", "Bool"),
-                    Fact::Array | Fact::NumberArray | Fact::NumberMatrix => {
+                    Fact::Array | Fact::U8Array | Fact::NumberArray | Fact::NumberMatrix => {
                         ("runtime::ArrayHandle", "Array")
                     }
                     _ => return format!("mut v{name}: Value"),
@@ -632,6 +643,12 @@ impl<'a> Compiler<'a> {
         out.push_str(&setup);
         let enclosing_strict = self.strict;
         self.strict |= function.body().strict();
+        self.try_emit_u31_mod_fast_path(
+            function.body().statements(),
+            &parameter_facts,
+            &locals,
+            out,
+        )?;
         let body = self.statement_list(function.body().statements(), &mut locals, true, out);
         self.strict = enclosing_strict;
         body?;
@@ -643,6 +660,7 @@ impl<'a> Compiler<'a> {
         out.push_str("}\n");
         self.borrowed_arrays.clear();
         self.unboxed_vec_params.clear();
+        self.int_overrides.clear();
         Ok(())
     }
 
@@ -707,39 +725,45 @@ impl<'a> Compiler<'a> {
                     format!("({}).truthy()", self.expression(c2, locals)?)
                 };
                 if cond == cond2 {
+                    let is_u8 = self.facts.is_unboxed_u8_vec(a1);
+                    let (ref_ty, mut_ty, ref_mode, mut_mode) = if is_u8 {
+                        ("&[u8]", "&mut Vec<u8>", VecMode::U8Ref, VecMode::U8MutRef)
+                    } else {
+                        ("&[f64]", "&mut Vec<f64>", VecMode::Ref, VecMode::MutRef)
+                    };
                     if self.facts.is_cond_ref_alias(x) {
-                    writeln!(
-                        out,
-                        "let (v{}, v{}): (&[f64], &mut Vec<f64>) = if {cond} {{ (&v{}, &mut v{}) }} else {{ (&v{}, &mut v{}) }};",
-                        x.get(),
-                        y.get(),
-                        a1.get(),
-                        b1.get(),
-                        b1.get(),
-                        a1.get()
-                    )
-                    .unwrap();
-                    self.unboxed_vec_params.insert(x, VecMode::Ref);
-                    self.unboxed_vec_params.insert(y, VecMode::MutRef);
-                } else {
-                    writeln!(
-                        out,
-                        "let (v{}, v{}): (&mut Vec<f64>, &[f64]) = if {cond} {{ (&mut v{}, &v{}) }} else {{ (&mut v{}, &v{}) }};",
-                        x.get(),
-                        y.get(),
-                        a1.get(),
-                        b1.get(),
-                        b1.get(),
-                        a1.get()
-                    )
-                    .unwrap();
-                    self.unboxed_vec_params.insert(x, VecMode::MutRef);
-                    self.unboxed_vec_params.insert(y, VecMode::Ref);
-                }
-                self.binding(locals, x, m1)?;
-                self.binding(locals, y, m2)?;
-                idx += 2;
-                continue;
+                        writeln!(
+                            out,
+                            "let (v{}, v{}): ({ref_ty}, {mut_ty}) = if {cond} {{ (&v{}, &mut v{}) }} else {{ (&v{}, &mut v{}) }};",
+                            x.get(),
+                            y.get(),
+                            a1.get(),
+                            b1.get(),
+                            b1.get(),
+                            a1.get()
+                        )
+                        .unwrap();
+                        self.unboxed_vec_params.insert(x, ref_mode);
+                        self.unboxed_vec_params.insert(y, mut_mode);
+                    } else {
+                        writeln!(
+                            out,
+                            "let (v{}, v{}): ({mut_ty}, {ref_ty}) = if {cond} {{ (&mut v{}, &v{}) }} else {{ (&mut v{}, &v{}) }};",
+                            x.get(),
+                            y.get(),
+                            a1.get(),
+                            b1.get(),
+                            b1.get(),
+                            a1.get()
+                        )
+                        .unwrap();
+                        self.unboxed_vec_params.insert(x, mut_mode);
+                        self.unboxed_vec_params.insert(y, ref_mode);
+                    }
+                    self.binding(locals, x, m1)?;
+                    self.binding(locals, y, m2)?;
+                    idx += 2;
+                    continue;
                 }
             }
             self.item(&items[idx], locals, in_function, out)?;
@@ -873,7 +897,7 @@ impl<'a> Compiler<'a> {
                             Fact::Number => "all inferred writes are numeric",
                             Fact::NumberOrUndefined => "all inferred writes are numeric or undefined",
                             Fact::Boolean => "all inferred writes are Boolean",
-                            Fact::NumberArray => "all inferred writes are numeric arrays",
+                            Fact::U8Array | Fact::NumberArray => "all inferred writes are numeric arrays",
                             Fact::NumberMatrix => "all inferred writes are 2D numeric arrays",
                             Fact::Array => {
                                 "all inferred writes are arrays; the shared storage can change layout"
@@ -883,7 +907,16 @@ impl<'a> Compiler<'a> {
                         };
                         writeln!(out, "// v{}: {explanation}", sym.get()).unwrap();
                     }
-                    if fact == Fact::Int {
+                    if fact == Fact::Int
+                        || (!self.int_overrides.is_empty()
+                            && fact == Fact::Number
+                            && variable
+                                .init()
+                                .is_some_and(|init| self.expr_fact(init) == Fact::Int))
+                    {
+                        if !self.int_overrides.is_empty() && fact == Fact::Number {
+                            self.int_overrides.insert(sym);
+                        }
                         let init = variable
                             .init()
                             .ok_or("integer binding needs an initializer")?;
@@ -909,17 +942,23 @@ impl<'a> Compiler<'a> {
                             .ok_or("Boolean binding needs an initializer")?;
                         let rhs = self.boolean_expression(init, locals)?;
                         writeln!(out, "let {modifier}v{}: bool = {rhs};", sym.get()).unwrap();
+                    } else if self.specialize && self.facts.is_unboxed_u8_vec(sym) {
+                        let init = variable
+                            .init()
+                            .ok_or("array binding needs an initializer")?;
+                        let rhs = self.unboxed_typed_vec_init(init, locals, "u8")?;
+                        writeln!(out, "let mut v{}: Vec<u8> = {rhs};", sym.get()).unwrap();
                     } else if self.specialize && self.facts.is_unboxed_i64_vec(sym) {
                         let init = variable
                             .init()
                             .ok_or("array binding needs an initializer")?;
-                        let rhs = self.unboxed_i64_vec_init(init, locals)?;
+                        let rhs = self.unboxed_typed_vec_init(init, locals, "i64")?;
                         writeln!(out, "let mut v{}: Vec<i64> = {rhs};", sym.get()).unwrap();
                     } else if self.specialize && self.facts.is_unboxed_i32_vec(sym) {
                         let init = variable
                             .init()
                             .ok_or("array binding needs an initializer")?;
-                        let rhs = self.unboxed_i32_vec_init(init, locals)?;
+                        let rhs = self.unboxed_typed_vec_init(init, locals, "i32")?;
                         writeln!(out, "let mut v{}: Vec<i32> = {rhs};", sym.get()).unwrap();
                     } else if self.specialize && self.facts.is_unboxed_vec(sym) {
                         let init = variable
@@ -939,15 +978,21 @@ impl<'a> Compiler<'a> {
                         } else {
                             format!("({}).truthy()", self.expression(cond.condition(), locals)?)
                         };
+                        let is_u8 = self.facts.is_unboxed_u8_vec(a.sym());
+                        let slice_ty = if is_u8 { "&[u8]" } else { "&[f64]" };
                         writeln!(
                             out,
-                            "let v{}: &[f64] = if {c} {{ &v{} }} else {{ &v{} }};",
+                            "let v{}: {slice_ty} = if {c} {{ &v{} }} else {{ &v{} }};",
                             sym.get(),
                             a.sym().get(),
                             b.sym().get()
                         )
                         .unwrap();
-                        self.unboxed_vec_params.insert(sym, VecMode::Ref);
+                        if is_u8 {
+                            self.unboxed_vec_params.insert(sym, VecMode::U8Ref);
+                        } else {
+                            self.unboxed_vec_params.insert(sym, VecMode::Ref);
+                        }
                     } else if fact.is_array() {
                         let init = variable
                             .init()
@@ -1025,7 +1070,7 @@ impl<'a> Compiler<'a> {
                     if matches!(assign.op(), AssignOp::Add | AssignOp::Sub | AssignOp::Mul)
                         && let AssignTarget::Identifier(name) = assign.lhs()
                         && locals.get(&name.sym()) == Some(&true)
-                        && self.facts.binding(name.sym()) == Fact::Number
+                        && matches!(self.binding_fact(name.sym()), Fact::Int | Fact::Number)
                     {
                         let op = match assign.op() {
                             AssignOp::Add => "+=",
@@ -1033,7 +1078,11 @@ impl<'a> Compiler<'a> {
                             AssignOp::Mul => "*=",
                             _ => unreachable!(),
                         };
-                        let rhs = self.number_expression(assign.rhs(), locals)?;
+                        let rhs = if self.binding_fact(name.sym()) == Fact::Int {
+                            self.int_expression(assign.rhs(), locals)?
+                        } else {
+                            self.number_expression(assign.rhs(), locals)?
+                        };
                         writeln!(out, "v{} {op} {rhs};", name.sym().get()).unwrap();
                         return Ok(());
                     }
@@ -1070,101 +1119,14 @@ impl<'a> Compiler<'a> {
                 out.push_str("}\n}\n");
             }
             Statement::ForLoop(loop_) => {
-                use boa_ast::statement::iteration::ForLoopInitializer;
-                out.push_str("{\n");
-                let mut scope = locals.clone();
-                let mut per_iteration = Vec::new();
-                if let Some(init) = loop_.init() {
-                    match init {
-                        ForLoopInitializer::Lexical(lex) => {
-                            if self.shared_bindings
-                                && let LexicalDeclaration::Let(variables) = lex.declaration()
-                            {
-                                for variable in variables.as_ref() {
-                                    if let Binding::Identifier(name) = variable.binding() {
-                                        per_iteration.push(name.sym().get());
-                                    }
-                                }
-                            }
-                            let item = StatementListItem::Declaration(
-                                boa_ast::Declaration::Lexical(lex.declaration().clone()).into(),
-                            );
-                            self.declare_shared_scope(std::slice::from_ref(&item), &mut scope, out)?;
-                            self.item(&item, &mut scope, in_function, out)?;
-                        }
-                        ForLoopInitializer::Expression(expr) => {
-                            writeln!(out, "let _ = {};", self.expression(expr, &scope)?).unwrap();
-                        }
-                        ForLoopInitializer::Var(declaration) if self.shared_bindings => {
-                            self.variable_statement(declaration, &scope, out)?;
-                        }
-                        ForLoopInitializer::Var(_) => {
-                            return Err("var in for-loop is outside the native subset".into());
-                        }
-                    }
+                if self.specialize
+                    && !self.shared_bindings
+                    && self.int_overrides.is_empty()
+                    && self.try_emit_for_int_fast_path(loop_, locals, in_function, out)?
+                {
+                    return Ok(());
                 }
-                let cond_code = match loop_.condition() {
-                    None => "true".to_owned(),
-                    Some(cond) if self.specialize && self.facts.expression(cond) == Fact::Boolean => {
-                        self.boolean_expression(cond, &scope)?
-                    }
-                    Some(cond) => format!("({}).truthy()", self.expression(cond, &scope)?),
-                };
-                writeln!(
-                    out,
-                    "let mut _for_first = true;\n'js_target{}: loop {{",
-                    self.control_targets.len(),
-                )
-                .unwrap();
-                for name in per_iteration {
-                    writeln!(out, "v{name} = runtime::Binding::new(v{name}.get()?);").unwrap();
-                }
-                if let Some(final_expr) = loop_.final_expr() {
-                    if self.specialize {
-                        if let Expression::Assign(assign) = final_expr
-                            && assign.op() == AssignOp::Assign
-                            && let Some(stmt_code) = self.assign_statement(assign, &scope)?
-                        {
-                            writeln!(out, "if !_for_first {{ {stmt_code} }}").unwrap();
-                        } else if matches!(final_expr, Expression::Update(_))
-                            && self.facts.expression(final_expr) == Fact::Int
-                        {
-                            writeln!(
-                                out,
-                                "if !_for_first {{ let _ = {}; }}",
-                                self.int_expression(final_expr, &scope)?
-                            )
-                            .unwrap();
-                        } else if matches!(final_expr, Expression::Update(_))
-                            && self.facts.expression(final_expr) == Fact::Number
-                        {
-                            writeln!(
-                                out,
-                                "if !_for_first {{ let _ = {}; }}",
-                                self.number_expression(final_expr, &scope)?
-                            )
-                            .unwrap();
-                        } else {
-                            writeln!(
-                                out,
-                                "if !_for_first {{ let _ = {}; }}",
-                                self.expression(final_expr, &scope)?
-                            )
-                            .unwrap();
-                        }
-                    } else {
-                        writeln!(
-                            out,
-                            "if !_for_first {{ let _ = {}; }}",
-                            self.expression(final_expr, &scope)?
-                        )
-                        .unwrap();
-                    }
-                }
-                out.push_str("_for_first = false;\n");
-                writeln!(out, "if !({cond_code}) {{ break; }}").unwrap();
-                self.loop_body(loop_.body(), &scope, in_function, out)?;
-                out.push_str("}\n}\n");
+                self.for_loop_inner(loop_, locals, in_function, out)?;
             }
             Statement::Break(brk) if brk.label().is_none() => {
                 out.push_str(&self.transfer(Transfer::Break).ok_or("break needs a target")?);
@@ -1478,6 +1440,7 @@ impl<'a> Compiler<'a> {
                         | Fact::NumberOrUndefined
                         | Fact::Boolean
                         | Fact::Array
+                        | Fact::U8Array
                         | Fact::NumberArray
                         | Fact::NumberMatrix
                 ) {
@@ -1524,6 +1487,9 @@ impl<'a> Compiler<'a> {
             if self.facts.is_cond_mut_alias(sym) {
                 return Some((sym, VecMode::MutRef));
             }
+            if self.facts.is_unboxed_u8_vec(sym) {
+                return Some((sym, VecMode::U8MutRef));
+            }
             if self.facts.is_unboxed_i64_vec(sym) {
                 return Some((sym, VecMode::I64MutRef));
             }
@@ -1537,14 +1503,601 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    fn unboxed_i64_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+    fn binding_fact(&self, sym: Sym) -> Fact {
+        if self.int_overrides.contains(&sym) {
+            Fact::Int
+        } else {
+            self.facts.binding(sym)
+        }
+    }
+
+    fn is_floor_halving_expr<'b>(&self, expr: &'b Expression) -> Option<&'b Expression> {
+        if let Expression::Call(call) = unwrap_parens_expr(expr)
+            && let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+            && let Expression::Identifier(obj) = unwrap_parens_expr(prop.target())
+            && Some(obj.sym()) == self.intrinsics.math
+            && let PropertyAccessField::Const(method) = prop.field()
+            && self.interner.resolve_expect(method.sym()).utf8() == Some("floor")
+            && let [arg] = call.args()
+            && let Expression::Binary(div) = unwrap_parens_expr(arg)
+            && div.op() == BinaryOp::Arithmetic(ArithmeticOp::Div)
+            && matches!(
+                unwrap_parens_expr(div.rhs()),
+                Expression::Literal(lit) if matches!(lit.kind(), LiteralKind::Int(2))
+            )
+            && self.expr_fact(div.lhs()) == Fact::Int
+        {
+            return Some(div.lhs());
+        }
+        None
+    }
+
+    fn expr_fact(&self, expr: &Expression) -> Fact {
+        if self.int_overrides.is_empty() {
+            return self.facts.expression(expr);
+        }
+        match expr {
+            Expression::Identifier(id) if self.int_overrides.contains(&id.sym()) => Fact::Int,
+            Expression::Parenthesized(inner) => self.expr_fact(inner.expression()),
+            Expression::Unary(unary)
+                if matches!(unary.op(), UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Tilde)
+                    && self.expr_fact(unary.target()) == Fact::Int =>
+            {
+                Fact::Int
+            }
+            Expression::Binary(bin) => match bin.op() {
+                BinaryOp::Arithmetic(
+                    ArithmeticOp::Add | ArithmeticOp::Sub | ArithmeticOp::Mul | ArithmeticOp::Mod,
+                ) if self.expr_fact(bin.lhs()) == Fact::Int
+                    && self.expr_fact(bin.rhs()) == Fact::Int =>
+                {
+                    Fact::Int
+                }
+                BinaryOp::Bitwise(_) => Fact::Int,
+                BinaryOp::Relational(_)
+                    if self.expr_fact(bin.lhs()) == Fact::Int
+                        && self.expr_fact(bin.rhs()) == Fact::Int =>
+                {
+                    Fact::Boolean
+                }
+                _ => self.facts.expression(expr),
+            },
+            Expression::Conditional(cond)
+                if self.expr_fact(cond.if_true()) == Fact::Int
+                    && self.expr_fact(cond.if_false()) == Fact::Int =>
+            {
+                Fact::Int
+            }
+            Expression::Update(update) => {
+                use boa_ast::expression::operator::update::UpdateTarget;
+                if let UpdateTarget::Identifier(id) = update.target()
+                    && self.int_overrides.contains(&id.sym())
+                {
+                    Fact::Int
+                } else {
+                    self.facts.expression(expr)
+                }
+            }
+            Expression::Call(_) if self.is_floor_halving_expr(expr).is_some() => Fact::Int,
+            _ => self.facts.expression(expr),
+        }
+    }
+
+    fn is_u31_mod_pure_expr(&self, expr: &Expression, in_mod_lhs: bool) -> bool {
+        match unwrap_parens_expr(expr) {
+            Expression::Identifier(_) => true,
+            Expression::Literal(lit) => {
+                matches!(lit.kind(), LiteralKind::Int(v) if *v >= 0 && i32::try_from(*v).is_ok())
+            }
+            Expression::Call(_) => self.is_floor_halving_expr(expr).is_some_and(|_| true) || {
+                // Allow Math.floor(lhs / 2) where lhs is pure
+                if let Expression::Call(call) = unwrap_parens_expr(expr)
+                    && let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let Expression::Identifier(obj) = unwrap_parens_expr(prop.target())
+                    && Some(obj.sym()) == self.intrinsics.math
+                    && let PropertyAccessField::Const(method) = prop.field()
+                    && self.interner.resolve_expect(method.sym()).utf8() == Some("floor")
+                    && let [arg] = call.args()
+                    && let Expression::Binary(div) = unwrap_parens_expr(arg)
+                    && div.op() == BinaryOp::Arithmetic(ArithmeticOp::Div)
+                    && matches!(
+                        unwrap_parens_expr(div.rhs()),
+                        Expression::Literal(lit) if matches!(lit.kind(), LiteralKind::Int(2))
+                    )
+                {
+                    self.is_u31_mod_pure_expr(div.lhs(), false)
+                } else {
+                    false
+                }
+            },
+            Expression::Binary(bin) => match bin.op() {
+                BinaryOp::Arithmetic(ArithmeticOp::Mod) => {
+                    self.is_u31_mod_pure_expr(bin.lhs(), true)
+                        && self.is_u31_mod_pure_expr(bin.rhs(), false)
+                }
+                BinaryOp::Arithmetic(ArithmeticOp::Mul) => {
+                    in_mod_lhs
+                        && self.is_u31_mod_pure_expr(bin.lhs(), false)
+                        && self.is_u31_mod_pure_expr(bin.rhs(), false)
+                }
+                BinaryOp::Arithmetic(ArithmeticOp::Add | ArithmeticOp::Sub)
+                | BinaryOp::Bitwise(
+                    boa_ast::expression::operator::binary::BitwiseOp::And
+                        | boa_ast::expression::operator::binary::BitwiseOp::Or
+                        | boa_ast::expression::operator::binary::BitwiseOp::Xor,
+                )
+                | BinaryOp::Relational(_) => {
+                    self.is_u31_mod_pure_expr(bin.lhs(), false)
+                        && self.is_u31_mod_pure_expr(bin.rhs(), false)
+                }
+                _ => false,
+            },
+            Expression::Assign(assign) => {
+                matches!(assign.lhs(), AssignTarget::Identifier(_))
+                    && assign.op() == AssignOp::Assign
+                    && self.is_u31_mod_pure_expr(assign.rhs(), false)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_u31_mod_pure_stmt(&self, stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Block(b) => self.is_u31_mod_pure_items(b.statement_list().statements()),
+            Statement::If(branch) => {
+                self.is_u31_mod_pure_expr(branch.cond(), false)
+                    && self.is_u31_mod_pure_stmt(branch.body())
+                    && branch
+                        .else_node()
+                        .is_none_or(|e| self.is_u31_mod_pure_stmt(e))
+            }
+            Statement::WhileLoop(w) => {
+                self.is_u31_mod_pure_expr(w.condition(), false)
+                    && self.is_u31_mod_pure_stmt(w.body())
+            }
+            Statement::Return(r) => r
+                .target()
+                .is_some_and(|e| self.is_u31_mod_pure_expr(e, false)),
+            Statement::Expression(e) => self.is_u31_mod_pure_expr(e, false),
+            _ => false,
+        }
+    }
+
+    fn is_u31_mod_pure_items(&self, items: &[StatementListItem]) -> bool {
+        items.iter().all(|item| match item {
+            StatementListItem::Statement(s) => self.is_u31_mod_pure_stmt(s),
+            StatementListItem::Declaration(decl) => match decl.as_ref() {
+                boa_ast::Declaration::Lexical(lex) => lex.variable_list().as_ref().iter().all(|v| {
+                    matches!(v.binding(), Binding::Identifier(id) if matches!(self.facts.binding(id.sym()), Fact::Int | Fact::Number))
+                        && v.init().is_some_and(|e| self.is_u31_mod_pure_expr(e, false))
+                }),
+                _ => false,
+            },
+        })
+    }
+
+    fn try_emit_u31_mod_fast_path(
+        &mut self,
+        items: &[StatementListItem],
+        param_facts: &[(Sym, Fact)],
+        locals: &Locals,
+        out: &mut String,
+    ) -> Result<()> {
+        if !self.specialize
+            || self.shared_bindings
+            || self.asynchronous
+            || !self.returns_number
+            || param_facts.is_empty()
+            || !param_facts.iter().all(|(_, f)| *f == Fact::Number)
+            || !self.is_u31_mod_pure_items(items)
+        {
+            return Ok(());
+        }
+        let pats: Vec<String> = (0..param_facts.len()).map(|i| format!("Some(_p{i})")).collect();
+        let checks: Vec<String> = param_facts
+            .iter()
+            .map(|(sym, _)| format!("runtime::as_u31_int(v{})", sym.get()))
+            .collect();
+        writeln!(
+            out,
+            "if let ({}) = ({}) {{",
+            pats.join(", "),
+            checks.join(", ")
+        )
+        .unwrap();
+        let saved = self.int_overrides.clone();
+        for (i, (sym, _)) in param_facts.iter().enumerate() {
+            let mut_kw = if locals.get(sym) == Some(&true) {
+                "mut "
+            } else {
+                ""
+            };
+            writeln!(out, "let {mut_kw}v{}: i64 = _p{i};", sym.get()).unwrap();
+            self.int_overrides.insert(*sym);
+        }
+        let mut fast_locals = locals.clone();
+        self.statement_list(items, &mut fast_locals, true, out)?;
+        self.int_overrides = saved;
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn try_emit_for_int_fast_path(
+        &mut self,
+        loop_: &boa_ast::statement::iteration::ForLoop,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<bool> {
+        use boa_ast::statement::iteration::ForLoopInitializer;
+        let Some(ForLoopInitializer::Lexical(lex)) = loop_.init() else {
+            return Ok(false);
+        };
+        let vars = lex.declaration().variable_list().as_ref();
+        if vars.len() != 1 {
+            return Ok(false);
+        }
+        let Binding::Identifier(loop_id) = vars[0].binding() else {
+            return Ok(false);
+        };
+        let loop_sym = loop_id.sym();
+        let loop_fact = self.facts.binding(loop_sym);
+        if !matches!(loop_fact, Fact::Int | Fact::Number) {
+            return Ok(false);
+        }
+        if loop_fact == Fact::Number {
+            let Some(Expression::Update(upd)) = loop_.final_expr() else {
+                return Ok(false);
+            };
+            if !matches!(
+                upd.target(),
+                boa_ast::expression::operator::update::UpdateTarget::Identifier(id) if id.sym() == loop_sym
+            ) {
+                return Ok(false);
+            }
+        }
+        let Some(init_expr) = vars[0].init() else {
+            return Ok(false);
+        };
+
+        // Collect immutable Number / NumberOrUndefined identifiers referenced in cond/final/body
+        // and verify only integer-safe operations appear.
+        let mut candidates: Vec<Sym> = Vec::new();
+        let mut has_mul = false;
+        let mut ok = true;
+
+        fn scan_expr(
+            expr: &Expression,
+            loop_sym: Sym,
+            facts: &Facts,
+            locals: &Locals,
+            candidates: &mut Vec<Sym>,
+            has_mul: &mut bool,
+            ok: &mut bool,
+        ) {
+            if !*ok {
+                return;
+            }
+            match expr {
+                Expression::Identifier(id) => {
+                    let s = id.sym();
+                    if s != loop_sym
+                        && locals.get(&s) == Some(&false)
+                        && matches!(facts.binding(s), Fact::Number | Fact::NumberOrUndefined)
+                        && !candidates.contains(&s)
+                    {
+                        candidates.push(s);
+                    }
+                }
+                Expression::Literal(lit) => {
+                    if !matches!(lit.kind(), LiteralKind::Int(_) | LiteralKind::Bool(_)) {
+                        *ok = false;
+                    }
+                }
+                Expression::Parenthesized(p) => {
+                    scan_expr(p.expression(), loop_sym, facts, locals, candidates, has_mul, ok)
+                }
+                Expression::Unary(u) => {
+                    if !matches!(u.op(), UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Not | UnaryOp::Tilde) {
+                        *ok = false;
+                    }
+                    scan_expr(u.target(), loop_sym, facts, locals, candidates, has_mul, ok);
+                }
+                Expression::Binary(b) => {
+                    match b.op() {
+                        BinaryOp::Arithmetic(ArithmeticOp::Add | ArithmeticOp::Sub | ArithmeticOp::Mod)
+                        | BinaryOp::Relational(_)
+                        | BinaryOp::Logical(
+                            boa_ast::expression::operator::binary::LogicalOp::And
+                                | boa_ast::expression::operator::binary::LogicalOp::Or,
+                        )
+                        | BinaryOp::Bitwise(_) => {}
+                        BinaryOp::Arithmetic(ArithmeticOp::Mul) => {
+                            *has_mul = true;
+                        }
+                        _ => *ok = false,
+                    }
+                    scan_expr(b.lhs(), loop_sym, facts, locals, candidates, has_mul, ok);
+                    scan_expr(b.rhs(), loop_sym, facts, locals, candidates, has_mul, ok);
+                }
+                Expression::Conditional(c) => {
+                    scan_expr(c.condition(), loop_sym, facts, locals, candidates, has_mul, ok);
+                    scan_expr(c.if_true(), loop_sym, facts, locals, candidates, has_mul, ok);
+                    scan_expr(c.if_false(), loop_sym, facts, locals, candidates, has_mul, ok);
+                }
+                Expression::PropertyAccess(PropertyAccess::Simple(prop)) => {
+                    if let PropertyAccessField::Expr(k) = prop.field() {
+                        scan_expr(k, loop_sym, facts, locals, candidates, has_mul, ok);
+                    }
+                }
+                Expression::Assign(a) => {
+                    if let AssignTarget::Identifier(id) = a.lhs()
+                        && id.sym() == loop_sym
+                    {
+                        *ok = false;
+                    }
+                    if let AssignTarget::Access(PropertyAccess::Simple(prop)) = a.lhs()
+                        && let PropertyAccessField::Expr(k) = prop.field()
+                    {
+                        scan_expr(k, loop_sym, facts, locals, candidates, has_mul, ok);
+                    }
+                    scan_expr(a.rhs(), loop_sym, facts, locals, candidates, has_mul, ok);
+                }
+                Expression::Update(u) => {
+                    if let boa_ast::expression::operator::update::UpdateTarget::Identifier(id) = u.target()
+                        && candidates.contains(&id.sym())
+                    {
+                        *ok = false;
+                    }
+                }
+                _ => *ok = false,
+            }
+        }
+
+        fn scan_stmt(
+            stmt: &Statement,
+            loop_sym: Sym,
+            facts: &Facts,
+            locals: &Locals,
+            candidates: &mut Vec<Sym>,
+            has_mul: &mut bool,
+            ok: &mut bool,
+        ) {
+            if !*ok {
+                return;
+            }
+            match stmt {
+                Statement::Block(b) => {
+                    for item in b.statement_list().statements() {
+                        match item {
+                            StatementListItem::Statement(s) => {
+                                scan_stmt(s, loop_sym, facts, locals, candidates, has_mul, ok)
+                            }
+                            StatementListItem::Declaration(d) => {
+                                if let boa_ast::Declaration::Lexical(l) = d.as_ref() {
+                                    for v in l.variable_list().as_ref() {
+                                        if let Some(init) = v.init() {
+                                            scan_expr(init, loop_sym, facts, locals, candidates, has_mul, ok);
+                                        }
+                                    }
+                                } else {
+                                    *ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                Statement::If(i) => {
+                    scan_expr(i.cond(), loop_sym, facts, locals, candidates, has_mul, ok);
+                    scan_stmt(i.body(), loop_sym, facts, locals, candidates, has_mul, ok);
+                    if let Some(e) = i.else_node() {
+                        scan_stmt(e, loop_sym, facts, locals, candidates, has_mul, ok);
+                    }
+                }
+                Statement::ForLoop(inner) => {
+                    if let Some(ForLoopInitializer::Lexical(l)) = inner.init() {
+                        for v in l.declaration().variable_list().as_ref() {
+                            if let Some(init) = v.init() {
+                                scan_expr(init, loop_sym, facts, locals, candidates, has_mul, ok);
+                            }
+                        }
+                    }
+                    if let Some(c) = inner.condition() {
+                        scan_expr(c, loop_sym, facts, locals, candidates, has_mul, ok);
+                    }
+                    if let Some(f) = inner.final_expr() {
+                        scan_expr(f, loop_sym, facts, locals, candidates, has_mul, ok);
+                    }
+                    scan_stmt(inner.body(), loop_sym, facts, locals, candidates, has_mul, ok);
+                }
+                Statement::Expression(e) => {
+                    scan_expr(e, loop_sym, facts, locals, candidates, has_mul, ok)
+                }
+                Statement::Empty => {}
+                _ => *ok = false,
+            }
+        }
+
+        if loop_fact == Fact::Number {
+            scan_expr(init_expr, loop_sym, &self.facts, locals, &mut candidates, &mut has_mul, &mut ok);
+        }
+        if let Some(c) = loop_.condition() {
+            scan_expr(c, loop_sym, &self.facts, locals, &mut candidates, &mut has_mul, &mut ok);
+        }
+        scan_stmt(loop_.body(), loop_sym, &self.facts, locals, &mut candidates, &mut has_mul, &mut ok);
+
+        if !ok || (loop_fact == Fact::Int && candidates.is_empty()) || (has_mul && candidates.len() > 2) {
+            return Ok(false);
+        }
+        if has_mul && loop_fact == Fact::Number {
+            // Avoid overflow if the narrowed loop variable itself is multiplied.
+            return Ok(false);
+        }
+
+        let mut checks = Vec::new();
+        let mut pats = Vec::new();
+        for (i, &sym) in candidates.iter().enumerate() {
+            pats.push(format!("Some(_c{i})"));
+            if self.facts.binding(sym) == Fact::NumberOrUndefined {
+                checks.push(format!("v{}.and_then(runtime::as_i32_int)", sym.get()));
+            } else {
+                checks.push(format!("runtime::as_i32_int(v{})", sym.get()));
+            }
+        }
+        let product_guard = if has_mul && candidates.len() == 2 {
+            " && _c0.checked_mul(_c1).and_then(|n| i32::try_from(n).ok()).is_some()".to_owned()
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "if let ({}) = ({}){product_guard} {{",
+            pats.join(", "),
+            checks.join(", ")
+        )
+        .unwrap();
+
+        let saved = self.int_overrides.clone();
+        for (i, &sym) in candidates.iter().enumerate() {
+            writeln!(out, "let v{}: i64 = _c{i};", sym.get()).unwrap();
+            self.int_overrides.insert(sym);
+        }
+        if loop_fact == Fact::Number {
+            self.int_overrides.insert(loop_sym);
+        }
+        self.for_loop_inner(loop_, locals, in_function, out)?;
+        self.int_overrides = saved;
+        out.push_str("} else {\n");
+        self.for_loop_inner(loop_, locals, in_function, out)?;
+        out.push_str("}\n");
+        Ok(true)
+    }
+
+    fn for_loop_inner(
+        &mut self,
+        loop_: &boa_ast::statement::iteration::ForLoop,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        use boa_ast::statement::iteration::ForLoopInitializer;
+        out.push_str("{\n");
+        let mut scope = locals.clone();
+        let mut per_iteration = Vec::new();
+        if let Some(init) = loop_.init() {
+            match init {
+                ForLoopInitializer::Lexical(lex) => {
+                    if self.shared_bindings
+                        && let LexicalDeclaration::Let(variables) = lex.declaration()
+                    {
+                        for variable in variables.as_ref() {
+                            if let Binding::Identifier(name) = variable.binding() {
+                                per_iteration.push(name.sym().get());
+                            }
+                        }
+                    }
+                    let item = StatementListItem::Declaration(
+                        boa_ast::Declaration::Lexical(lex.declaration().clone()).into(),
+                    );
+                    self.declare_shared_scope(std::slice::from_ref(&item), &mut scope, out)?;
+                    self.item(&item, &mut scope, in_function, out)?;
+                }
+                ForLoopInitializer::Expression(expr) => {
+                    writeln!(out, "let _ = {};", self.expression(expr, &scope)?).unwrap();
+                }
+                ForLoopInitializer::Var(declaration) if self.shared_bindings => {
+                    self.variable_statement(declaration, &scope, out)?;
+                }
+                ForLoopInitializer::Var(_) => {
+                    return Err("var in for-loop is outside the native subset".into());
+                }
+            }
+        }
+        let cond_code = match loop_.condition() {
+            None => "true".to_owned(),
+            Some(cond) if self.specialize && self.expr_fact(cond) == Fact::Boolean => {
+                self.boolean_expression(cond, &scope)?
+            }
+            Some(cond) => format!("({}).truthy()", self.expression(cond, &scope)?),
+        };
+        writeln!(
+            out,
+            "let mut _for_first = true;\n'js_target{}: loop {{",
+            self.control_targets.len(),
+        )
+        .unwrap();
+        for name in per_iteration {
+            writeln!(out, "v{name} = runtime::Binding::new(v{name}.get()?);").unwrap();
+        }
+        if let Some(final_expr) = loop_.final_expr() {
+            if self.specialize {
+                if let Expression::Assign(assign) = final_expr
+                    && assign.op() == AssignOp::Assign
+                    && let Some(stmt_code) = self.assign_statement(assign, &scope)?
+                {
+                    writeln!(out, "if !_for_first {{ {stmt_code} }}").unwrap();
+                } else if matches!(final_expr, Expression::Update(_))
+                    && self.expr_fact(final_expr) == Fact::Int
+                {
+                    writeln!(
+                        out,
+                        "if !_for_first {{ let _ = {}; }}",
+                        self.int_expression(final_expr, &scope)?
+                    )
+                    .unwrap();
+                } else if matches!(final_expr, Expression::Update(_))
+                    && self.expr_fact(final_expr) == Fact::Number
+                {
+                    writeln!(
+                        out,
+                        "if !_for_first {{ let _ = {}; }}",
+                        self.number_expression(final_expr, &scope)?
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "if !_for_first {{ let _ = {}; }}",
+                        self.expression(final_expr, &scope)?
+                    )
+                    .unwrap();
+                }
+            } else {
+                writeln!(
+                    out,
+                    "if !_for_first {{ let _ = {}; }}",
+                    self.expression(final_expr, &scope)?
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("_for_first = false;\n");
+        writeln!(out, "if !({cond_code}) {{ break; }}").unwrap();
+        self.loop_body(loop_.body(), &scope, in_function, out)?;
+        out.push_str("}\n}\n");
+        Ok(())
+    }
+
+    fn unboxed_typed_vec_init(
+        &self,
+        expr: &Expression,
+        locals: &Locals,
+        elem_ty: &str,
+    ) -> Result<String> {
+        let cast = |code: String| -> String {
+            if elem_ty == "i64" {
+                code
+            } else {
+                format!("({code} as {elem_ty})")
+            }
+        };
         match unwrap_parens_expr(expr) {
             Expression::ArrayLiteral(arr) => {
                 let values = arr
                     .as_ref()
                     .iter()
                     .flatten()
-                    .map(|e| self.int_expression(e, locals))
+                    .map(|e| Ok(cast(self.int_expression(e, locals)?)))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("vec![{}]", values.join(", ")))
             }
@@ -1554,30 +2107,30 @@ impl<'a> Compiler<'a> {
                     && let Some(len_arg) = array_ctor_single_arg(prop.target(), self.intrinsics)
                 {
                     let len_code = self.number_expression(len_arg, locals)?;
-                    let val_code = self.int_expression(val_arg, locals)?;
+                    let val_code = cast(self.int_expression(val_arg, locals)?);
                     return Ok(format!(
                         "vec![{val_code}; runtime::to_u32({len_code}) as usize]"
                     ));
                 }
-                Err("unsupported unboxed i64 vec initializer".into())
+                Err(format!("unsupported unboxed {elem_ty} vec initializer").into())
             }
-            _ => Err("unsupported unboxed i64 vec initializer".into()),
+            _ => Err(format!("unsupported unboxed {elem_ty} vec initializer").into()),
         }
     }
 
     fn try_i64_vec_expr(&self, expr: &Expression, locals: &Locals) -> Result<Option<String>> {
         let u = unwrap_parens_expr(expr);
-        if self.facts.expression(u) == Fact::Int {
+        if self.expr_fact(u) == Fact::Int {
             return Ok(Some(self.int_expression(u, locals)?));
         }
         match u {
             Expression::PropertyAccess(PropertyAccess::Simple(prop))
                 if let PropertyAccessField::Expr(key) = prop.field()
                     && let Some((sym, VecMode::I64MutRef)) = self.vec_mode(prop.target())
-                    && self.facts.expression(key).is_numeric_or_undef() =>
+                    && self.expr_fact(key).is_numeric_or_undef() =>
             {
                 let ref_code = format!("&v{}", sym.get());
-                if self.facts.expression(key) == Fact::Int {
+                if self.expr_fact(key) == Fact::Int {
                     let idx = self.int_expression(key, locals)?;
                     return Ok(Some(format!(
                         "runtime::vec_i64_get_int({ref_code}, {idx}).unwrap_or(0)"
@@ -1609,34 +2162,6 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
         Ok(None)
-    }
-
-    fn unboxed_i32_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
-        match unwrap_parens_expr(expr) {
-            Expression::ArrayLiteral(arr) => {
-                let values = arr
-                    .as_ref()
-                    .iter()
-                    .flatten()
-                    .map(|e| Ok(format!("({} as i32)", self.int_expression(e, locals)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(format!("vec![{}]", values.join(", ")))
-            }
-            Expression::Call(call) => {
-                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
-                    && let [val_arg] = call.args()
-                    && let Some(len_arg) = array_ctor_single_arg(prop.target(), self.intrinsics)
-                {
-                    let len_code = self.number_expression(len_arg, locals)?;
-                    let val_code = self.int_expression(val_arg, locals)?;
-                    return Ok(format!(
-                        "vec![({val_code} as i32); runtime::to_u32({len_code}) as usize]"
-                    ));
-                }
-                Err("unsupported unboxed i32 vec initializer".into())
-            }
-            _ => Err("unsupported unboxed i32 vec initializer".into()),
-        }
     }
 
     fn unboxed_vec_init(&self, expr: &Expression, locals: &Locals) -> Result<String> {
@@ -1690,7 +2215,7 @@ impl<'a> Compiler<'a> {
                 && let Some((sym, local_mode)) = self.vec_mode(arg)
             {
                 let arg_code = match (vec_mode, local_mode) {
-                    (VecMode::Ref, _) => {
+                    (VecMode::Ref, _) | (VecMode::U8Ref, VecMode::U8Ref | VecMode::U8MutRef) => {
                         if self.unboxed_vec_params.contains_key(&sym) {
                             format!("&*v{}", sym.get())
                         } else {
@@ -1698,6 +2223,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     (VecMode::MutRef, VecMode::MutRef)
+                    | (VecMode::U8MutRef, VecMode::U8MutRef)
                     | (VecMode::I32MutRef, VecMode::I32MutRef) => {
                         if self.unboxed_vec_params.contains_key(&sym) {
                             format!("&mut *v{}", sym.get())
@@ -1773,8 +2299,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expression::Binary(binary) if self.specialize => {
-                let lf = self.facts.expression(binary.lhs());
-                let rf = self.facts.expression(binary.rhs());
+                let lf = self.expr_fact(binary.lhs());
+                let rf = self.expr_fact(binary.rhs());
                 match binary.op() {
                     BinaryOp::Relational(op) if lf == Fact::Int && rf == Fact::Int => {
                         if let Some(cmp) = numeric_comparison(op) {
@@ -1874,7 +2400,7 @@ impl<'a> Compiler<'a> {
     fn array_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         if let Some((sym, mode)) = self.vec_mode(expr) {
             return Ok(match mode {
-                VecMode::I32MutRef => format!(
+                VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef => format!(
                     "runtime::ArrayHandle::packed(v{}.iter().map(|&x| f64::from(x)).collect())",
                     sym.get()
                 ),
@@ -1947,7 +2473,7 @@ impl<'a> Compiler<'a> {
             Expression::Identifier(name) => {
                 let sym = name.sym();
                 if locals.contains_key(&sym) {
-                    let fact = self.facts.binding(sym);
+                    let fact = self.binding_fact(sym);
                     if fact == Fact::NumberOrUndefined {
                         return Ok(format!("v{}", sym.get()));
                     }
@@ -1968,12 +2494,12 @@ impl<'a> Compiler<'a> {
                     return Ok(format!("({receiver}).get_nested_number({row}, {col})?"));
                 }
                 if let PropertyAccess::Simple(prop) = property
-                    && self.facts.expression(prop.target()) == Fact::NumberArray
+                    && self.facts.expression(prop.target()).is_number_array()
                     && let PropertyAccessField::Expr(key) = prop.field()
-                    && self.facts.expression(key).is_numeric_or_undef()
+                    && self.expr_fact(key).is_numeric_or_undef()
                 {
                     let target = unwrap_parens_expr(prop.target());
-                    let key_is_int = self.facts.expression(key) == Fact::Int;
+                    let key_is_int = self.expr_fact(key) == Fact::Int;
                     if let Some((sym, mode)) = self.vec_mode(target) {
                         let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
                             format!("v{}", sym.get())
@@ -1992,16 +2518,16 @@ impl<'a> Compiler<'a> {
                                 "runtime::vec_i64_get({ref_code}, {idx}).map(|x| x as f64)"
                             ));
                         }
-                        if mode == VecMode::I32MutRef {
+                        if matches!(mode, VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef) {
                             if key_is_int {
                                 let idx = self.int_expression(key, locals)?;
                                 return Ok(format!(
-                                    "runtime::vec_i32_get_int({ref_code}, {idx}).map(f64::from)"
+                                    "runtime::vec_elem_get_int({ref_code}, {idx}).map(f64::from)"
                                 ));
                             }
                             let idx = self.number_expression(key, locals)?;
                             return Ok(format!(
-                                "runtime::vec_i32_get({ref_code}, {idx}).map(f64::from)"
+                                "runtime::vec_elem_get({ref_code}, {idx}).map(f64::from)"
                             ));
                         }
                         if key_is_int {
@@ -2043,7 +2569,7 @@ impl<'a> Compiler<'a> {
         match expr {
             Expression::Identifier(name)
                 if locals.contains_key(&name.sym())
-                    && self.facts.binding(name.sym()) == Fact::Int =>
+                    && self.binding_fact(name.sym()) == Fact::Int =>
             {
                 return Ok(format!("v{}", name.sym().get()));
             }
@@ -2068,7 +2594,8 @@ impl<'a> Compiler<'a> {
             Expression::PropertyAccess(PropertyAccess::Simple(property))
                 if self.specialize
                     && let PropertyAccessField::Expr(key) = property.field()
-                    && let Some((sym, VecMode::I32MutRef)) = self.vec_mode(property.target())
+                    && let Some((sym, mode)) = self.vec_mode(property.target())
+                    && matches!(mode, VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef)
                     && self.facts.expression(key).is_numeric_or_undef() =>
             {
                 let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -2076,15 +2603,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     format!("&v{}", sym.get())
                 };
-                if self.facts.expression(key) == Fact::Int {
+                if self.expr_fact(key) == Fact::Int {
                     let idx = self.int_expression(key, locals)?;
                     return Ok(format!(
-                        "(runtime::vec_i32_get_int({ref_code}, {idx}).unwrap_or(0) as i64)"
+                        "(runtime::vec_elem_get_int({ref_code}, {idx}).unwrap_or(0) as i64)"
                     ));
                 }
                 let idx = self.number_expression(key, locals)?;
                 return Ok(format!(
-                    "(runtime::vec_i32_get({ref_code}, {idx}).unwrap_or(0) as i64)"
+                    "(runtime::vec_elem_get({ref_code}, {idx}).unwrap_or(0) as i64)"
                 ));
             }
             Expression::PropertyAccess(PropertyAccess::Simple(property))
@@ -2093,6 +2620,10 @@ impl<'a> Compiler<'a> {
             {
                 let receiver = self.value_ref_expression(property.target(), locals)?;
                 return Ok(format!("runtime::str_len_int({receiver})?"));
+            }
+            Expression::Call(_) if !self.int_overrides.is_empty() && self.is_floor_halving_expr(expr).is_some() => {
+                let lhs = self.is_floor_halving_expr(expr).unwrap();
+                return Ok(format!("(({}) >> 1)", self.int_expression(lhs, locals)?));
             }
             Expression::Call(call) if self.facts.expression(expr) == Fact::Int => {
                 if let Some((generated, Fact::Int)) = self.named_call(call, locals)? {
@@ -2106,7 +2637,7 @@ impl<'a> Compiler<'a> {
                     let inner = self.int_expression(unary.target(), locals)?;
                     return Ok(format!("(!({inner} as i32) as i64)"));
                 }
-                if self.facts.expression(unary.target()) == Fact::Int {
+                if self.expr_fact(unary.target()) == Fact::Int {
                     let inner = self.int_expression(unary.target(), locals)?;
                     return Ok(match unary.op() {
                         UnaryOp::Plus => inner,
@@ -2117,9 +2648,9 @@ impl<'a> Compiler<'a> {
             }
             Expression::Conditional(cond)
                 if self.specialize
-                    && self.facts.expression(cond.condition()) == Fact::Boolean
-                    && self.facts.expression(cond.if_true()) == Fact::Int
-                    && self.facts.expression(cond.if_false()) == Fact::Int =>
+                    && self.expr_fact(cond.condition()) == Fact::Boolean
+                    && self.expr_fact(cond.if_true()) == Fact::Int
+                    && self.expr_fact(cond.if_false()) == Fact::Int =>
             {
                 let c = self.boolean_expression(cond.condition(), locals)?;
                 let t = self.int_expression(cond.if_true(), locals)?;
@@ -2130,7 +2661,7 @@ impl<'a> Compiler<'a> {
                 use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
                 if let UpdateTarget::Identifier(name) = update.target()
                     && locals.get(&name.sym()) == Some(&true)
-                    && self.facts.binding(name.sym()) == Fact::Int
+                    && self.binding_fact(name.sym()) == Fact::Int
                 {
                     let id = name.sym().get();
                     return Ok(match update.op() {
@@ -2150,8 +2681,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expression::Binary(binary) => {
-                let lf = self.facts.expression(binary.lhs());
-                let rf = self.facts.expression(binary.rhs());
+                let lf = self.expr_fact(binary.lhs());
+                let rf = self.expr_fact(binary.rhs());
                 match binary.op() {
                     BinaryOp::Arithmetic(op) if lf == Fact::Int && rf == Fact::Int => {
                         let l = self.int_expression(binary.lhs(), locals)?;
@@ -2207,7 +2738,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn number_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
-        if self.specialize && self.facts.expression(expr) == Fact::Int {
+        if self.specialize && self.expr_fact(expr) == Fact::Int {
             return Ok(format!("({} as f64)", self.int_expression(expr, locals)?));
         }
         match expr {
@@ -2461,7 +2992,7 @@ impl<'a> Compiler<'a> {
             AssignTarget::Identifier(name) if locals.get(&name.sym()) == Some(&true) => {
                 let sym = name.sym();
                 let id = sym.get();
-                match self.facts.binding(sym) {
+                match self.binding_fact(sym) {
                     Fact::Int => {
                         let rhs = self.int_expression(assign.rhs(), locals)?;
                         return Ok(Some(format!("v{id} = {rhs};")));
@@ -2500,7 +3031,10 @@ impl<'a> Compiler<'a> {
                 if let PropertyAccess::Simple(prop) = property
                     && let PropertyAccessField::Expr(key) = prop.field()
                     && let Some((sym, mode)) = self.vec_mode(prop.target())
-                    && matches!(mode, VecMode::MutRef | VecMode::I32MutRef | VecMode::I64MutRef)
+                    && matches!(
+                        mode,
+                        VecMode::MutRef | VecMode::U8MutRef | VecMode::I32MutRef | VecMode::I64MutRef
+                    )
                     && self.facts.expression(assign.rhs()).is_numeric_or_undef()
                 {
                     let mut_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -2509,10 +3043,22 @@ impl<'a> Compiler<'a> {
                         format!("&mut v{}", sym.get())
                     };
                     if mode == VecMode::I64MutRef {
-                        let rhs = self
-                            .try_i64_vec_expr(assign.rhs(), locals)?
-                            .ok_or("expected integer expression for i64 vec")?;
-                        if self.facts.expression(key) == Fact::Int {
+                        let rhs = if let Some(m) = self.facts.i64_vec_mod_bound(sym)
+                            && let Expression::Binary(bin) = unwrap_parens_expr(assign.rhs())
+                            && bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Mod)
+                            && let Expression::Binary(add_bin) = unwrap_parens_expr(bin.lhs())
+                            && add_bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Add)
+                            && let Some(l) = self.try_i64_vec_expr(add_bin.lhs(), locals)?
+                            && let Some(r) = self.try_i64_vec_expr(add_bin.rhs(), locals)?
+                        {
+                            format!(
+                                "{{ let _s = ({l}).wrapping_add({r}); if _s >= {m}i64 {{ _s - {m}i64 }} else {{ _s }} }}"
+                            )
+                        } else {
+                            self.try_i64_vec_expr(assign.rhs(), locals)?
+                                .ok_or("expected integer expression for i64 vec")?
+                        };
+                        if self.expr_fact(key) == Fact::Int {
                             let idx = self.int_expression(key, locals)?;
                             return Ok(Some(format!(
                                 "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i64_set_int({mut_code}, _idx, _val)?; }}"
@@ -2523,21 +3069,25 @@ impl<'a> Compiler<'a> {
                             "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i64_set({mut_code}, _idx, _val)?; }}"
                         )));
                     }
-                    if mode == VecMode::I32MutRef {
-                        let rhs = if self.facts.expression(assign.rhs()) == Fact::Int {
-                            format!("({}) as i32", self.int_expression(assign.rhs(), locals)?)
+                    if matches!(mode, VecMode::U8MutRef | VecMode::I32MutRef) {
+                        let elem_ty = if mode == VecMode::U8MutRef { "u8" } else { "i32" };
+                        let rhs = if self.expr_fact(assign.rhs()) == Fact::Int {
+                            format!("({}) as {elem_ty}", self.int_expression(assign.rhs(), locals)?)
                         } else {
-                            format!("runtime::to_i32({})", self.number_expression(assign.rhs(), locals)?)
+                            format!(
+                                "runtime::to_i32({}) as {elem_ty}",
+                                self.number_expression(assign.rhs(), locals)?
+                            )
                         };
-                        if self.facts.expression(key) == Fact::Int {
+                        if self.expr_fact(key) == Fact::Int {
                             let idx = self.int_expression(key, locals)?;
                             return Ok(Some(format!(
-                                "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i32_set_int({mut_code}, _idx, _val)?; }}"
+                                "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_elem_set_int({mut_code}, _idx, _val)?; }}"
                             )));
                         }
                         let idx = self.number_expression(key, locals)?;
                         return Ok(Some(format!(
-                            "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_i32_set({mut_code}, _idx, _val)?; }}"
+                            "{{ let _idx = {idx}; let _val = {rhs}; runtime::vec_elem_set({mut_code}, _idx, _val)?; }}"
                         )));
                     }
                     let rhs = self.number_expression(assign.rhs(), locals)?;
@@ -2553,7 +3103,7 @@ impl<'a> Compiler<'a> {
                     )));
                 }
                 if let PropertyAccess::Simple(prop) = property
-                    && self.facts.expression(prop.target()) == Fact::NumberArray
+                    && self.facts.expression(prop.target()).is_number_array()
                     && let PropertyAccessField::Expr(key) = prop.field()
                     && self.facts.expression(key).is_numeric_or_undef()
                 {
@@ -2606,7 +3156,7 @@ impl<'a> Compiler<'a> {
                         format!("Value::Bool(v{})", symbol.get())
                     } else if self.specialize && let Some((_, mode)) = self.vec_mode(expr) {
                         match mode {
-                            VecMode::I32MutRef => format!(
+                            VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef => format!(
                                 "Value::Array(runtime::ArrayHandle::packed(v{}.iter().map(|&x| f64::from(x)).collect()))",
                                 symbol.get()
                             ),
@@ -2761,8 +3311,8 @@ impl<'a> Compiler<'a> {
                             format!("&v{}", sym.get())
                         };
                         return Ok(match mode {
-                            VecMode::I32MutRef => format!(
-                                "runtime::vec_i32_get_int({ref_code}, {idx}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
+                            VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef => format!(
+                                "runtime::vec_elem_get_int({ref_code}, {idx}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
                             ),
                             VecMode::I64MutRef => format!(
                                 "runtime::vec_i64_get_int({ref_code}, {idx}).map_or(Value::Undefined, |x| Value::Number(x as f64))"
@@ -2785,8 +3335,8 @@ impl<'a> Compiler<'a> {
                             format!("&v{}", sym.get())
                         };
                         return Ok(match mode {
-                            VecMode::I32MutRef => format!(
-                                "runtime::vec_i32_get({ref_code}, {index}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
+                            VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef => format!(
+                                "runtime::vec_elem_get({ref_code}, {index}).map_or(Value::Undefined, |x| Value::Number(f64::from(x)))"
                             ),
                             VecMode::I64MutRef => format!(
                                 "runtime::vec_i64_get({ref_code}, {index}).map_or(Value::Undefined, |x| Value::Number(x as f64))"
@@ -2863,22 +3413,26 @@ impl<'a> Compiler<'a> {
                             if let PropertyAccess::Simple(prop) = property
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && let Some((sym, mode)) = self.vec_mode(prop.target())
-                                && matches!(mode, VecMode::MutRef | VecMode::I32MutRef)
+                                && matches!(mode, VecMode::MutRef | VecMode::U8MutRef | VecMode::I32MutRef)
                             {
                                 let mut_code = if self.unboxed_vec_params.contains_key(&sym) {
                                     format!("v{}", sym.get())
                                 } else {
                                     format!("&mut v{}", sym.get())
                                 };
-                                if mode == VecMode::I32MutRef {
+                                if matches!(mode, VecMode::U8MutRef | VecMode::I32MutRef) {
+                                    let elem_ty = if mode == VecMode::U8MutRef { "u8" } else { "i32" };
                                     let idx = self.number_expression(key, locals)?;
                                     let rhs = if self.facts.expression(assign.rhs()) == Fact::Int {
-                                        format!("({}) as i32", self.int_expression(assign.rhs(), locals)?)
+                                        format!("({}) as {elem_ty}", self.int_expression(assign.rhs(), locals)?)
                                     } else {
-                                        format!("runtime::to_i32({})", self.number_expression(assign.rhs(), locals)?)
+                                        format!(
+                                            "runtime::to_i32({}) as {elem_ty}",
+                                            self.number_expression(assign.rhs(), locals)?
+                                        )
                                     };
                                     return Ok(format!(
-                                        "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(f64::from(runtime::vec_i32_set({mut_code}, _idx, _val)?)) }}"
+                                        "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(f64::from(runtime::vec_elem_set({mut_code}, _idx, _val)?)) }}"
                                     ));
                                 }
                                 let idx = self.number_expression(key, locals)?;
@@ -3037,7 +3591,7 @@ impl<'a> Compiler<'a> {
                                 ));
                             }
                             if let PropertyAccess::Simple(prop) = property
-                                && self.facts.expression(prop.target()) == Fact::NumberArray
+                                && self.facts.expression(prop.target()).is_number_array()
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && self.facts.expression(key).is_numeric_or_undef()
                             {
@@ -3493,6 +4047,7 @@ impl<'a> Compiler<'a> {
             signatures: Signatures::default(),
             borrowed_arrays: Default::default(),
             unboxed_vec_params: Default::default(),
+            int_overrides: Default::default(),
             returns_int: false,
             returns_number: false,
             returns_number_opt: false,

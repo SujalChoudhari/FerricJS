@@ -34,6 +34,7 @@ pub enum Fact {
     Undefined,
     NumberOrUndefined,
     Array,
+    U8Array,
     NumberArray,
     NumberMatrix,
     Boolean,
@@ -45,7 +46,14 @@ pub enum Fact {
 
 impl Fact {
     pub fn is_array(self) -> bool {
-        matches!(self, Self::Array | Self::NumberArray | Self::NumberMatrix)
+        matches!(
+            self,
+            Self::Array | Self::U8Array | Self::NumberArray | Self::NumberMatrix
+        )
+    }
+
+    pub fn is_number_array(self) -> bool {
+        matches!(self, Self::U8Array | Self::NumberArray)
     }
 
     pub fn is_number(self) -> bool {
@@ -68,9 +76,12 @@ impl Fact {
                 Self::Int | Self::Number | Self::Undefined | Self::NumberOrUndefined,
                 Self::Int | Self::Number | Self::Undefined | Self::NumberOrUndefined,
             ) => Self::NumberOrUndefined,
+            (Self::U8Array, Self::NumberArray) | (Self::NumberArray, Self::U8Array) => {
+                Self::NumberArray
+            }
             (
-                Self::NumberArray | Self::NumberMatrix | Self::Array,
-                Self::NumberArray | Self::NumberMatrix | Self::Array,
+                Self::U8Array | Self::NumberArray | Self::NumberMatrix | Self::Array,
+                Self::U8Array | Self::NumberArray | Self::NumberMatrix | Self::Array,
             ) => Self::Array,
             (Self::Generic, _) | (_, Self::Generic) => Self::Generic,
             _ => Self::Mixed,
@@ -96,6 +107,8 @@ struct Writes<'a> {
     non_i32_array_writes: BTreeSet<Sym>,
     non_i64_array_writes: BTreeSet<Sym>,
     undef_sensitive: BTreeSet<Sym>,
+    non_numeric_value_uses: BTreeSet<Sym>,
+    value_alias_edges: Vec<(Sym, Sym)>,
     calls: Vec<(Sym, &'a [Expression])>,
     returns: Vec<Option<&'a Expression>>,
 }
@@ -149,6 +162,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
             {
                 // Either binding can change elements observed through the other.
                 self.aliased_bindings.extend([name.sym(), source.sym()]);
+                self.value_alias_edges.push((name.sym(), source.sym()));
             }
             if let Some(init) = variable.init()
                 && let Expression::Conditional(cond) = unwrap_parens(init)
@@ -193,6 +207,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
                     for arg in call.args() {
                         if let Expression::Identifier(a) = unwrap_parens(arg) {
                             self.escaped_arrays.insert(a.sym());
+                            self.non_numeric_value_uses.insert(a.sym());
                         }
                     }
                     if let Expression::PropertyAccess(PropertyAccess::Simple(inner)) = target
@@ -207,6 +222,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
                 for arg in call.args() {
                     if let Expression::Identifier(a) = unwrap_parens(arg) {
                         self.escaped_arrays.insert(a.sym());
+                        self.non_numeric_value_uses.insert(a.sym());
                     }
                 }
             }
@@ -214,6 +230,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
             for el in arr.as_ref().iter().flatten() {
                 if let Expression::Identifier(id) = unwrap_parens(el) {
                     self.escaped_arrays.insert(id.sym());
+                    self.non_numeric_value_uses.insert(id.sym());
                 }
             }
         } else if let Expression::ObjectLiteral(obj) = expression {
@@ -222,13 +239,21 @@ impl<'a> Visitor<'a> for Writes<'a> {
                     && let Expression::Identifier(id) = unwrap_parens(val)
                 {
                     self.escaped_arrays.insert(id.sym());
+                    self.non_numeric_value_uses.insert(id.sym());
                 }
             }
         } else if let Expression::Conditional(cond) = expression {
             for branch in [cond.if_true(), cond.if_false()] {
                 if let Expression::Identifier(id) = unwrap_parens(branch) {
                     self.escaped_arrays.insert(id.sym());
+                    self.non_numeric_value_uses.insert(id.sym());
                 }
+            }
+        } else if let Expression::Unary(unary) = expression
+            && unary.op() == UnaryOp::TypeOf
+        {
+            if let Expression::Identifier(id) = unwrap_parens(unary.target()) {
+                self.non_numeric_value_uses.insert(id.sym());
             }
         } else if let Expression::Binary(binary) = expression
             && matches!(
@@ -238,12 +263,13 @@ impl<'a> Visitor<'a> for Writes<'a> {
                         | RelationalOp::StrictNotEqual
                         | RelationalOp::Equal
                         | RelationalOp::NotEqual
-                )
+                ) | BinaryOp::Logical(LogicalOp::Coalesce)
             )
         {
             for side in [binary.lhs(), binary.rhs()] {
                 if let Expression::Identifier(id) = unwrap_parens(side) {
                     self.undef_sensitive.insert(id.sym());
+                    self.non_numeric_value_uses.insert(id.sym());
                 }
             }
             for (a, b) in [(binary.lhs(), binary.rhs()), (binary.rhs(), binary.lhs())] {
@@ -284,6 +310,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
         {
             self.escaped_arrays.insert(id.sym());
             self.undef_sensitive.insert(id.sym());
+            self.non_numeric_value_uses.insert(id.sym());
         }
         self.returns.push(node.target());
         node.visit_with(self)
@@ -292,6 +319,15 @@ impl<'a> Visitor<'a> for Writes<'a> {
     fn visit_assign(&mut self, assign: &'a Assign) -> ControlFlow<Self::BreakTy> {
         if let Expression::Identifier(id) = unwrap_parens(assign.rhs()) {
             self.escaped_arrays.insert(id.sym());
+            match assign.lhs() {
+                AssignTarget::Identifier(name) => {
+                    self.value_alias_edges.push((name.sym(), id.sym()));
+                }
+                AssignTarget::Access(_) => {
+                    self.non_numeric_value_uses.insert(id.sym());
+                }
+                _ => {}
+            }
         }
         match assign.lhs() {
             AssignTarget::Identifier(name) => {
@@ -448,6 +484,111 @@ fn is_self_elem_or_i32(expr: &Expression, arr: Sym) -> bool {
     false
 }
 
+fn non_neg_i32_const_value(expr: &Expression, writes: &Writes<'_>) -> Option<i64> {
+    match unwrap_parens(expr) {
+        Expression::Literal(lit) => match lit.kind() {
+            LiteralKind::Int(v) if *v >= 0 && i32::try_from(*v).is_ok() => Some(i64::from(*v)),
+            _ => None,
+        },
+        Expression::Identifier(id) => {
+            let sym = id.sym();
+            if writes.reassigned.contains(&sym) {
+                return None;
+            }
+            writes.bindings.get(&sym).and_then(|b| match b.as_slice() {
+                [Some(init)] => match unwrap_parens(init) {
+                    Expression::Literal(lit) => match lit.kind() {
+                        LiteralKind::Int(v) if *v >= 0 && i32::try_from(*v).is_ok() => {
+                            Some(i64::from(*v))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_bounded_self_elem_or_const(expr: &Expression, arr: Sym, m: i64, writes: &Writes<'_>) -> bool {
+    if non_neg_i32_const_value(expr, writes).is_some_and(|v| v < m) {
+        return true;
+    }
+    matches!(
+        unwrap_parens(expr),
+        Expression::PropertyAccess(PropertyAccess::Simple(prop))
+            if matches!(unwrap_parens(prop.target()), Expression::Identifier(id) if id.sym() == arr)
+                && matches!(prop.field(), PropertyAccessField::Expr(_))
+    )
+}
+
+fn compute_i64_vec_mod_bound(
+    arr: Sym,
+    inits: &[Option<&Expression>],
+    writes: &Writes<'_>,
+    fill_sym: Option<Sym>,
+) -> Option<i64> {
+    let elem_writes = writes.element_writes.get(&arr)?;
+    let mut mod_bound: Option<i64> = None;
+    for &e in elem_writes {
+        if let Expression::Binary(bin) = unwrap_parens(e)
+            && bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Mod)
+            && let Some(m) = non_neg_i32_const_value(bin.rhs(), writes)
+            && m > 0
+        {
+            match mod_bound {
+                None => mod_bound = Some(m),
+                Some(prev) if prev == m => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let m = mod_bound?;
+    let inits_ok = inits.iter().all(|opt| {
+        let Some(expr) = opt else { return false };
+        match unwrap_parens(expr) {
+            Expression::ArrayLiteral(lit) => lit
+                .as_ref()
+                .iter()
+                .all(|el| el.as_ref().is_some_and(|v| non_neg_i32_const_value(v, writes).is_some_and(|x| x < m))),
+            Expression::Call(call) => {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let PropertyAccessField::Const(method) = prop.field()
+                    && Some(method.sym()) == fill_sym
+                    && let [arg] = call.args()
+                {
+                    non_neg_i32_const_value(arg, writes).is_some_and(|x| x < m)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    });
+    if !inits_ok {
+        return None;
+    }
+    let writes_ok = elem_writes.iter().all(|&e| {
+        if non_neg_i32_const_value(e, writes).is_some_and(|x| x < m) {
+            return true;
+        }
+        if let Expression::Binary(bin) = unwrap_parens(e)
+            && bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Mod)
+            && non_neg_i32_const_value(bin.rhs(), writes) == Some(m)
+            && let Expression::Binary(inner) = unwrap_parens(bin.lhs())
+            && inner.op() == BinaryOp::Arithmetic(ArithmeticOp::Add)
+            && is_bounded_self_elem_or_const(inner.lhs(), arr, m, writes)
+            && is_bounded_self_elem_or_const(inner.rhs(), arr, m, writes)
+        {
+            return true;
+        }
+        false
+    });
+    writes_ok.then_some(m)
+}
+
 fn is_mod_bounded_i64_write(expr: &Expression, arr: Sym, writes: &Writes<'_>) -> bool {
     if is_i32_expr_ast(expr) {
         return true;
@@ -480,6 +621,8 @@ pub enum VecMode {
     None,
     Ref,
     MutRef,
+    U8Ref,
+    U8MutRef,
     I32MutRef,
     I64MutRef,
 }
@@ -526,8 +669,10 @@ pub struct Facts {
     bindings: BTreeMap<Sym, Fact>,
     tuples: BTreeMap<Sym, Vec<Fact>>,
     unboxed_vecs: BTreeSet<Sym>,
+    unboxed_u8_vecs: BTreeSet<Sym>,
     unboxed_i32_vecs: BTreeSet<Sym>,
     unboxed_i64_vecs: BTreeSet<Sym>,
+    i64_vec_mod_bounds: BTreeMap<Sym, i64>,
     cond_ref_aliases: BTreeSet<Sym>,
     cond_mut_aliases: BTreeSet<Sym>,
     returns: BTreeMap<Sym, Fact>,
@@ -715,6 +860,46 @@ pub fn signatures(
         }
     }
 
+    // Narrow NumberOrUndefined parameters to Number when they are only used numerically.
+    for body in &bodies {
+        if let Some(name) = body.name {
+            let mut sensitive = body.writes.non_numeric_value_uses.clone();
+            for (target, args) in &body.writes.calls {
+                let sig_target = signatures.get(target);
+                for (idx, arg) in args.iter().enumerate() {
+                    if let Expression::Identifier(id) = unwrap_parens(arg) {
+                        let numeric_param = sig_target
+                            .and_then(|s| s.parameters.get(idx))
+                            .is_some_and(|f| matches!(f, Fact::Int | Fact::Number));
+                        if !numeric_param {
+                            sensitive.insert(id.sym());
+                        }
+                    }
+                }
+            }
+            for _ in 0..8 {
+                let mut changed = false;
+                for &(dst, src) in &body.writes.value_alias_edges {
+                    if sensitive.contains(&dst) && sensitive.insert(src) {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let sig = signatures.get_mut(&name).unwrap();
+            for (i, param_sym) in body.parameters.iter().enumerate() {
+                if let Some(sym) = param_sym
+                    && sig.parameters[i] == Fact::NumberOrUndefined
+                    && !sensitive.contains(sym)
+                {
+                    sig.parameters[i] = Fact::Number;
+                }
+            }
+        }
+    }
+
     // Converge param_vec_mode downward from Ref/MutRef to None.
     for body in &bodies {
         if let Some(name) = body.name {
@@ -724,7 +909,7 @@ pub fn signatures(
             let sig = signatures.get_mut(&name).unwrap();
             for (i, param_sym) in body.parameters.iter().enumerate() {
                 if let Some(sym) = param_sym
-                    && sig.parameters[i] == Fact::NumberArray
+                    && sig.parameters[i].is_number_array()
                     && !sig.parameter_reassigned[i]
                     && facts.can_unbox_param(*sym, &body.writes, intrinsics)
                 {
@@ -910,7 +1095,7 @@ impl Facts {
                 }
             }
         }
-        if matches!(base, Fact::NumberArray | Fact::NumberMatrix) {
+        if matches!(base, Fact::U8Array | Fact::NumberArray | Fact::NumberMatrix) {
             return base;
         }
         let Some(inits) = writes.bindings.get(&sym) else {
@@ -919,6 +1104,43 @@ impl Facts {
 
         let elem_writes = writes.element_writes.get(&sym);
         let mat_writes = writes.matrix_writes.get(&sym);
+
+        let all_init_empty_or_u8 = inits.iter().all(|opt_expr| match opt_expr {
+            Some(expr) => match unwrap_parens(expr) {
+                Expression::ArrayLiteral(arr) => arr
+                    .as_ref()
+                    .iter()
+                    .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
+                Expression::Identifier(other) => self.binding(other.sym()) == Fact::U8Array,
+                Expression::Call(call)
+                    if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
+                        call.function()
+                        && let PropertyAccessField::Const(method) = prop.field()
+                        && Some(method.sym()) == self.intrinsics.fill
+                        && let [arg] = call.args()
+                        && self.is_u8_expr(arg) =>
+                {
+                    true
+                }
+                _ => self.expression(expr) == Fact::U8Array,
+            },
+            None => false,
+        });
+        let all_elem_u8 = elem_writes.is_none_or(|list| list.iter().all(|e| self.is_u8_expr(e)));
+        let no_non_u8_callee = !writes.calls.iter().any(|(target, args)| {
+            signatures.get(target).is_some_and(|sig| {
+                args.iter().enumerate().any(|(idx, arg)| {
+                    matches!(unwrap_parens(arg), Expression::Identifier(id) if id.sym() == sym)
+                        && sig
+                            .parameters
+                            .get(idx)
+                            .is_some_and(|pf| *pf != Fact::Pending && *pf != Fact::U8Array)
+                })
+            })
+        });
+        if all_init_empty_or_u8 && all_elem_u8 && mat_writes.is_none() && no_non_u8_callee {
+            return Fact::U8Array;
+        }
 
         let all_init_empty_or_num = inits
             .iter()
@@ -929,9 +1151,9 @@ impl Facts {
                             .is_some_and(|e| self.expression(e).is_numeric_or_undef())
                     }),
                     Expression::Identifier(other) => {
-                        self.binding(other.sym()) == Fact::NumberArray
+                        self.binding(other.sym()).is_number_array()
                     }
-                    _ => self.expression(expr) == Fact::NumberArray,
+                    _ => self.expression(expr).is_number_array(),
                 },
                 None => false,
             });
@@ -965,7 +1187,7 @@ impl Facts {
             });
         let all_elem_num_arr = elem_writes.is_none_or(|list| {
             list.iter().all(|e| {
-                self.expression(e) == Fact::NumberArray
+                self.expression(e).is_number_array()
                     || matches!(unwrap_parens(e), Expression::ArrayLiteral(inner) if inner.as_ref().is_empty())
             })
         });
@@ -996,8 +1218,10 @@ impl Facts {
                 .collect(),
             tuples: param_tuples.collect(),
             unboxed_vecs: BTreeSet::new(),
+            unboxed_u8_vecs: BTreeSet::new(),
             unboxed_i32_vecs: BTreeSet::new(),
             unboxed_i64_vecs: BTreeSet::new(),
+            i64_vec_mod_bounds: BTreeMap::new(),
             cond_ref_aliases: BTreeSet::new(),
             cond_mut_aliases: BTreeSet::new(),
             returns: signatures
@@ -1108,7 +1332,7 @@ impl Facts {
     }
 
     fn can_unbox_param(&self, sym: Sym, writes: &Writes<'_>, _intrinsics: Intrinsics) -> bool {
-        if self.binding(sym) != Fact::NumberArray
+        if !self.binding(sym).is_number_array()
             || writes.reassigned.contains(&sym)
             || writes.escaped_arrays.contains(&sym)
             || writes.matrix_writes.contains_key(&sym)
@@ -1128,7 +1352,7 @@ impl Facts {
     fn compute_unboxed_vecs(&mut self, writes: &Writes<'_>, signatures: &Signatures) {
         let keys: Vec<Sym> = writes.bindings.keys().copied().collect();
         for sym in keys {
-            if self.binding(sym) != Fact::NumberArray
+            if !self.binding(sym).is_number_array()
                 || writes.reassigned.contains(&sym)
                 || writes.escaped_arrays.contains(&sym)
                 || writes.matrix_writes.contains_key(&sym)
@@ -1253,41 +1477,76 @@ impl Facts {
                     .cond_array_aliases
                     .values()
                     .any(|&(a, b)| a == sym || b == sym);
-                if !in_cond_alias
+                let ok_u8_inits = inits.iter().all(|opt| {
+                    let Some(expr) = opt else { return false };
+                    match unwrap_parens(expr) {
+                        Expression::ArrayLiteral(arr) => arr
+                            .as_ref()
+                            .iter()
+                            .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
+                        Expression::Call(call) => {
+                            if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
+                                call.function()
+                                && let PropertyAccessField::Const(method) = prop.field()
+                                && Some(method.sym()) == self.intrinsics.fill
+                                && let [arg] = call.args()
+                            {
+                                self.is_u8_expr(arg)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                });
+                let no_calls_with_sym = !writes.calls.iter().any(|(_, args)| {
+                    args.iter().any(|a| {
+                        matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)
+                    })
+                });
+                let no_methods = writes
+                    .array_method_calls
+                    .get(&sym)
+                    .is_none_or(|m| m.is_empty());
+                if ok_u8_inits
+                    && no_methods
+                    && no_calls_with_sym
+                    && writes
+                        .element_writes
+                        .get(&sym)
+                        .is_none_or(|list| list.iter().all(|e| self.is_u8_expr(e)))
+                {
+                    self.unboxed_u8_vecs.insert(sym);
+                } else if !in_cond_alias
                     && ok_i32_inits
                     && !writes.non_i32_array_writes.contains(&sym)
-                    && writes
-                        .array_method_calls
-                        .get(&sym)
-                        .is_none_or(|m| m.is_empty())
+                    && no_methods
                     && ok_i32_calls
                 {
                     self.unboxed_i32_vecs.insert(sym);
                 } else if !in_cond_alias
                     && ok_i32_inits
                     && !writes.non_i64_array_writes.contains(&sym)
-                    && writes
-                        .array_method_calls
-                        .get(&sym)
-                        .is_none_or(|m| m.is_empty())
-                    && !writes.calls.iter().any(|(_, args)| {
-                        args.iter().any(|a| {
-                            matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)
-                        })
-                    })
+                    && no_methods
+                    && no_calls_with_sym
                     && writes.element_writes.get(&sym).is_none_or(|list| {
                         list.iter()
                             .all(|e| is_mod_bounded_i64_write(e, sym, writes))
                     })
                 {
                     self.unboxed_i64_vecs.insert(sym);
+                    if let Some(m) =
+                        compute_i64_vec_mod_bound(sym, inits, writes, self.intrinsics.fill)
+                    {
+                        self.i64_vec_mod_bounds.insert(sym, m);
+                    }
                 }
             }
         }
         // Validate conditional array aliases (e.g. double-buffering: cur = c ? a : b; nxt = c ? b : a)
         let mut invalidated = Vec::new();
         for (&x, &(a, b)) in &writes.cond_array_aliases {
-            let valid_x = self.binding(x) == Fact::NumberArray
+            let valid_x = self.binding(x).is_number_array()
                 && !writes.reassigned.contains(&x)
                 && !writes.escaped_arrays.contains(&x)
                 && !writes.matrix_writes.contains_key(&x)
@@ -1320,6 +1579,19 @@ impl Facts {
                         && !writes.escaped_arrays.contains(&y)
                 });
                 if has_swapped_ro {
+                    if self.unboxed_u8_vecs.contains(&a) && self.unboxed_u8_vecs.contains(&b) {
+                        let ok_u8 = writes
+                            .element_writes
+                            .get(&x)
+                            .is_none_or(|list| list.iter().all(|e| self.is_u8_expr(e)));
+                        if !ok_u8 {
+                            self.unboxed_u8_vecs.remove(&a);
+                            self.unboxed_u8_vecs.remove(&b);
+                        }
+                    } else {
+                        self.unboxed_u8_vecs.remove(&a);
+                        self.unboxed_u8_vecs.remove(&b);
+                    }
                     self.cond_mut_aliases.insert(x);
                 } else {
                     invalidated.push(a);
@@ -1329,6 +1601,7 @@ impl Facts {
         }
         for sym in invalidated {
             self.unboxed_vecs.remove(&sym);
+            self.unboxed_u8_vecs.remove(&sym);
         }
         self.cond_ref_aliases.retain(|x| {
             let (a, b) = writes.cond_array_aliases[x];
@@ -1340,8 +1613,29 @@ impl Facts {
         });
     }
 
+    pub fn is_u8_expr(&self, expr: &Expression) -> bool {
+        match unwrap_parens(expr) {
+            Expression::Literal(lit) => {
+                matches!(lit.kind(), LiteralKind::Int(v) if (0..=255).contains(v))
+            }
+            Expression::Conditional(cond) => {
+                self.is_u8_expr(cond.if_true()) && self.is_u8_expr(cond.if_false())
+            }
+            Expression::PropertyAccess(PropertyAccess::Simple(prop))
+                if matches!(prop.field(), PropertyAccessField::Expr(_)) =>
+            {
+                self.expression(prop.target()) == Fact::U8Array
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_unboxed_vec(&self, name: Sym) -> bool {
         self.unboxed_vecs.contains(&name)
+    }
+
+    pub fn is_unboxed_u8_vec(&self, name: Sym) -> bool {
+        self.unboxed_u8_vecs.contains(&name)
     }
 
     pub fn is_unboxed_i32_vec(&self, name: Sym) -> bool {
@@ -1350,6 +1644,10 @@ impl Facts {
 
     pub fn is_unboxed_i64_vec(&self, name: Sym) -> bool {
         self.unboxed_i64_vecs.contains(&name)
+    }
+
+    pub fn i64_vec_mod_bound(&self, name: Sym) -> Option<i64> {
+        self.i64_vec_mod_bounds.get(&name).copied()
     }
 
     pub fn is_cond_ref_alias(&self, name: Sym) -> bool {
@@ -1406,7 +1704,7 @@ impl Facts {
                 if !key_fact.is_numeric_or_undef() {
                     return Fact::Generic;
                 }
-                if target_fact == Fact::NumberArray {
+                if target_fact.is_number_array() {
                     Fact::NumberOrUndefined
                 } else if target_fact == Fact::NumberMatrix {
                     Fact::NumberArray
@@ -1507,7 +1805,7 @@ impl Facts {
                         return Fact::NumberArray;
                     }
                     if Some(method.sym()) == self.intrinsics.slice
-                        && self.expression(prop.target()) == Fact::NumberArray
+                        && self.expression(prop.target()).is_number_array()
                     {
                         return Fact::NumberArray;
                     }

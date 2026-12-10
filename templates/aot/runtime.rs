@@ -385,6 +385,24 @@ impl Hasher for FxHasher {
 pub enum JsText {
     Static(&'static [u16]),
     Owned(Rc<Vec<u16>>),
+    Slice(Rc<Vec<u16>>, u32, u32),
+}
+
+impl JsText {
+    #[inline]
+    pub fn slice_range(&self, start: usize, end: usize) -> Self {
+        match self {
+            Self::Static(s) => Self::Static(&s[start..end]),
+            Self::Owned(r) if u32::try_from(end).is_ok() => {
+                Self::Slice(Rc::clone(r), start as u32, end as u32)
+            }
+            Self::Slice(r, base, _) => {
+                let b = *base as usize;
+                Self::Slice(Rc::clone(r), (b + start) as u32, (b + end) as u32)
+            }
+            _ => Self::Owned(Rc::new(self[start..end].to_vec())),
+        }
+    }
 }
 
 impl Deref for JsText {
@@ -394,6 +412,7 @@ impl Deref for JsText {
         match self {
             Self::Static(s) => s,
             Self::Owned(r) => r,
+            Self::Slice(r, s, e) => &r[*s as usize..*e as usize],
         }
     }
 }
@@ -620,7 +639,8 @@ impl Value {
             Self::Undefined | Self::Hole => f64::NAN,
             Self::Null => 0.0,
             Self::Bool(value) => u8::from(*value).into(),
-            Self::Text(value) => parse_number(&String::from_utf16_lossy(value)),
+            Self::Text(value) => parse_utf16_int_fast(value)
+                .unwrap_or_else(|| parse_number(&String::from_utf16_lossy(value))),
             Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
                 object.borrow().boxed_primitive.as_ref().unwrap().number()?,
             _ => return Err("object-to-number conversion is outside the native subset".into()),
@@ -685,6 +705,40 @@ pub fn sloppy_receiver(value: Value) -> Value {
         }
         _ => value,
     }
+}
+
+#[inline]
+fn parse_utf16_int_fast(units: &[u16]) -> Option<f64> {
+    let mut s = 0;
+    let mut e = units.len();
+    while s < e && matches!(units[s], 9..=13 | 32) {
+        s += 1;
+    }
+    while e > s && matches!(units[e - 1], 9..=13 | 32) {
+        e -= 1;
+    }
+    if s == e {
+        return None;
+    }
+    let mut neg = false;
+    if units[s] == b'-' as u16 {
+        neg = true;
+        s += 1;
+    } else if units[s] == b'+' as u16 {
+        s += 1;
+    }
+    let len = e - s;
+    if len == 0 || len > 15 {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &u in &units[s..e] {
+        if !(b'0' as u16..=b'9' as u16).contains(&u) {
+            return None;
+        }
+        acc = acc * 10 + i64::from(u - b'0' as u16);
+    }
+    Some(if neg { -(acc as f64) } else { acc as f64 })
 }
 
 fn parse_number(input: &str) -> f64 {
@@ -1677,7 +1731,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 .iter()
                 .rposition(|unit| !whitespace(unit))
                 .map_or(start, |index| index + 1);
-            Ok(Value::text(&text[start..end]))
+            Ok(Value::Text(text.slice_range(start, end)))
         }
         (Value::Text(text), "split", [Value::Text(separator)]) => {
             if separator.is_empty() {
@@ -1685,16 +1739,25 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                     text.iter().map(|unit| Value::text(&[*unit])).collect(),
                 ));
             }
-            let mut rest = &text[..];
+            let slice = &text[..];
+            let mut pos = 0;
             let mut parts = Vec::new();
-            while let Some(index) = rest
-                .windows(separator.len())
-                .position(|window| window == &separator[..])
-            {
-                parts.push(Value::text(&rest[..index]));
-                rest = &rest[index + separator.len()..];
+            if separator.len() == 1 {
+                let sep = separator[0];
+                while let Some(rel) = slice[pos..].iter().position(|&u| u == sep) {
+                    parts.push(Value::Text(text.slice_range(pos, pos + rel)));
+                    pos += rel + 1;
+                }
+            } else {
+                while let Some(rel) = slice[pos..]
+                    .windows(separator.len())
+                    .position(|window| window == &separator[..])
+                {
+                    parts.push(Value::Text(text.slice_range(pos, pos + rel)));
+                    pos += rel + separator.len();
+                }
             }
-            parts.push(Value::text(rest));
+            parts.push(Value::Text(text.slice_range(pos, slice.len())));
             Ok(Value::array(parts))
         }
         (Value::Text(text), "charCodeAt", args) => {
@@ -2118,6 +2181,39 @@ pub fn fmod_fast_int(a: f64, bi: i64) -> f64 {
 }
 
 #[inline(always)]
+pub fn as_i32_int(v: f64) -> Option<i64> {
+    if v >= -2_147_483_648.0 && v <= 2_147_483_647.0 {
+        let i = v as i64;
+        if (i as f64) == v {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+pub fn as_u31_int(v: f64) -> Option<i64> {
+    if v >= 0.0 && v <= 2_147_483_647.0 {
+        let i = v as i64;
+        if (i as f64) == v {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+pub fn as_pos_u31_int(v: f64) -> Option<i64> {
+    if v >= 1.0 && v <= 2_147_483_647.0 {
+        let i = v as i64;
+        if (i as f64) == v {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline(always)]
 pub fn vec_get_int(v: &[f64], idx: i64) -> Option<f64> {
     if idx >= 0 {
         v.get(idx as usize).copied()
@@ -2160,6 +2256,45 @@ pub fn vec_set(v: &mut Vec<f64>, key: f64, val: f64) -> JsResult<f64> {
         v[idx] = val;
     } else if idx == v.len() {
         vec_push_cold(v, val);
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_elem_get<T: Copy>(v: &[T], key: f64) -> Option<T> {
+    numeric_index(key).and_then(|i| v.get(i).copied())
+}
+
+#[inline(always)]
+pub fn vec_elem_get_int<T: Copy>(v: &[T], idx: i64) -> Option<T> {
+    if idx >= 0 {
+        v.get(idx as usize).copied()
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub fn vec_elem_set<T: Copy>(v: &mut Vec<T>, key: f64, val: T) -> JsResult<T> {
+    let idx = numeric_index(key).ok_or("array assignment requires an index")?;
+    if idx < v.len() {
+        v[idx] = val;
+    } else {
+        return Err("sparse write on packed numeric array".into());
+    }
+    Ok(val)
+}
+
+#[inline(always)]
+pub fn vec_elem_set_int<T: Copy>(v: &mut Vec<T>, idx: i64, val: T) -> JsResult<T> {
+    if idx < 0 {
+        return Err("array assignment requires an index".into());
+    }
+    let u = idx as usize;
+    if u < v.len() {
+        v[u] = val;
     } else {
         return Err("sparse write on packed numeric array".into());
     }
