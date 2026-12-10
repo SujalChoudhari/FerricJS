@@ -122,3 +122,16 @@ prototype helpers, and string coercion produced eight passes. The
 two remaining failures exercise `Error.constructor.length` through the
 shared Function prototype. A separate dynamic import selection passed
 seven of 12 variants, up from five, including a typed runtime rejection.
+
+## Native Function prototype
+
+The `Function.prototype.call` and `apply` selection, together with two
+Error reflection files, initially passed 30 of 182 variants. It recorded
+144 unsupported variants and eight failures. All eight failures passed
+on a targeted rerun after allowing callable prototypes and boxed String
+receivers. All four Error reflection variants passed, including the
+previously failing `Error.constructor.length` variants.
+
+The complete 182-variant regression rerun passed 38 native executions
+with 144 unsupported variants and zero failures. All 30 prior passes
+were retained.

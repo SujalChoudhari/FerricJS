@@ -203,7 +203,7 @@ pub struct ObjectStorage {
     insertion_order: Vec<JsText>,
     non_enumerable: HashSet<JsText, FxBuildHasher>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
-    prototype: Option<ObjectHandle>,
+    prototype: Option<Value>,
     boxed_primitive: Option<Value>,
 }
 
@@ -254,10 +254,7 @@ thread_local! {
             Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args)));
         object
     };
-    static FUNCTION_CALL: Value = Value::compiled_function(false, |receiver, _, args| {
-        let (this, rest) = args.split_first().unwrap_or((&Value::Undefined, &[]));
-        receiver.call_with_receiver(this.clone(), rest)
-    });
+    static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
     static PROMISE_THEN: Value = Value::compiled_function(false, |receiver, _, args| {
         let Value::Promise(promise) = receiver else {
             return Err(JsError::Thrown(Value::error("TypeError", "Promise.prototype.then requires a Promise")));
@@ -267,10 +264,27 @@ thread_local! {
             args.get(1).cloned().unwrap_or(Value::Undefined),
         ))
     }).with_builtin_signature("then", 2);
-    static STRING_FUNCTION: Value = Value::function(|args| match args.first() {
-        Some(value) => to_string(value.clone()),
-        None => Ok(Value::static_text(&[])),
-    });
+    static STRING_FUNCTION: Value = {
+        let constructor = Value::compiled_function(true, |receiver, new_target, args| {
+            let value = match args.first() {
+                Some(value) => to_string(value.clone())?,
+                None => Value::static_text(&[]),
+            };
+            if !matches!(new_target, Value::Undefined) {
+                let Value::Object(object) = &receiver else { unreachable!() };
+                object.borrow_mut().boxed_primitive = Some(value);
+                return Ok(receiver);
+            }
+            Ok(value)
+        }).with_builtin_signature("String", 1);
+        if let Value::Function(function) = &constructor {
+            function.ensure_prototype();
+            if let Some(Value::Object(prototype)) = function.properties.borrow().get(PROTOTYPE_KEY) {
+                prototype.borrow_mut().boxed_primitive = Some(Value::static_text(&[]));
+            }
+        }
+        constructor
+    };
     static JSON: Value = {
         let object = Value::object();
         if let Value::Object(storage) = &object {
@@ -304,6 +318,13 @@ impl ObjectStorage {
         self.insert(key, value);
     }
 
+    fn boxed_string_key(&self, key: &[u16]) -> bool {
+        match &self.boxed_primitive {
+            Some(Value::Text(text)) => length_key(key) || index(key).is_some_and(|index| index < text.len()),
+            _ => false,
+        }
+    }
+
     fn keys(&self) -> Vec<Value> {
         let mut indices = Vec::new();
         let mut names = Vec::new();
@@ -318,9 +339,13 @@ impl ObjectStorage {
             }
         }
         indices.sort_unstable_by_key(|(index, _)| *index);
-        indices
-            .into_iter()
-            .map(|(_, key)| Value::Text(key.clone()))
+        let string_length = match &self.boxed_primitive {
+            Some(Value::Text(text)) => text.len(),
+            _ => 0,
+        };
+        (0..string_length)
+            .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
+            .chain(indices.into_iter().map(|(_, key)| Value::Text(key.clone())))
             .chain(names)
             .collect()
     }
@@ -484,7 +509,7 @@ impl Value {
         }
         let prototype = get(&self, &Self::static_text(PROTOTYPE_KEY))?;
         let receiver = match prototype {
-            Self::Object(_) => object_create(prototype)?,
+            Self::Object(_) | Self::Function(_) | Self::Error(_) => object_create(prototype)?,
             other if other.is_object() => {
                 return Err("non-ordinary constructor prototypes are outside the native subset".into());
             }
@@ -527,7 +552,7 @@ impl Value {
 
     pub fn object() -> Self {
         OBJECT_PROTOTYPE.with(|prototype| Self::Object(Rc::new(RefCell::new(ObjectStorage {
-            prototype: Some(prototype.clone()),
+            prototype: Some(Value::Object(prototype.clone())),
             ..ObjectStorage::default()
         }))))
     }
@@ -653,7 +678,7 @@ pub fn sloppy_receiver(value: Value) -> Value {
         Value::Undefined | Value::Null => global_this(),
         Value::Bool(_) | Value::Number(_) | Value::Text(_) => {
             OBJECT_PROTOTYPE.with(|prototype| Value::Object(Rc::new(RefCell::new(ObjectStorage {
-                prototype: Some(prototype.clone()),
+                prototype: Some(Value::Object(prototype.clone())),
                 boxed_primitive: Some(value),
                 ..ObjectStorage::default()
             }))))
@@ -1149,13 +1174,8 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             if let Some(value) = function.properties.borrow().get(&key) {
                 return Ok(value.clone());
             }
-            if let Some(parent) = &function.parent {
-                return get(parent, &Value::text(&key));
-            }
-            if key == [99, 97, 108, 108] {
-                return Ok(FUNCTION_CALL.with(Clone::clone));
-            }
-            Ok(OBJECT_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined))
+            let parent = function.parent.clone().unwrap_or_else(function_prototype);
+            get(&parent, &Value::text(&key))
         }
         Value::Promise(_) if key == [116, 104, 101, 110] => Ok(PROMISE_THEN.with(Clone::clone)),
         Value::Promise(_) => Ok(OBJECT_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined)),
@@ -1185,7 +1205,17 @@ fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     }
     let mut prototype = current.prototype.clone();
     drop(current);
-    while let Some(object) = prototype {
+    while let Some(parent) = prototype {
+        let object = match parent {
+            Value::Object(object) | Value::Error(object) => object,
+            function @ Value::Function(_) => {
+                let value = get(&function, &Value::text(key)).ok()?;
+                let exists = !matches!(value, Value::Undefined)
+                    || has_property(Value::text(key), function).ok()?.truthy();
+                return exists.then_some(value);
+            }
+            _ => unreachable!("unsupported ordinary object prototype"),
+        };
         let current = object.borrow();
         if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
             return binding.get().ok();
@@ -1198,6 +1228,65 @@ fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     None
 }
 
+pub fn function_constructor() -> Value {
+    FUNCTION_INTRINSICS.with(|intrinsics| intrinsics.0.clone())
+}
+
+fn function_prototype() -> Value {
+    FUNCTION_INTRINSICS.with(|intrinsics| intrinsics.1.clone())
+}
+
+fn make_function_intrinsics() -> (Value, Value) {
+    let prototype = Value::Function(Rc::new(Callable {
+        body: Box::new(|_, _, _| Ok(Value::Undefined)),
+        properties: RefCell::default(),
+        constructable: false,
+        parent: Some(object_prototype()),
+        fixed_prototype: false,
+    })).with_builtin_signature("", 0);
+    let mut properties = ObjectStorage::default();
+    properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
+    let constructor = Value::Function(Rc::new(Callable {
+        body: Box::new(|_, _, _| Err("runtime-created JavaScript source is outside the native subset".into())),
+        properties: RefCell::new(properties),
+        constructable: true,
+        parent: Some(prototype.clone()),
+        fixed_prototype: true,
+    })).with_builtin_signature("Function", 1);
+    if let Value::Function(function) = &prototype {
+        let mut properties = function.properties.borrow_mut();
+        properties.insert_hidden(JsText::Static(CONSTRUCTOR_KEY), constructor.clone());
+        let call = Value::compiled_function(false, |receiver, _, args| {
+            let (this, rest) = args.split_first().unwrap_or((&Value::Undefined, &[]));
+            receiver.call_with_receiver(this.clone(), rest)
+        }).with_builtin_signature("call", 1);
+        properties.insert_hidden(JsText::Static(&[99, 97, 108, 108]), call);
+        let apply = Value::compiled_function(false, |receiver, _, args| {
+            if !matches!(receiver, Value::Function(_)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "apply requires a callable receiver")));
+            }
+            let this = args.first().cloned().unwrap_or(Value::Undefined);
+            let supplied = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if matches!(supplied, Value::Undefined | Value::Null) {
+                return receiver.call_with_receiver(this, &[]);
+            }
+            if !supplied.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "apply arguments must be an object")));
+            }
+            let length = get(&supplied, &Value::static_text(&[108, 101, 110, 103, 116, 104]))?
+                .number()?.max(0.0).floor().min(9_007_199_254_740_991.0) as usize;
+            let mut values = Vec::new();
+            values.try_reserve_exact(length).map_err(|_| JsError::Thrown(Value::error("RangeError", "too many apply arguments")))?;
+            for index in 0..length {
+                values.push(get(&supplied, &Value::Number(index as f64))?);
+            }
+            receiver.call_with_receiver(this, &values)
+        }).with_builtin_signature("apply", 2);
+        properties.insert_hidden(JsText::Static(&[97, 112, 112, 108, 121]), apply);
+    }
+    (constructor, prototype)
+}
+
 pub fn error_constructor(name: &'static str) -> Value {
     ERROR_INTRINSICS.with(|intrinsics| intrinsics[name].clone())
 }
@@ -1207,7 +1296,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
     let mut base_prototype = None;
     for name in ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"] {
         let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_PROTOTYPE.with(Clone::clone));
-        let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(parent), ..ObjectStorage::default() }));
+        let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(Value::Object(parent)), ..ObjectStorage::default() }));
         let body = move |_: Value, _: Value, args: &[Value]| {
             let message = match args.first() {
                 None | Some(Value::Undefined) => None,
@@ -1263,7 +1352,7 @@ fn create_error(name: &'static str, message: Option<Value>, cause: Option<Value>
     let Some(Value::Object(prototype)) = constructor.properties.borrow().get(PROTOTYPE_KEY).cloned() else {
         unreachable!("error intrinsics require their original prototype");
     };
-    let mut storage = ObjectStorage { prototype: Some(prototype), ..ObjectStorage::default() };
+    let mut storage = ObjectStorage { prototype: Some(Value::Object(prototype)), ..ObjectStorage::default() };
     if let Some(message) = message {
         storage.insert_hidden(JsText::Static(MESSAGE_KEY), message);
     }
@@ -1364,9 +1453,9 @@ pub fn object_prototype() -> Value {
     OBJECT_PROTOTYPE.with(|prototype| Value::Object(prototype.clone()))
 }
 
-fn prototype_value(value: Value) -> JsResult<Option<ObjectHandle>> {
+fn prototype_value(value: Value) -> JsResult<Option<Value>> {
     match value {
-        Value::Object(object) => Ok(Some(object)),
+        Value::Object(_) | Value::Function(_) | Value::Error(_) => Ok(Some(value)),
         Value::Null => Ok(None),
         _ => Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object or null prototype"))),
     }
@@ -1381,10 +1470,9 @@ pub fn object_create(prototype: Value) -> JsResult<Value> {
 
 pub fn get_prototype_of(value: Value) -> JsResult<Value> {
     match value {
-        Value::Function(function) if function.parent.is_some() => {
-            Ok(function.parent.as_ref().unwrap().clone())
-        }
-        Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().map_or(Value::Null, Value::Object)),
+        Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
+        Value::Array(_) => Ok(array_prototype()),
+        Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Namespace(_) => Ok(Value::Null),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),
         _ => Err("prototype lookup for this value is outside the native subset".into()),
@@ -1399,12 +1487,12 @@ pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
     if OBJECT_PROTOTYPE.with(|root| Rc::ptr_eq(object, root)) && prototype.is_some() {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot change Object.prototype's prototype")));
     }
-    let mut parent = prototype.clone();
-    while let Some(current) = parent {
-        if Rc::ptr_eq(object, &current) {
+    let mut parent = prototype.clone().unwrap_or(Value::Null);
+    while !matches!(parent, Value::Null) {
+        if parent.equals(&target) {
             return Err(JsError::Thrown(Value::error("TypeError", "cyclic object prototype")));
         }
-        parent = current.borrow().prototype.clone();
+        parent = get_prototype_of(parent)?;
     }
     object.borrow_mut().prototype = prototype;
     Ok(target)
@@ -1418,22 +1506,15 @@ pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
         return Ok(Value::Bool(false));
     }
     let prototype = get(&constructor, &Value::static_text(PROTOTYPE_KEY))?;
-    let Value::Object(prototype) = prototype else {
-        return if prototype.is_object() {
-            Err("non-ordinary instanceof prototypes are outside the native subset".into())
-        } else {
-            Err(JsError::Thrown(Value::error("TypeError", "constructor prototype is not an object")))
-        };
-    };
-    let (Value::Object(object) | Value::Error(object)) = value else {
-        return Err("non-ordinary instanceof operands are outside the native subset".into());
-    };
-    let mut parent = object.borrow().prototype.clone();
-    while let Some(current) = parent {
-        if Rc::ptr_eq(&prototype, &current) {
+    if !prototype.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "constructor prototype is not an object")));
+    }
+    let mut current = get_prototype_of(value)?;
+    while !matches!(current, Value::Null) {
+        if current.equals(&prototype) {
             return Ok(Value::Bool(true));
         }
-        parent = current.borrow().prototype.clone();
+        current = get_prototype_of(current)?;
     }
     Ok(Value::Bool(false))
 }
@@ -1442,7 +1523,7 @@ fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
     match target {
         Value::Object(object) | Value::Error(object) => {
             let object = object.borrow();
-            Ok(object.global_bindings.contains_key(key) || object.get(key).is_some())
+            Ok(object.global_bindings.contains_key(key) || object.get(key).is_some() || object.boxed_string_key(key))
         }
         Value::Function(function) => {
             Ok((function.constructable && key == PROTOTYPE_KEY)
@@ -1477,7 +1558,15 @@ pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
     let key = key.primitive_text()?;
     let found = match target {
         Value::Object(object) | Value::Error(object) => object_lookup(&object, &key).is_some(),
-        Value::Array(_) | Value::Function(_) => owns_key(&target, &key)?,
+        Value::Array(_) => owns_key(&target, &key)?,
+        Value::Function(ref function) => {
+            if owns_key(&target, &key)? {
+                true
+            } else {
+                let parent = function.parent.clone().unwrap_or_else(function_prototype);
+                return has_property(Value::text(&key), parent);
+            }
+        }
         Value::Namespace(exports) => exports.iter().any(|(name, _)| name.as_ref() == key.as_slice()),
         _ => return Err(JsError::Thrown(Value::error("TypeError", "in requires an object"))),
     };
@@ -1525,6 +1614,13 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 return Err("prototype mutation is outside the native subset".into());
             }
             let mut storage = values.borrow_mut();
+            if storage.boxed_string_key(key.as_ref()) {
+                return if strict {
+                    Err(JsError::Thrown(Value::error("TypeError", "string index or length is read-only")))
+                } else {
+                    Ok(value)
+                };
+            }
             if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
                 binding.set(value.clone(), true)?;
             } else {

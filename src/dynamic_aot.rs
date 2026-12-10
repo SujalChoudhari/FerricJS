@@ -2635,6 +2635,7 @@ impl<'a> Compiler<'a> {
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
                         Some("String") => "runtime::string_function()".into(),
+                        Some("Function") => "runtime::function_constructor()".into(),
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
@@ -3434,6 +3435,12 @@ impl<'a> Compiler<'a> {
             }
             Expression::New(new_expr) => {
                 let call = new_expr.call();
+                if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+                    && self.name(name.sym()) == Some("Function")
+                    && !locals.contains_key(&name.sym())
+                {
+                    return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                }
                 if let Expression::Identifier(name) = call.function()
                     && self.name(name.sym()) == Some("Array")
                 {
