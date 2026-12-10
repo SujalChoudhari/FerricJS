@@ -61,3 +61,21 @@ profile pass rate was **9.496%** (8,700 of 91,614 variants). The passes
 include 8,672 parse-negative variants, 23 resolution-negative variants,
 and five native executions. The remaining failure uses `import defer`
 and expected a resolution error, but the frontend rejected its syntax.
+
+## Native Test262 harness
+
+The opt-in native harness compiles the pinned `assert.js`, `sta.js`,
+async support script, and test-specific includes as separate Scripts in
+the test's native realm. The `language/expressions/await/*` selection
+passed 32 of 44 variants. That includes 26 successful native executions
+and six expected parse rejections. Twelve variants still require
+unsupported lowering. There were no failures, timeouts, or
+infrastructure errors.
+
+A combined selection of addition, await, and Array.prototype.map recorded
+78 passes out of 217 variants, including 72 successful native
+executions. The run recorded 129 unsupported variants and 10 failures,
+all in the array map selection. The failures include array named
+properties, calls through unimplemented array methods, and object
+coercion. The selection passed the regression gate against its first
+native harness run.
