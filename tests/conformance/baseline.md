@@ -92,3 +92,13 @@ additional lowering. This selection recorded zero failed variants and
 includes a dependency evaluation order check. An offline Ubuntu 24.04
 test also checked that module dependencies and Script harness helpers
 share live global bindings.
+
+## Native top-level await
+
+With `--native-harness --match 'language/module-code/top-level-await/*'`,
+the pinned suite passed 133 of 253 variants. The passes comprise 125
+native executions and eight parse negatives. The remaining 120 variants
+require additional lowering. The run recorded zero failures, timeouts,
+or infrastructure errors. The multi-module fixture matched Node, Bun,
+and Deno, and the native success and rejection fixtures ran in an
+offline Ubuntu 24.04 container after the source tree was removed.
