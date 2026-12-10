@@ -102,3 +102,13 @@ require additional lowering. The run recorded zero failures, timeouts,
 or infrastructure errors. The multi-module fixture matched Node, Bun,
 and Deno, and the native success and rejection fixtures ran in an
 offline Ubuntu 24.04 container after the source tree was removed.
+
+## Native dynamic import
+
+A 12-variant selection covering self-imports, dynamic resolution, and
+async module ordering recorded five native passes, seven unsupported
+variants, and zero failures. The module traversal change retained all
+133 previously passing top-level-await variants in the 253-variant
+regression run. An offline Ubuntu 24.04 build loaded a package-only
+target with top-level await, reused a static namespace on dynamic import,
+and cached both successful and rejected evaluations.
