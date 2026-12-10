@@ -85,3 +85,10 @@ With typed runtime exception checking enabled, the Script selection for
 passed all 24 native executions. That includes 22 expected runtime
 exceptions (eight `ReferenceError` and 14 `Test262Error`) and two regular
 execution variants.
+
+The native module harness passed 13 of 37 module evaluation variants,
+including two expected runtime exceptions. The other 24 variants require
+additional lowering. This selection recorded zero failed variants and
+includes a dependency evaluation order check. An offline Ubuntu 24.04
+test also checked that module dependencies and Script harness helpers
+share live global bindings.

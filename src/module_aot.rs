@@ -284,7 +284,7 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
     order.push(index);
 }
 
-pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
+pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
         let canonical = path
@@ -305,6 +305,15 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut output = String::from(dynamic_aot::RUST_PREAMBLE);
+    let prelude = if test_scripts.is_empty() {
+        None
+    } else {
+        Some(dynamic_aot::lower_test_prelude(test_scripts)?)
+    };
+    if let Some(prelude) = &prelude {
+        writeln!(output, "fn test_prelude() -> JsResult<Vec<runtime::Binding>> {{\n{}\n}}", prelude.rust).unwrap();
+    }
+    let globals = prelude.as_ref().map(|prelude| prelude.bindings.as_slice());
     for (index, module) in plans.iter().enumerate() {
         let mut bindings = module
             .local
@@ -322,11 +331,11 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
             bindings.push((symbol, slot, false));
         }
         let (initialize, evaluate) =
-            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings)
+            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals)
                 .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
-        writeln!(output, "fn init{index}(bindings: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
+        writeln!(output, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
             .unwrap();
-        writeln!(output, "fn eval{index}(bindings: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}")
+        writeln!(output, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}")
             .unwrap();
     }
     let mut order = Vec::new();
@@ -337,6 +346,11 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
         &mut order,
     );
     writeln!(output, "fn run() -> JsResult<Value> {{\nlet bindings: Vec<_> = (0..{next_slot}).map(|_| runtime::Binding::uninitialized()).collect();").unwrap();
+    if prelude.is_some() {
+        output.push_str("let globals = test_prelude()?;\n");
+    } else {
+        output.push_str("let globals = [];\n");
+    }
     for &index in &order {
         let mut names = BTreeSet::new();
         export_names(&plans, index, &mut HashSet::new(), &mut names, true);
@@ -366,12 +380,12 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)]) -> Result<String> {
         }
     }
     for index in &order {
-        writeln!(output, "init{index}(&bindings)?;").unwrap();
+        writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
     }
     for index in order {
-        writeln!(output, "eval{index}(&bindings)?;").unwrap();
+        writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
     }
     output.push_str("Ok(Value::Undefined)\n}\n");
-    output.push_str(dynamic_aot::RUST_MAIN);
+    output.push_str(if prelude.is_some() { dynamic_aot::TEST_MAIN } else { dynamic_aot::RUST_MAIN });
     Ok(output)
 }

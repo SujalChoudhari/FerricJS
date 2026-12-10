@@ -1,7 +1,7 @@
 use crate::aot_inference::{self, Fact, Facts, Intrinsics, Signatures, VecMode};
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     ops::ControlFlow,
 };
@@ -39,7 +39,7 @@ pub const RUST_PREAMBLE: &str =
 pub const RUST_MAIN: &str =
     "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { eprintln!(\"{error}\"); std::process::ExitCode::FAILURE }\n}\n}\n";
 
-const TEST_MAIN: &str =
+pub const TEST_MAIN: &str =
     "fn main() -> std::process::ExitCode {\n match run() {\n Ok(_) => { runtime::promise::drain_jobs(); std::process::ExitCode::SUCCESS },\n Err(error) => { runtime::report_test_error(&error); std::process::ExitCode::FAILURE }\n}\n}\n";
 
 pub enum ModuleStatement {
@@ -51,10 +51,12 @@ pub fn lower_module_body(
     interner: &Interner,
     items: &[ModuleStatement],
     bindings: &[(Sym, usize, bool)],
+    globals: Option<&[(Vec<u16>, bool)]>,
 ) -> Result<(String, String)> {
     let mut compiler = Compiler::new(interner, false, true);
     compiler.strict = true;
     compiler.receiver = "Value::Undefined";
+    compiler.test_host = globals.is_some();
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {
@@ -64,19 +66,39 @@ pub fn lower_module_body(
         locals.insert(symbol, mutable);
         writeln!(initialize, "let v{} = bindings[{slot}].clone();", symbol.get()).unwrap();
     }
+    for (index, (name, mutable)) in globals.unwrap_or_default().iter().enumerate() {
+        if let Some(symbol) = interner.get(name.as_slice())
+            && let std::collections::hash_map::Entry::Vacant(entry) = locals.entry(symbol)
+        {
+            entry.insert(*mutable);
+            writeln!(initialize, "let v{} = globals[{index}].clone();", symbol.get()).unwrap();
+        }
+    }
     let mut evaluate = initialize.clone();
     for item in items {
         match item {
             ModuleStatement::Item(item) => {
                 if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
                     let value = compiler.closure(parameters, body, &locals, asynchronous, FunctionKind::Ordinary)?;
-                    writeln!(initialize, "v{}.initialize({value});", symbol.get()).unwrap();
+                    let name = if symbol == Sym::DEFAULT_EXPORT {
+                        "Value::static_text(&[100, 101, 102, 97, 117, 108, 116])".into()
+                    } else {
+                        compiler.text(symbol)
+                    };
+                    writeln!(initialize, "v{}.initialize(({value}).with_function_name({name}));", symbol.get()).unwrap();
                 } else {
                     compiler.item(item, &mut locals, false, &mut evaluate)?;
                 }
             }
-            ModuleStatement::Default(value) => {
-                let value = compiler.expression(value, &locals)?;
+            ModuleStatement::Default(expression) => {
+                let mut value = compiler.expression(expression, &locals)?;
+                if matches!(
+                    unwrap_parens_expr(expression),
+                    Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_)
+                    | Expression::FunctionExpression(_) | Expression::AsyncFunctionExpression(_)
+                ) {
+                    value = format!("({value}).with_function_name(Value::static_text(&[100, 101, 102, 97, 117, 108, 116]))");
+                }
                 writeln!(evaluate, "v{}.initialize({value});", Sym::DEFAULT_EXPORT.get()).unwrap();
             }
         }
@@ -171,9 +193,30 @@ pub fn lower(source: &str, specialize: bool) -> Result<String> {
 
 /// Compile separately parsed scripts into a shared native realm.
 pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
+    let (body, _) = lower_test_script_bodies(preludes.iter().map(String::as_str).chain([entry]))?;
+    Ok(format!("{RUST_PREAMBLE}fn run() -> JsResult<Value> {{\n{body}\nOk(Value::Undefined)\n}}\n{TEST_MAIN}"))
+}
+
+pub struct TestPrelude {
+    pub rust: String,
+    pub bindings: Vec<(Vec<u16>, bool)>,
+}
+
+pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
+    let (mut body, bindings) = lower_test_script_bodies(sources.iter().map(String::as_str))?;
+    let mut globals = Vec::with_capacity(bindings.len());
+    body.push_str("Ok(vec![");
+    for (symbol, name, mutable) in bindings {
+        write!(body, "v{},", symbol.get()).unwrap();
+        globals.push((name, mutable));
+    }
+    body.push_str("])\n");
+    Ok(TestPrelude { rust: body, bindings: globals })
+}
+
+fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
     let mut interner = Interner::default();
-    let scripts = preludes.iter().map(String::as_str).chain([entry])
-        .map(|source| {
+    let scripts = sources.map(|source| {
             Parser::new(Source::from_bytes(source))
                 .parse_script(&Scope::new_global(), &mut interner)
                 .map_err(|error| error.to_string())
@@ -182,8 +225,7 @@ pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
     let mut compiler = Compiler::new(&interner, false, true);
     compiler.test_host = true;
     let mut locals = Locals::new();
-    let mut out = String::from(RUST_PREAMBLE);
-    out.push_str("fn run() -> JsResult<Value> {\n");
+    let mut out = String::new();
     // Allocate future global slots before emitting closures. The slots become
     // visible to JavaScript only when their own Script is instantiated.
     for script in &scripts {
@@ -225,9 +267,10 @@ pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
             compiler.item(item, &mut locals, false, &mut out)?;
         }
     }
-    out.push_str("Ok(Value::Undefined)\n}\n");
-    out.push_str(TEST_MAIN);
-    Ok(out)
+    let bindings = locals.into_iter().collect::<BTreeMap<_, _>>().into_iter()
+        .map(|(symbol, mutable)| (symbol, interner.resolve_expect(symbol).utf16().to_vec(), mutable))
+        .collect();
+    Ok((out, bindings))
 }
 
 fn lower_items(
