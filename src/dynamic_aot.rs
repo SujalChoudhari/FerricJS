@@ -212,6 +212,7 @@ pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
         let items = script.statements().statements();
         for name in var_declared_names(script).into_iter().collect::<BTreeSet<_>>() {
             writeln!(out, "v{}.initialize(Value::Undefined);", name.get()).unwrap();
+            writeln!(out, "runtime::expose_global_binding({}, v{}.clone())?;", compiler.text(name), name.get()).unwrap();
         }
         for name in lexically_declared_names(script) {
             writeln!(out, "v{}.enter_tdz();", name.get()).unwrap();

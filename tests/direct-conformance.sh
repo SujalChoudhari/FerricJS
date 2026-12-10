@@ -89,6 +89,7 @@ fi
 
 cat > "$scratch/prelude.js" <<'JS'
 const beforeEntry = typeof entryBinding;
+var preludeVar = 1;
 function preludeFunction() {
     return this === globalThis && entryBinding === 7;
 }
@@ -97,7 +98,10 @@ cat > "$scratch/entry.js" <<'JS'
 "use strict";
 let entryBinding = 7;
 function entryFunction() { return this; }
-console.log(beforeEntry === "undefined" && preludeFunction() && entryFunction() === undefined);
+globalThis.preludeVar = 2;
+console.log(beforeEntry === "undefined" && preludeFunction() && entryFunction() === undefined
+    && preludeVar === 2 && globalThis.preludeFunction === preludeFunction
+    && !Object.prototype.hasOwnProperty.call(globalThis, "entryBinding"));
 JS
 "$shipment" build "$scratch/entry.js" --test-script "$scratch/prelude.js" -o "$scratch/direct" |
     grep -F '(direct Rust compilation)'

@@ -167,6 +167,7 @@ pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     non_enumerable: HashSet<JsText, FxBuildHasher>,
+    global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<ObjectHandle>,
     boxed_primitive: Option<Value>,
 }
@@ -178,6 +179,13 @@ thread_local! {
         let mut storage = ObjectStorage::default();
         storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
             Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver))));
+        storage.insert_hidden(
+            JsText::Static(&[104, 97, 115, 79, 119, 110, 80, 114, 111, 112, 101, 114, 116, 121]),
+            Value::compiled_function(false, |receiver, _, args| {
+                let key = args.first().cloned().unwrap_or(Value::Undefined);
+                has_own(receiver, key)
+            }),
+        );
         Rc::new(RefCell::new(storage))
     };
     static ARRAY_PROTOTYPE: ObjectHandle = {
@@ -534,6 +542,16 @@ impl Value {
 
 pub fn global_this() -> Value {
     GLOBAL_THIS.with(Clone::clone)
+}
+
+pub fn expose_global_binding(name: Value, binding: Binding) -> JsResult<()> {
+    let key = name.key_rc()?;
+    if let Value::Object(object) = global_this() {
+        let mut storage = object.borrow_mut();
+        storage.insert(key.clone(), Value::Undefined);
+        storage.global_bindings.insert(key, binding);
+    }
+    Ok(())
 }
 
 pub fn sloppy_receiver(value: Value) -> Value {
@@ -1061,6 +1079,9 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 
 fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     let current = object.borrow();
+    if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
+        return binding.get().ok();
+    }
     if let Some(value) = current.get(key) {
         return Some(value.clone());
     }
@@ -1076,6 +1097,9 @@ fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
     drop(current);
     while let Some(object) = prototype {
         let current = object.borrow();
+        if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
+            return binding.get().ok();
+        }
         if let Some(value) = current.get(key) {
             return Some(value.clone());
         }
@@ -1224,7 +1248,10 @@ pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
 
 fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
     match target {
-        Value::Object(object) => Ok(object.borrow().get(key).is_some()),
+        Value::Object(object) => {
+            let object = object.borrow();
+            Ok(object.global_bindings.contains_key(key) || object.get(key).is_some())
+        }
         Value::Function(function) => {
             Ok((function.constructable && key == PROTOTYPE_KEY)
                 || function.properties.borrow().get(key).is_some())
@@ -1294,7 +1321,12 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
             if key.iter().copied().eq("__proto__".encode_utf16()) {
                 return Err("prototype mutation is outside the native subset".into());
             }
-            values.borrow_mut().insert(key, value.clone());
+            let mut storage = values.borrow_mut();
+            if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
+                binding.set(value.clone(), true)?;
+            } else {
+                storage.insert(key, value.clone());
+            }
         }
         _ => return Err("property assignment requires an array or object".into()),
     }
