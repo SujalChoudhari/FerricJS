@@ -1,6 +1,8 @@
 // Evaluation of a linked native module graph with top-level await.
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
+use std::path::{Component, Path, PathBuf};
+
 use super::{Binding, JsError, JsResult, Value, promise};
 
 type Bindings = Rc<[Binding]>;
@@ -16,6 +18,9 @@ pub enum Body {
 pub struct Module {
     pub body: Body,
     pub dependencies: &'static [usize],
+    pub path: &'static str,
+    pub namespace: usize,
+    pub literal_imports: &'static [(&'static str, usize)],
 }
 
 #[derive(Default)]
@@ -27,6 +32,7 @@ struct Record {
     pending: usize,
     parents: Vec<usize>,
     result: Option<JsResult<()>>,
+    waiters: Vec<(usize, promise::PromiseHandle)>,
 }
 
 struct State {
@@ -42,6 +48,10 @@ struct Traversal {
     next_index: usize,
 }
 
+thread_local! {
+    static GRAPH: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+}
+
 impl State {
     fn new(modules: &'static [Module], bindings: Bindings, globals: Bindings) -> Self {
         Self {
@@ -53,13 +63,24 @@ impl State {
         }
     }
 
+    fn set_result(&mut self, index: usize, result: JsResult<()>) {
+        let record = &mut self.records[index];
+        record.result = Some(result.clone());
+        for (target, promise) in std::mem::take(&mut record.waiters) {
+            promise.finish(
+                result
+                    .clone()
+                    .and_then(|()| self.bindings[self.modules[target].namespace].get()),
+            );
+        }
+    }
+
     fn reject(&mut self, index: usize, error: JsError) {
         let mut pending = vec![index];
         while let Some(module) = pending.pop() {
-            let record = &mut self.records[module];
-            if record.result.is_none() {
-                record.result = Some(Err(error.clone()));
-                pending.extend(&record.parents);
+            if self.records[module].result.is_none() {
+                self.set_result(module, Err(error.clone()));
+                pending.extend(&self.records[module].parents);
             }
         }
     }
@@ -74,7 +95,7 @@ impl State {
             self.reject(index, error);
             return;
         }
-        self.records[index].result = Some(Ok(()));
+        self.set_result(index, Ok(()));
         for parent_index in 0..self.records[index].parents.len() {
             let parent = self.records[index].parents[parent_index];
             let record = &mut self.records[parent];
@@ -176,7 +197,7 @@ fn visit(state: &Rc<RefCell<State>>, index: usize, walk: &mut Traversal) -> JsRe
         && let Some(result) = start(state, index)
     {
         result?;
-        state.borrow_mut().records[index].result = Some(Ok(()));
+        state.borrow_mut().set_result(index, Ok(()));
     }
 
     let mut state = state.borrow_mut();
@@ -191,6 +212,22 @@ fn visit(state: &Rc<RefCell<State>>, index: usize, walk: &mut Traversal) -> JsRe
     Ok(())
 }
 
+fn evaluate_root(state: &Rc<RefCell<State>>, entry: usize) -> JsResult<()> {
+    let mut walk = Traversal {
+        stack: Vec::new(),
+        next_index: 0,
+    };
+    if let Err(error) = visit(state, entry, &mut walk) {
+        let mut state = state.borrow_mut();
+        for index in walk.stack {
+            state.records[index].cycle_root = Some(entry);
+            state.set_result(index, Err(error.clone()));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn evaluate(
     modules: &'static [Module],
     entry: usize,
@@ -198,22 +235,105 @@ pub fn evaluate(
     globals: Bindings,
 ) -> JsResult<()> {
     let state = Rc::new(RefCell::new(State::new(modules, bindings, globals)));
-    let mut walk = Traversal {
-        stack: Vec::new(),
-        next_index: 0,
-    };
-    if let Err(error) = visit(&state, entry, &mut walk) {
-        for index in walk.stack {
-            state.borrow_mut().records[index].result = Some(Err(error.clone()));
-        }
-        promise::drain_jobs();
-        return Err(error);
-    }
+    GRAPH.with(|graph| *graph.borrow_mut() = Some(state.clone()));
+    let traversal = evaluate_root(&state, entry);
     promise::drain_jobs();
+    traversal?;
     state.borrow().records[entry]
         .result
         .clone()
         .unwrap_or_else(|| {
             Err("top-level await remained pending after the native job queue drained".into())
         })
+}
+
+fn import_target(modules: &[Module], referrer: usize, request: &str) -> Option<usize> {
+    if !request.starts_with("./") && !request.starts_with("../") {
+        return None;
+    }
+    if let Some((_, target)) = modules[referrer]
+        .literal_imports
+        .iter()
+        .find(|(specifier, _)| *specifier == request)
+    {
+        return Some(*target);
+    }
+    let base = Path::new(modules[referrer].path).parent()?;
+    let joined = base.join(request);
+    let mut path = PathBuf::new();
+    for component in joined.components() {
+        if component == Component::ParentDir {
+            path.pop();
+        } else if component != Component::CurDir {
+            path.push(component);
+        }
+    }
+    modules
+        .iter()
+        .position(|module| Path::new(module.path) == path)
+}
+
+fn import_request(value: Value, options: Value) -> JsResult<String> {
+    let text = value.primitive_text()?;
+    let text = String::from_utf16(&text)
+        .map_err(|_| JsError::Thrown(Value::error("TypeError", "invalid module specifier")))?;
+    if !matches!(options, Value::Undefined) {
+        if !options.is_object() {
+            return Err(JsError::Thrown(Value::error(
+                "TypeError",
+                "import options must be an object",
+            )));
+        }
+        let attributes = super::get(&options, &Value::static_text(&[119, 105, 116, 104]))?;
+        if !matches!(attributes, Value::Undefined) {
+            if !attributes.is_object()
+                || super::object_keys(attributes)?.array_handle()?.len() != 0.0
+            {
+                return Err(JsError::Thrown(Value::error(
+                    "TypeError",
+                    "unsupported import attributes",
+                )));
+            }
+        }
+    }
+    Ok(text)
+}
+
+pub fn import(referrer: usize, specifier: Value, options: Value) -> Value {
+    let result = promise::PromiseHandle::default();
+    let value = Value::Promise(result.clone());
+    let request = match import_request(specifier, options) {
+        Ok(request) => request,
+        Err(error) => {
+            result.finish(Err(error));
+            return value;
+        }
+    };
+    promise::enqueue(move || {
+        let state = GRAPH.with(|graph| graph.borrow().clone());
+        let target = state
+            .as_ref()
+            .and_then(|state| import_target(state.borrow().modules, referrer, &request));
+        let (Some(state), Some(target)) = (state, target) else {
+            result.finish(Err(JsError::Thrown(Value::error(
+                "TypeError",
+                format!("module {request:?} is unavailable in the compiled graph"),
+            ))));
+            return;
+        };
+        if let Err(error) = evaluate_root(&state, target) {
+            result.finish(Err(error));
+            return;
+        }
+        let mut state = state.borrow_mut();
+        let root = state.records[target].cycle_root.unwrap_or(target);
+        if let Some(outcome) = state.records[root].result.clone() {
+            result.finish(
+                outcome.and_then(|()| state.bindings[state.modules[target].namespace].get()),
+            );
+        } else {
+            state.records[root].waiters.push((target, result));
+        }
+    });
+    value
 }

@@ -12,6 +12,7 @@ use boa_ast::{
     expression::{
         Identifier, NewTarget, This,
         access::{PropertyAccess, PropertyAccessField},
+        ImportPhase,
         literal::{LiteralKind, PropertyDefinition},
         operator::{
             assign::{AssignOp, AssignTarget},
@@ -53,9 +54,11 @@ pub fn lower_module_body(
     bindings: &[(Sym, usize, bool)],
     globals: Option<&[(Vec<u16>, bool)]>,
     has_await: bool,
+    referrer: usize,
 ) -> Result<(String, String)> {
     let mut compiler = Compiler::new(interner, false, true);
     compiler.strict = true;
+    compiler.module_referrer = Some(referrer);
     compiler.asynchronous = has_await;
     compiler.receiver = "Value::Undefined";
     compiler.test_host = globals.is_some();
@@ -387,6 +390,7 @@ struct Compiler<'a> {
     receiver: &'static str,
     new_target: &'static str,
     test_host: bool,
+    module_referrer: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,6 +452,7 @@ impl<'a> Compiler<'a> {
             receiver: "runtime::global_this()",
             new_target: "Value::Undefined",
             test_host: false,
+            module_referrer: None,
             specialize,
         }
     }
@@ -2635,6 +2640,13 @@ impl<'a> Compiler<'a> {
             Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
                 self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Ordinary)?
             }
+            Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
+                let referrer = self.module_referrer.ok_or_else(unsupported)?;
+                let specifier = self.expression(call.specifier(), locals)?;
+                let options = call.options().map(|options| self.expression(options, locals))
+                    .transpose()?.unwrap_or_else(|| "Value::Undefined".into());
+                format!("runtime::modules::import({referrer}, {specifier}, {options})")
+            }
             Expression::Await(await_) if self.asynchronous => {
                 let operand = self.expression(await_.target(), locals)?;
                 format!("runtime::promise::await_value({operand}).await?")
@@ -3468,6 +3480,7 @@ impl<'a> Compiler<'a> {
             receiver: "js_this.clone()",
             new_target: "js_new_target.clone()",
             test_host: self.test_host,
+            module_referrer: self.module_referrer,
         };
         let mut scope = captures.clone();
         let mut expression = String::from("{\n");

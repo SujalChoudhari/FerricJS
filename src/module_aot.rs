@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
@@ -9,8 +10,10 @@ use boa_ast::{
     declaration::{
         ExportDeclaration, ExportEntry, ImportName, LexicalDeclaration, ReExportImportName,
     },
+    expression::{ImportCall, ImportPhase, literal::LiteralKind},
     operations::{ContainsSymbol, bound_names, contains, var_declared_names},
     scope::Scope,
+    visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, Sym};
 use boa_parser::{Parser, Source};
@@ -35,12 +38,52 @@ struct Plan {
     statements: Vec<ModuleStatement>,
     dependencies: Vec<usize>,
     has_await: bool,
+    has_dynamic: bool,
+    literal_imports: Vec<(String, usize)>,
     local: BTreeMap<Sym, (usize, bool)>,
     var_symbols: BTreeSet<Sym>,
     imports: BTreeMap<Sym, Import>,
     exports: HashMap<ExportName, Export>,
     stars: Vec<usize>,
     namespace: usize,
+}
+
+#[derive(Default)]
+struct DynamicRequests {
+    present: bool,
+    literals: BTreeSet<Sym>,
+}
+
+impl Visitor<'_> for DynamicRequests {
+    type BreakTy = std::convert::Infallible;
+
+    fn visit_import_call(&mut self, call: &ImportCall) -> ControlFlow<Self::BreakTy> {
+        if call.phase() == ImportPhase::Evaluation {
+            self.present = true;
+            let mut specifier = call.specifier();
+            while let boa_ast::Expression::Parenthesized(inner) = specifier {
+                specifier = inner.expression();
+            }
+            if let boa_ast::Expression::Literal(literal) = specifier
+                && let LiteralKind::String(symbol) = literal.kind()
+            {
+                self.literals.insert(*symbol);
+            }
+        }
+        call.visit_with(self)
+    }
+}
+
+pub fn literal_dynamic_requests(path: &Path, source: &str) -> Result<Vec<String>> {
+    let mut interner = Interner::default();
+    let module = Parser::new(Source::from_bytes(source).with_path(path))
+        .parse_module(&Scope::new_global(), &mut interner)
+        .map_err(|error| error.to_string())?;
+    let mut requests = DynamicRequests::default();
+    let _ = module.visit_with(&mut requests);
+    Ok(requests.literals.into_iter().filter_map(|symbol| {
+        String::from_utf16(&name(&interner, symbol)).ok()
+    }).collect())
 }
 
 fn name(interner: &Interner, symbol: Sym) -> ExportName {
@@ -59,6 +102,8 @@ fn parse_plan(
         .parse_module(&Scope::new_global(), &mut interner)
         .map_err(|error| error.to_string())?;
     let locals = module.items();
+    let mut requests = DynamicRequests::default();
+    let _ = module.visit_with(&mut requests);
 
     let resolve = |symbol: Sym| {
         let text = interner.resolve_expect(symbol);
@@ -78,6 +123,10 @@ fn parse_plan(
             .ok_or_else(|| format!("module {specifier:?} is missing from the build graph"))
     };
 
+    let literal_imports = requests.literals.into_iter().filter_map(|symbol| {
+        let path = interner.resolve_expect(symbol).utf8()?.to_owned();
+        Some((path, resolve(symbol).ok()?))
+    }).collect();
     let dependencies = locals
         .requests()
         .into_iter()
@@ -183,6 +232,8 @@ fn parse_plan(
         statements,
         dependencies,
         has_await: contains(&module, ContainsSymbol::AwaitExpression),
+        has_dynamic: requests.present,
+        literal_imports,
         local,
         var_symbols,
         imports,
@@ -333,7 +384,7 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
             bindings.push((symbol, slot, false));
         }
         let (initialize, evaluate) =
-            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await)
+            dynamic_aot::lower_module_body(&module.interner, &module.statements, &bindings, globals, module.has_await, index)
                 .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
         writeln!(output, "fn init{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{initialize}\nOk(())\n}}")
             .unwrap();
@@ -350,6 +401,11 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
         &mut vec![false; plans.len()],
         &mut order,
     );
+    let uses_dynamic = plans.iter().any(|module| module.has_dynamic);
+    if uses_dynamic {
+        let mut linked: HashSet<_> = order.iter().copied().collect();
+        order.extend((0..plans.len()).filter(|index| linked.insert(*index)));
+    }
     writeln!(output, "fn run() -> JsResult<Value> {{\nlet bindings: Vec<_> = (0..{next_slot}).map(|_| runtime::Binding::uninitialized()).collect();").unwrap();
     if prelude.is_some() {
         output.push_str("let globals = test_prelude()?;\n");
@@ -387,13 +443,13 @@ pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String
     for index in &order {
         writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
     }
-    if order.iter().any(|&index| plans[index].has_await) {
+    if uses_dynamic || order.iter().any(|&index| plans[index].has_await) {
         output.push_str("runtime::modules::evaluate(&[\n");
         for (index, module) in plans.iter().enumerate() {
             let body = if module.has_await { "Async" } else { "Sync" };
             writeln!(output,
-                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{index}), dependencies: &{:?} }},",
-                module.dependencies,
+                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{index}), dependencies: &{:?}, path: {:?}, namespace: {}, literal_imports: &{:?} }},",
+                module.dependencies, sources[index].0.to_str().ok_or("module path must be UTF-8")?, module.namespace, module.literal_imports,
             ).unwrap();
         }
         writeln!(output, "], {entry_index}, bindings.into(), globals.into())?;").unwrap();

@@ -19,7 +19,7 @@ thread_local! {
     static NEXT_FRAME: Cell<usize> = const { Cell::new(0) };
 }
 
-fn enqueue(job: impl FnOnce() + 'static) {
+pub(super) fn enqueue(job: impl FnOnce() + 'static) {
     JOBS.with(|jobs| jobs.borrow_mut().push_back(Box::new(job)));
 }
 
@@ -120,7 +120,7 @@ impl PromiseHandle {
         }
     }
 
-    fn finish(&self, outcome: JsResult<Value>) {
+    pub(super) fn finish(&self, outcome: JsResult<Value>) {
         match outcome {
             Ok(value) => self.resolve(value),
             Err(error) => self.settle(Err(error)),

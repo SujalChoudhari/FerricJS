@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -73,10 +73,72 @@ impl ModuleLoader for RecordingLoader {
     }
 }
 
+fn load_graph(module: &Module, context: &mut Context) -> JsResult<()> {
+    let promise = module.load(context);
+    context.run_jobs()?;
+    match promise.state() {
+        PromiseState::Fulfilled(_) => module.link(context),
+        PromiseState::Rejected(error) => Err(JsError::from_opaque(error)),
+        PromiseState::Pending => Err(JsNativeError::typ()
+            .with_message("module loading did not finish")
+            .into()),
+    }
+}
+
+fn include_literal_imports(loader: &RecordingLoader, context: &mut Context) {
+    let mut scanned = BTreeSet::new();
+    loop {
+        let next = loader
+            .modules
+            .borrow()
+            .iter()
+            .find(|(path, _)| !scanned.contains(*path))
+            .map(|(path, (source, _))| (path.clone(), source.clone()));
+        let Some((path, source)) = next else { break };
+        scanned.insert(path.clone());
+        let Ok(requests) = crate::module_aot::literal_dynamic_requests(&path, &source) else {
+            continue;
+        };
+        for request in requests {
+            if !request.starts_with("./") && !request.starts_with("../") {
+                continue;
+            }
+            let Ok(candidate) = path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join(request)
+                .canonicalize()
+            else {
+                continue;
+            };
+            if loader.modules.borrow().contains_key(&candidate) {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&candidate) else {
+                continue;
+            };
+            let Ok(module) = ferricjs::parse_module(context, &source, &candidate) else {
+                continue;
+            };
+            // Optional imports may never execute. Preserve the original graph if
+            // this candidate cannot be linked.
+            let previous = loader.modules.borrow().clone();
+            loader
+                .modules
+                .borrow_mut()
+                .insert(candidate, (source, module.clone()));
+            if load_graph(&module, context).is_err() {
+                *loader.modules.borrow_mut() = previous;
+            }
+        }
+    }
+}
+
 pub fn collect(
     entry: &Path,
     source: String,
     config: &crate::native_config::Config,
+    include_dynamic: bool,
 ) -> JsResult<Vec<(PathBuf, String)>> {
     let loader = Rc::new(RecordingLoader::default());
     let context = &mut Context::builder().module_loader(loader.clone()).build()?;
@@ -109,16 +171,9 @@ pub fn collect(
         .modules
         .borrow_mut()
         .insert(entry.to_owned(), (source, module.clone()));
-    let promise = module.load(context);
-    context.run_jobs()?;
-    match promise.state() {
-        PromiseState::Fulfilled(_) => module.link(context)?,
-        PromiseState::Rejected(error) => return Err(JsError::from_opaque(error)),
-        PromiseState::Pending => {
-            return Err(JsNativeError::typ()
-                .with_message("module loading did not finish")
-                .into());
-        }
+    load_graph(&module, context)?;
+    if include_dynamic {
+        include_literal_imports(&loader, context);
     }
 
     Ok(loader
