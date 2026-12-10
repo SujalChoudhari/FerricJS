@@ -64,6 +64,14 @@ primitive prototypes currently expose a subset of standard properties.
 Explicit throws preserve their JavaScript values across calls and can be
 handled by native `try`, `catch`, and `finally`.
 
+Ordinary functions can be called with `new`. The resulting object uses the
+constructor's `prototype` when it is an ordinary object, and an explicit
+object return replaces the constructed receiver. `new.target` is available
+inside functions and captured by nested arrows. `instanceof` follows ordinary
+prototype chains. Object literals support ordinary and async method syntax
+with dynamic receivers. Classes, `super`, and exotic prototype chains
+remain pending.
+
 A `.mjs` entry can also use direct compilation with static relative imports.
 The compiler links live named and default bindings, star re-exports, and
 namespace objects before evaluating the modules. This preserves synchronous
