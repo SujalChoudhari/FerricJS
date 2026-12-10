@@ -52,9 +52,11 @@ pub fn lower_module_body(
     items: &[ModuleStatement],
     bindings: &[(Sym, usize, bool)],
     globals: Option<&[(Vec<u16>, bool)]>,
+    has_await: bool,
 ) -> Result<(String, String)> {
     let mut compiler = Compiler::new(interner, false, true);
     compiler.strict = true;
+    compiler.asynchronous = has_await;
     compiler.receiver = "Value::Undefined";
     compiler.test_host = globals.is_some();
     let mut locals = Locals::new();

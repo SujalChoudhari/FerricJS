@@ -23,11 +23,28 @@ if "$shipment" build "$scratch/source/broken.mjs" -o "$scratch/program" 2> "$scr
     exit 1
 fi
 grep -F 'could not find export `missing`' "$scratch/diagnostic"
+node "$scratch/source/async/entry.mjs" > "$scratch/async.expected"
+"$shipment" build "$scratch/source/async/entry.mjs" -o "$scratch/async" |
+    grep -F '(direct Rust compilation)'
+"$shipment" build "$scratch/source/async/reject.mjs" -o "$scratch/reject" |
+    grep -F '(direct Rust compilation)'
 rm -r "$scratch/source" "$scratch/project"
 docker run --rm --network none \
     --mount "type=bind,source=$scratch/program,target=/native,readonly" \
     ubuntu:24.04 /native > "$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
+
+docker run --rm --network none \
+    --mount "type=bind,source=$scratch/async,target=/native,readonly" \
+    ubuntu:24.04 /native > "$scratch/async.actual"
+cmp "$scratch/async.expected" "$scratch/async.actual"
+status=0
+docker run --rm --network none \
+    --mount "type=bind,source=$scratch/reject,target=/native,readonly" \
+    ubuntu:24.04 /native > "$scratch/reject.out" 2> "$scratch/reject.err" || status=$?
+[[ "$status" == 1 ]]
+printf 'rejecting\n' | cmp - "$scratch/reject.out"
+printf 'module rejected\n' | cmp - "$scratch/reject.err"
 
 cat > "$scratch/harness.js" <<'JS'
 var counter = 1;

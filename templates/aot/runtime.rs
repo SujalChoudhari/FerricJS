@@ -13,6 +13,8 @@ use std::{
 
 #[path = "promise.rs"]
 pub mod promise;
+#[path = "modules.rs"]
+pub mod modules;
 
 pub type JsResult<T> = Result<T, JsError>;
 
