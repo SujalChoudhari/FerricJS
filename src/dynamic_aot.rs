@@ -3894,6 +3894,30 @@ impl<'a> Compiler<'a> {
                 format!("(if {c} {{ {t} }} else {{ {f} }})")
             }
             Expression::Unary(unary) => {
+                if unary.op() == UnaryOp::Delete {
+                    return match unwrap_parens_expr(unary.target()) {
+                        Expression::PropertyAccess(property) => {
+                            let (target, key) = self.property(property, locals)?;
+                            Ok(format!("runtime::delete_property({target}, {key}, {})?", self.strict))
+                        }
+                        Expression::Identifier(name) if locals.contains_key(&name.sym())
+                            || self.functions.contains_key(&name.sym()) =>
+                        {
+                            Ok("Value::Bool(false)".into())
+                        }
+                        Expression::Identifier(name) if matches!(self.name(name.sym()),
+                            Some("undefined" | "NaN" | "Infinity")) =>
+                        {
+                            Ok("Value::Bool(false)".into())
+                        }
+                        Expression::Identifier(_) | Expression::Optional(_) =>
+                            Err(at(expr, "delete of this reference is outside the native subset")),
+                        _ => {
+                            let target = self.expression(unary.target(), locals)?;
+                            Ok(format!("{{ let _ = {target}; Value::Bool(true) }}"))
+                        }
+                    };
+                }
                 if self.shared_bindings && unary.op() == UnaryOp::TypeOf
                     && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
                     && locals.contains_key(&name.sym())

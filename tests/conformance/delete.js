@@ -1,0 +1,52 @@
+const proto = { inherited: 6, shadow: 7 };
+const object = Object.create(proto);
+const alias = object;
+object.shadow = 9;
+object.first = 1;
+object.second = 2;
+console.log(delete alias.shadow);
+console.log(object.shadow);
+console.log(delete object.inherited);
+console.log(object.inherited);
+console.log(delete object.first);
+object.first = 3;
+const keys = Object.keys(object);
+console.log(keys[0]);
+console.log(keys[1]);
+
+let calls = 0;
+function key() {
+    calls += 1;
+    return "second";
+}
+console.log(delete (object[key()]));
+console.log(calls);
+console.log(delete (calls += 1));
+console.log(calls);
+
+const packed = [1, 2, 3];
+const same = packed;
+console.log(delete same[1]);
+console.log(packed.length);
+console.log(1 in packed);
+console.log(delete packed.length);
+console.log(delete "abc"[0]);
+
+function constructor() {}
+console.log(delete constructor.prototype);
+console.log(delete calls);
+function strictDeleteLength(array) {
+    "use strict";
+    return delete array.length;
+}
+try {
+    strictDeleteLength(packed);
+} catch (error) {
+    console.log(error.name);
+}
+try {
+    delete (null)[key()];
+} catch (error) {
+    console.log(error.name);
+}
+console.log(calls);

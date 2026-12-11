@@ -318,6 +318,17 @@ impl ObjectStorage {
         self.insert(key, value);
     }
 
+    fn delete(&mut self, key: &[u16]) -> bool {
+        if self.global_bindings.contains_key(key) || self.boxed_string_key(key) {
+            return false;
+        }
+        if self.values.remove(key).is_some() {
+            self.non_enumerable.remove(key);
+            self.insertion_order.retain(|name| name.as_ref() != key);
+        }
+        true
+    }
+
     fn boxed_string_key(&self, key: &[u16]) -> bool {
         match &self.boxed_primitive {
             Some(Value::Text(text)) => length_key(key) || index(key).is_some_and(|index| index < text.len()),
@@ -1631,6 +1642,40 @@ pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
         _ => return Err(JsError::Thrown(Value::error("TypeError", "in requires an object"))),
     };
     Ok(Value::Bool(found))
+}
+
+pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Value> {
+    if matches!(target, Value::Null | Value::Undefined) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a property of null or undefined")));
+    }
+    let key = to_string(key)?;
+    let Value::Text(key) = key else { unreachable!() };
+    let key = key.as_ref();
+    let deleted = match target {
+        Value::Object(object) | Value::Error(object) => object.borrow_mut().delete(key),
+        Value::Function(function) => {
+            // Constructable functions have a non-configurable prototype even
+            // before its value has been materialized.
+            !(function.constructable && key == PROTOTYPE_KEY)
+                && function.properties.borrow_mut().delete(key)
+        }
+        Value::Array(array) => {
+            if let Some(index) = index(key) {
+                let mut storage = array.0.borrow_mut();
+                if index < storage.len() {
+                    storage.generalize()[index] = Value::Hole;
+                }
+            }
+            !length_key(key)
+        }
+        Value::Text(text) => !length_key(key) && !index(key).is_some_and(|index| index < text.len()),
+        Value::Namespace(exports) => !exports.iter().any(|(name, _)| name.as_ref() == key),
+        _ => true,
+    };
+    if !deleted && strict {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a non-configurable property")));
+    }
+    Ok(Value::Bool(deleted))
 }
 
 #[inline]
