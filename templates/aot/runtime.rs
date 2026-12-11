@@ -170,6 +170,7 @@ const MESSAGE_KEY: &[u16] = &[109, 101, 115, 115, 97, 103, 101];
 const CAUSE_KEY: &[u16] = &[99, 97, 117, 115, 101];
 const TOSTRING_KEY: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
 const VALUE_OF_KEY: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
+const JOIN_KEY: &[u16] = &[106, 111, 105, 110];
 const NAME_KEY: &[u16] = &[110, 97, 109, 101];
 const LENGTH_KEY: &[u16] = &[108, 101, 110, 103, 116, 104];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
@@ -302,8 +303,22 @@ thread_local! {
         object.borrow_mut().insert_hidden(JsText::Static(&[109, 97, 112]),
             Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args))
                 .with_builtin_signature("map", 1));
+        object.borrow_mut().insert_hidden(JsText::Static(JOIN_KEY),
+            Value::compiled_function(false, |receiver, _, args| array_join(receiver, argument(args, 0)))
+                .with_builtin_signature("join", 1));
+        object.borrow_mut().insert_hidden(JsText::Static(TOSTRING_KEY),
+            Value::compiled_function(false, |receiver, _, _| {
+                let receiver = object_receiver(receiver)?;
+                let join = get(&receiver, &Value::static_text(JOIN_KEY))?;
+                if matches!(join, Value::Function(_)) {
+                    join.call_with_receiver(receiver, &[])
+                } else {
+                    Ok(object_to_string(&receiver))
+                }
+            }).with_builtin_signature("toString", 0));
         object
     };
+    static ARRAYS_JOINING: RefCell<Vec<ArrayHandle>> = const { RefCell::new(Vec::new()) };
     static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
     static PROMISE_THEN: Value = Value::compiled_function(false, |receiver, _, args| {
         let Value::Promise(promise) = receiver else {
@@ -2079,6 +2094,81 @@ fn same_value(left: &Value, right: &Value) -> bool {
     }
 }
 
+pub fn loose_equal(left: &Value, right: &Value) -> JsResult<bool> {
+    if std::mem::discriminant(left) == std::mem::discriminant(right) {
+        return Ok(left.equals(right));
+    }
+    match (left, right) {
+        (Value::Undefined | Value::Hole, Value::Null | Value::Undefined | Value::Hole)
+        | (Value::Null, Value::Undefined | Value::Hole) => Ok(true),
+        (Value::Number(number), text @ Value::Text(_))
+        | (text @ Value::Text(_), Value::Number(number)) => Ok(*number == text.number()?),
+        (Value::Bool(value), right) => loose_equal(&Value::Number(f64::from(u8::from(*value))), right),
+        (left, Value::Bool(value)) => loose_equal(left, &Value::Number(f64::from(u8::from(*value)))),
+        (object, primitive @ (Value::Number(_) | Value::Text(_))) if object.is_object() =>
+            loose_equal(&ordinary_to_primitive(object, [VALUE_OF_KEY, TOSTRING_KEY])?, primitive),
+        (primitive @ (Value::Number(_) | Value::Text(_)), object) if object.is_object() =>
+            loose_equal(primitive, &ordinary_to_primitive(object, [VALUE_OF_KEY, TOSTRING_KEY])?),
+        _ => Ok(false),
+    }
+}
+
+fn array_join(receiver: Value, separator: Value) -> JsResult<Value> {
+    let receiver = object_receiver(receiver)?;
+    let length = to_number(&get(&receiver, &Value::static_text(LENGTH_KEY))?)?
+        .floor().clamp(0.0, 9_007_199_254_740_991.0) as u64;
+    let separator = if matches!(separator, Value::Undefined) {
+        Value::static_text(&[44])
+    } else {
+        to_string(separator)?
+    };
+    let Value::Text(separator) = separator else { unreachable!() };
+    if let Value::Array(array) = &receiver {
+        if let ArrayStorage::Packed(values) = &*array.0.elements.borrow()
+            && let Some(values) = values.get(..length as usize)
+        {
+            let mut output = Vec::new();
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    output.extend_from_slice(&separator);
+                }
+                Value::Number(*value).primitive_text_into(&mut output)?;
+            }
+            return Ok(Value::text_vec(output));
+        }
+        let started = ARRAYS_JOINING.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.iter().any(|other| other.ptr_eq(array)) {
+                return false;
+            }
+            active.push(array.clone());
+            true
+        });
+        if !started {
+            return Ok(Value::static_text(&[]));
+        }
+        let result = join_elements(&receiver, length, &separator);
+        ARRAYS_JOINING.with(|active| active.borrow_mut().pop());
+        return result;
+    }
+    join_elements(&receiver, length, &separator)
+}
+
+fn join_elements(receiver: &Value, length: u64, separator: &[u16]) -> JsResult<Value> {
+    let mut output = Vec::new();
+    for index in 0..length {
+        if index != 0 {
+            output.extend_from_slice(separator);
+        }
+        let value = get(receiver, &Value::Number(index as f64))?;
+        if !matches!(value, Value::Null | Value::Undefined) {
+            let Value::Text(text) = to_string(value)? else { unreachable!() };
+            output.extend_from_slice(&text);
+        }
+    }
+    Ok(Value::text_vec(output))
+}
+
 fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Value> {
     if !target.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "property target must be an object")));
@@ -2314,7 +2404,7 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         return Ok(MethodCall::Property { receiver, callee });
     }
     let is_intrinsic = match receiver {
-        Value::Array(_) | Value::Promise(_) => name != "propertyIsEnumerable",
+        Value::Array(_) | Value::Promise(_) => !matches!(name, "join" | "toString" | "toLocaleString" | "propertyIsEnumerable"),
         Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"),
         _ => false,
     };
@@ -2540,31 +2630,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 }
                 ArrayStorage::General(vals) => Ok(Value::array(vals[a..b].to_vec())),
             }
-        }
-        (Value::Array(values), "join", args) => {
-            let sep = match args.first() {
-                None | Some(Value::Undefined) => vec![u16::from(b',')],
-                Some(v) => v.primitive_text()?,
-            };
-            let storage = values.0.elements.borrow();
-            let mut out = Vec::new();
-            let len = storage.len();
-            for i in 0..len {
-                if i > 0 {
-                    out.extend_from_slice(&sep);
-                }
-                match &*storage {
-                    ArrayStorage::Packed(nums) => {
-                        out.extend(Value::Number(nums[i]).primitive_text()?);
-                    }
-                    ArrayStorage::General(vals) => {
-                        if !matches!(vals[i], Value::Undefined | Value::Hole | Value::Null) {
-                            out.extend(vals[i].primitive_text()?);
-                        }
-                    }
-                }
-            }
-            Ok(Value::text(&out))
         }
         (Value::Array(values), "indexOf", args) => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
@@ -2799,7 +2864,7 @@ pub fn to_string(value: Value) -> JsResult<Value> {
     {
         return Ok(Value::text_vec(primitive.primitive_text()?));
     }
-    if matches!(value, Value::Object(_) | Value::Error(_)) {
+    if value.is_object() {
         return Ok(Value::text_vec(
             ordinary_to_primitive(&value, [TOSTRING_KEY, VALUE_OF_KEY])?.primitive_text()?,
         ));

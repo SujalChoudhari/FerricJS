@@ -4702,6 +4702,8 @@ impl<'a> VmPrecompiler<'a> {
                     BinaryOp::Relational(RelationalOp::GreaterThan) => "ferric_vm::Op::Gt",
                     BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => "ferric_vm::Op::Ge",
                     BinaryOp::Relational(RelationalOp::StrictEqual) => "ferric_vm::Op::StrictEq",
+                    BinaryOp::Relational(RelationalOp::Equal) => "ferric_vm::Op::Eq",
+                    BinaryOp::Relational(RelationalOp::NotEqual) => "ferric_vm::Op::Ne",
                     BinaryOp::Relational(RelationalOp::StrictNotEqual) => "ferric_vm::Op::StrictNe",
                     _ => return Err("unsupported binary op in precompiled FerricVM".into()),
                 };
@@ -4787,6 +4789,12 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => order("is_ge"),
         BinaryOp::Relational(RelationalOp::StrictEqual) => {
             format!("Value::Bool(({left}).equals(&({right})))")
+        }
+        BinaryOp::Relational(RelationalOp::Equal) => {
+            format!("Value::Bool(runtime::loose_equal(&({left}), &({right}))?)")
+        }
+        BinaryOp::Relational(RelationalOp::NotEqual) => {
+            format!("Value::Bool(!runtime::loose_equal(&({left}), &({right}))?)")
         }
         BinaryOp::Relational(RelationalOp::StrictNotEqual) => {
             format!("Value::Bool(!({left}).equals(&({right})))")

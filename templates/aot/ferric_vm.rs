@@ -359,12 +359,12 @@ impl VmFrame {
                 Op::Eq => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(Value::Bool(loose_eq(&l, &r)?));
+                    self.stack.push(Value::Bool(runtime::loose_equal(&l, &r)?));
                 }
                 Op::Ne => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(Value::Bool(!loose_eq(&l, &r)?));
+                    self.stack.push(Value::Bool(!runtime::loose_equal(&l, &r)?));
                 }
                 Op::StrictEq => {
                     let r = self.pop();
@@ -534,21 +534,6 @@ fn strict_eq(l: &Value, r: &Value) -> bool {
         (Value::Error(a), Value::Error(b)) => Rc::ptr_eq(a, b),
         (Value::Promise(a), Value::Promise(b)) => a.same(b),
         _ => false,
-    }
-}
-
-fn loose_eq(l: &Value, r: &Value) -> JsResult<bool> {
-    if std::mem::discriminant(l) == std::mem::discriminant(r) {
-        return Ok(strict_eq(l, r));
-    }
-    match (l, r) {
-        (Value::Undefined | Value::Hole, Value::Null)
-        | (Value::Null, Value::Undefined | Value::Hole) => Ok(true),
-        (Value::Number(_), Value::Text(_))
-        | (Value::Text(_), Value::Number(_))
-        | (Value::Bool(_), _)
-        | (_, Value::Bool(_)) => Ok(l.number()? == r.number()?),
-        _ => Ok(false),
     }
 }
 
@@ -913,13 +898,13 @@ fn exec_sync_fast(
                 sp -= 1;
                 let r = std::mem::replace(&mut stack[sp], Value::Undefined);
                 let l = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
-                stack[sp - 1] = Value::Bool(loose_eq(&l, &r)?);
+                stack[sp - 1] = Value::Bool(runtime::loose_equal(&l, &r)?);
             }
             Op::Ne => {
                 sp -= 1;
                 let r = std::mem::replace(&mut stack[sp], Value::Undefined);
                 let l = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
-                stack[sp - 1] = Value::Bool(!loose_eq(&l, &r)?);
+                stack[sp - 1] = Value::Bool(!runtime::loose_equal(&l, &r)?);
             }
             Op::StrictEq => {
                 sp -= 1;

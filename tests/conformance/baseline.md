@@ -243,3 +243,13 @@ differential fixtures cover receiver identity, getter exceptions,
 non-configurable redefinition, inherited accessors on non-extensible
 objects, array holes, and the legacy prototype accessor. A FerricVM
 fixture also passed using native callbacks from evaluated code.
+
+## Loose equality
+
+With shared native and FerricVM loose equality, the combined Object
+definition, reflection, and freezing selection passed all 38 variants.
+The eight-file legacy equality selection passed 6 of 15 variants, with
+9 unsupported lowering cases and zero runtime failures. Native
+differential tests cover primitive coercion, identity, callback exceptions,
+and array conversion, including nested and cyclic arrays. The AOT
+integration script and the FerricVM equality fixture also passed.
