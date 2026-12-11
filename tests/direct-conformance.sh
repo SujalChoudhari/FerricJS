@@ -57,6 +57,7 @@ for mode in specialized general; do
     compare errors "$mode"
     compare function-prototype "$mode"
     compare var-bindings "$mode"
+    compare global-references "$mode"
     compare control-flow "$mode"
     compare properties "$mode"
     compare property-descriptors "$mode"

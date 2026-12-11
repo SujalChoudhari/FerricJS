@@ -253,3 +253,9 @@ The eight-file legacy equality selection passed 6 of 15 variants, with
 differential tests cover primitive coercion, identity, callback exceptions,
 and array conversion, including nested and cyclic arrays. The AOT
 integration script and the FerricVM equality fixture also passed.
+
+The legacy equality selection improved to 13 of 15 variants after adding
+native global identifier resolution. The remaining two variants call
+`eval` to test whitespace around the operator. The native fixture matched
+Node in both modes for unbound reads, implicit globals, strict writes,
+`typeof`, and deletion.

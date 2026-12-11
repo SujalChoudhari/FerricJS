@@ -858,6 +858,33 @@ pub fn global_this() -> Value {
     GLOBAL_THIS.with(Clone::clone)
 }
 
+pub fn read_global(key: Value, allow_missing: bool) -> JsResult<Value> {
+    let global = global_this();
+    if has_property(key.clone(), global.clone())?.truthy() {
+        return get(&global, &key);
+    }
+    if allow_missing {
+        return Ok(Value::Undefined);
+    }
+    Err(unbound_global(&key))
+}
+
+pub fn write_global(key: Value, value: Value, strict: bool) -> JsResult<Value> {
+    let global = global_this();
+    if strict && !has_property(key.clone(), global.clone())?.truthy() {
+        return Err(unbound_global(&key));
+    }
+    set_property(&global, &key, value, strict)
+}
+
+fn unbound_global(key: &Value) -> JsError {
+    let name = match key {
+        Value::Text(text) => String::from_utf16_lossy(text),
+        _ => unreachable!("global identifier must be text"),
+    };
+    JsError::Thrown(Value::error("ReferenceError", format!("{name} is not defined")))
+}
+
 pub fn expose_global_binding(name: Value, binding: Binding) -> JsResult<()> {
     let key = name.key_rc()?;
     if let Value::Object(object) = global_this() {

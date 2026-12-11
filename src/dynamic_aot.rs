@@ -616,6 +616,24 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    fn can_resolve_global_property(&self, symbol: Sym) -> bool {
+        // Keep unavailable standard and harness bindings visible as lowering
+        // gaps. Treating them as absent would give misleading negative passes.
+        self.shared_bindings && !self.reserved(symbol) && self.error_name(symbol).is_none()
+            && !matches!(self.name(symbol), Some(
+                "AggregateError" | "ArrayBuffer" | "AsyncDisposableStack" | "Atomics" |
+                "BigInt" | "BigInt64Array" | "BigUint64Array" | "Boolean" | "DataView" |
+                "Date" | "DisposableStack" | "FinalizationRegistry" | "Float16Array" |
+                "Float32Array" | "Float64Array" | "Function" | "Int8Array" | "Int16Array" |
+                "Int32Array" | "Intl" | "Iterator" | "Map" | "Proxy" | "Reflect" | "RegExp" |
+                "Set" | "SharedArrayBuffer" | "SuppressedError" | "Symbol" | "Uint8Array" |
+                "Uint8ClampedArray" | "Uint16Array" | "Uint32Array" | "WeakMap" | "WeakRef" |
+                "WeakSet" | "eval" | "globalThis" | "parseFloat" | "isFinite" | "isNaN" |
+                "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" |
+                "escape" | "unescape" | "$262" | "$DONE" | "print"
+            ))
+    }
+
     fn binding(&self, locals: &mut Locals, name: Sym, mutable: bool) -> Result<()> {
         if self.reserved(name)
             || self.functions.contains_key(&name)
@@ -3324,6 +3342,9 @@ impl<'a> Compiler<'a> {
                             format!("Value::compiled_function(true, |_, _, args| ferric_vm::dynamic_function({kind}, args))")
                         }
                         Some("Function") => "runtime::function_constructor()".into(),
+                        _ if self.can_resolve_global_property(symbol) => {
+                            format!("runtime::read_global({}, false)?", self.text(symbol))
+                        }
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
@@ -3588,6 +3609,13 @@ impl<'a> Compiler<'a> {
                                     "{{ let value = {value}; v{name} = value.clone(); value }}"
                                 )
                             }
+                        }
+                        AssignTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                            && self.can_resolve_global_property(name.sym()) =>
+                        {
+                            let key = self.text(name.sym());
+                            let value = self.expression(assign.rhs(), locals)?;
+                            format!("runtime::write_global({key}, {value}, {})?", self.strict)
                         }
                         AssignTarget::Access(property) => {
                             if let PropertyAccess::Simple(prop) = property
@@ -3924,6 +3952,8 @@ impl<'a> Compiler<'a> {
                         {
                             Ok("Value::Bool(false)".into())
                         }
+                        Expression::Identifier(name) if self.can_resolve_global_property(name.sym()) && !self.strict =>
+                            Ok(format!("runtime::delete_property(runtime::global_this(), {}, false)?", self.text(name.sym()))),
                         Expression::Identifier(_) | Expression::Optional(_) =>
                             Err(at(expr, "delete of this reference is outside the native subset")),
                         _ => {
@@ -3934,9 +3964,13 @@ impl<'a> Compiler<'a> {
                 }
                 if self.shared_bindings && unary.op() == UnaryOp::TypeOf
                     && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
-                    && locals.contains_key(&name.sym())
                 {
-                    return Ok(format!("v{}.type_of()?", name.sym().get()));
+                    if locals.contains_key(&name.sym()) {
+                        return Ok(format!("v{}.type_of()?", name.sym().get()));
+                    }
+                    if self.can_resolve_global_property(name.sym()) {
+                        return Ok(format!("runtime::read_global({}, true)?.type_of()", self.text(name.sym())));
+                    }
                 }
                 let target = self.expression(unary.target(), locals)?;
                 match unary.op() {
@@ -4093,6 +4127,10 @@ impl<'a> Compiler<'a> {
                             (Some("Array"), _) => {
                                 format!("runtime::array_new(vec![{}])?", args.join(", "))
                             }
+                            _ if self.can_resolve_global_property(name.sym()) => format!(
+                                "runtime::read_global({}, false)?.call(&[{}])?",
+                                self.text(name.sym()), args.join(", ")
+                            ),
                             _ => {
                                 return Err(at(
                                     expr,
