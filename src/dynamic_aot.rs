@@ -3308,6 +3308,7 @@ impl<'a> Compiler<'a> {
                         Some("NaN") => number(f64::NAN),
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
+                        Some("Object") => "runtime::object_function()".into(),
                         Some("String") => "runtime::string_function()".into(),
                         Some("Number") => "runtime::number_function()".into(),
                         Some("Boolean") => "runtime::boolean_function()".into(),
@@ -4070,6 +4071,7 @@ impl<'a> Compiler<'a> {
                             (Some("Number"), [arg]) => format!("Value::Number(runtime::to_number(&({arg}))?)"),
                             (Some("Number"), _) => format!("runtime::number_function().call(&[{}])?", args.join(", ")),
                             (Some("Boolean"), _) => format!("runtime::boolean_function().call(&[{}])?", args.join(", ")),
+                            (Some("Object"), _) => format!("runtime::object_function().call(&[{}])?", args.join(", ")),
                             (Some("String"), [arg]) => format!("runtime::to_string({arg})?"),
                             (Some("parseInt"), [arg]) => {
                                 format!("Value::Number(runtime::parse_int({arg}, None)?)")
@@ -4116,16 +4118,11 @@ impl<'a> Compiler<'a> {
                         {
                             "runtime::monotonic_millis()".into()
                         } else if target_name == Some("Object") {
-                            match (method, args.as_slice()) {
-                                ("keys", [object]) => format!("runtime::object_keys({object})?"),
-                                ("create", [prototype]) => format!("runtime::object_create({prototype})?"),
-                                ("getPrototypeOf", [object]) => format!("runtime::get_prototype_of({object})?"),
-                                ("setPrototypeOf", [object, prototype]) => {
-                                    format!("runtime::set_prototype_of({object}, {prototype})?")
-                                }
-                                ("hasOwn", [object, key]) => format!("runtime::has_own({object}, {key})?"),
-                                _ => return Err(at(expr, "Object method is outside the native subset")),
-                            }
+                            let receiver = self.expression(property.target(), locals)?;
+                            format!(
+                                "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
+                                args.join(", ")
+                            )
                         } else if target_name == Some("String")
                             && method == "fromCharCode"
                             && args.len() == 1
@@ -4270,7 +4267,7 @@ impl<'a> Compiler<'a> {
                         args.join(", ")
                     )
                 } else if self.shared_bindings || matches!(unwrap_parens_expr(call.function()),
-                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "Boolean" | "String")))
+                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "Boolean" | "String" | "Object")))
                 {
                     let target = self.expression(call.function(), locals)?;
                     let args = call.args().iter().map(|arg| self.expression(arg, locals))

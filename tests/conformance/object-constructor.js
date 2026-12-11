@@ -1,0 +1,17 @@
+const box = Object("star");
+const pair = {a: 1, b: 2};
+const ObjectAlias = Object;
+console.log(new Object(pair) === pair);
+console.log(pair.constructor === Object);
+console.log(Object.getPrototypeOf(Object()) === Object.prototype);
+console.log(ObjectAlias.getPrototypeOf(box) === String.prototype);
+console.log(box.valueOf());
+console.log("star".valueOf());
+console.log("star".toString());
+console.log((true).valueOf());
+console.log((3).valueOf());
+console.log(Object.keys("star").join(","));
+console.log(ObjectAlias.keys(pair).join(","));
+const wrapped = Object(4);
+wrapped.valueOf = function () { return 7; };
+console.log(Number(wrapped));

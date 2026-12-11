@@ -79,6 +79,8 @@ console.log(Object.keys(target).length);
 console.log(eval("new Number('3').valueOf()"));
 console.log(eval("new Boolean(false).valueOf()"));
 console.log(eval("Number.POSITIVE_INFINITY === Infinity"));
+console.log(eval("Object('x').valueOf()"));
+console.log(eval("Object.getPrototypeOf(new Boolean(false)) === Boolean.prototype"));
 JS
 if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
     echo 'AOT-only build unexpectedly accepted eval/Function' >&2

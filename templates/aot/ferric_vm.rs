@@ -620,6 +620,7 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
         "Number" => Some(runtime::number_function()),
         "String" => Some(runtime::string_function()),
         "Boolean" => Some(runtime::boolean_function()),
+        "Object" => Some(runtime::object_function()),
         "Array" => Some(Value::compiled_function(true, |_, _, args| {
             runtime::array_new(args.to_vec())
         })),

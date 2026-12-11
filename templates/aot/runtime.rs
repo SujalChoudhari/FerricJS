@@ -212,7 +212,7 @@ pub struct ObjectStorage {
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
 
 thread_local! {
-    static OBJECT_PROTOTYPE: ObjectHandle = {
+    static OBJECT_INTRINSICS: (ObjectHandle, Value) = {
         let mut storage = ObjectStorage::default();
         storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
             Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver))));
@@ -247,7 +247,9 @@ thread_local! {
                 }
             }).with_builtin_signature("isPrototypeOf", 1),
         );
-        Rc::new(RefCell::new(storage))
+        let prototype = Rc::new(RefCell::new(storage));
+        let constructor = make_object_constructor(&prototype);
+        (prototype, constructor)
     };
     static ERROR_INTRINSICS: HashMap<&'static str, Value> = make_error_intrinsics();
     static ARRAY_PROTOTYPE: ObjectHandle = {
@@ -292,7 +294,7 @@ thread_local! {
     static BOOLEAN_FUNCTION: Value = primitive_constructor("Boolean", Value::Bool(false),
         |value| Ok(Value::Bool(value.truthy())));
     static STRING_FUNCTION: Value = {
-        let constructor = Value::compiled_function(true, |receiver, new_target, args| {
+        let mut constructor = Value::compiled_function(true, |receiver, new_target, args| {
             let value = match args.first() {
                 Some(value) => to_string(value.clone())?,
                 None => Value::static_text(&[]),
@@ -304,10 +306,14 @@ thread_local! {
             }
             Ok(value)
         }).with_builtin_signature("String", 1);
-        if let Value::Function(function) = &constructor {
+        if let Value::Function(function) = &mut constructor {
+            Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
             function.ensure_prototype();
             if let Some(Value::Object(prototype)) = function.properties.borrow().get(PROTOTYPE_KEY) {
-                prototype.borrow_mut().boxed_primitive = Some(Value::static_text(&[]));
+                let mut prototype = prototype.borrow_mut();
+                let default = Value::static_text(&[]);
+                install_primitive_methods(&mut prototype, &default, true);
+                prototype.boxed_primitive = Some(default);
             }
         }
         constructor
@@ -627,7 +633,7 @@ impl Value {
     }
 
     pub fn object() -> Self {
-        OBJECT_PROTOTYPE.with(|prototype| Self::Object(Rc::new(RefCell::new(ObjectStorage {
+        OBJECT_INTRINSICS.with(|(prototype, _)| Self::Object(Rc::new(RefCell::new(ObjectStorage {
             prototype: Some(Value::Object(prototype.clone())),
             ..ObjectStorage::default()
         }))))
@@ -754,11 +760,12 @@ pub fn sloppy_receiver(value: Value) -> Value {
     match value {
         Value::Undefined | Value::Null => global_this(),
         Value::Bool(_) | Value::Number(_) | Value::Text(_) => {
-            OBJECT_PROTOTYPE.with(|prototype| Value::Object(Rc::new(RefCell::new(ObjectStorage {
-                prototype: Some(Value::Object(prototype.clone())),
+            let prototype = primitive_prototype(&value);
+            Value::Object(Rc::new(RefCell::new(ObjectStorage {
+                prototype,
                 boxed_primitive: Some(value),
                 ..ObjectStorage::default()
-            }))))
+            })))
         }
         _ => value,
     }
@@ -1335,10 +1342,13 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             if length_key(&key) {
                 return Ok(Value::Number(text.len() as f64));
             }
-            Ok(index(&key)
-                .and_then(|index| text.get(index))
-                .map_or(Value::Undefined, |unit| Value::text(&[*unit])))
+            if let Some(unit) = index(&key).and_then(|index| text.get(index)) {
+                return Ok(Value::text(&[*unit]));
+            }
+            get(&primitive_prototype(target).unwrap(), &Value::text(&key))
         }
+        Value::Bool(_) | Value::Number(_) =>
+            get(&primitive_prototype(target).unwrap(), &Value::text(&key)),
         Value::Object(values) | Value::Error(values) => Ok(object_lookup(values, &key).unwrap_or(Value::Undefined)),
         Value::Function(function) => {
             if key == PROTOTYPE_KEY {
@@ -1351,7 +1361,7 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             get(&parent, &Value::text(&key))
         }
         Value::Promise(_) if key == [116, 104, 101, 110] => Ok(PROMISE_THEN.with(Clone::clone)),
-        Value::Promise(_) => Ok(OBJECT_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined)),
+        Value::Promise(_) => Ok(OBJECT_INTRINSICS.with(|(prototype, _)| object_lookup(prototype, &key)).unwrap_or(Value::Undefined)),
         Value::Namespace(exports) => exports
             .iter()
             .find(|(name, _)| name.as_ref() == key.as_slice())
@@ -1468,7 +1478,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
     let mut intrinsics = HashMap::new();
     let mut base_prototype = None;
     for name in ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"] {
-        let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_PROTOTYPE.with(Clone::clone));
+        let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_INTRINSICS.with(|(prototype, _)| prototype.clone()));
         let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(Value::Object(parent)), ..ObjectStorage::default() }));
         let body = move |_: Value, _: Value, args: &[Value]| {
             let message = match args.first() {
@@ -1580,7 +1590,6 @@ fn primitive_constructor(
     default: Value,
     convert: fn(&Value) -> JsResult<Value>,
 ) -> Value {
-    let primitive_type = std::mem::discriminant(&default);
     let fallback = default.clone();
     let mut constructor = Value::compiled_function(true, move |receiver, new_target, args| {
         let value = match args.first() {
@@ -1599,25 +1608,30 @@ fn primitive_constructor(
     function.ensure_prototype();
     if let Some(Value::Object(prototype)) = function.properties.borrow().get(PROTOTYPE_KEY) {
         let mut prototype = prototype.borrow_mut();
+        install_primitive_methods(&mut prototype, &default, name == "Boolean");
         prototype.boxed_primitive = Some(default);
-        let value_of = move |receiver: Value, _, _: &[Value]| {
-            let value = match receiver {
-                Value::Object(object) => object.borrow().boxed_primitive.clone(),
-                primitive => Some(primitive),
-            };
-            value.filter(|value| std::mem::discriminant(value) == primitive_type)
-                .ok_or_else(|| JsError::Thrown(Value::error("TypeError", "incompatible primitive receiver")))
-        };
-        prototype.insert_hidden(JsText::Static(VALUE_OF_KEY),
-            Value::compiled_function(false, value_of).with_builtin_signature("valueOf", 0));
-        if name == "Boolean" {
-            prototype.insert_hidden(JsText::Static(TOSTRING_KEY),
-                Value::compiled_function(false, move |receiver, target, args| {
-                    to_string(value_of(receiver, target, args)?)
-                }).with_builtin_signature("toString", 0));
-        }
     }
     constructor
+}
+
+fn install_primitive_methods(prototype: &mut ObjectStorage, default: &Value, add_to_string: bool) {
+    let primitive_type = std::mem::discriminant(default);
+    let value_of = move |receiver: Value| {
+        let value = match receiver {
+            Value::Object(object) => object.borrow().boxed_primitive.clone(),
+            primitive => Some(primitive),
+        };
+        value.filter(|value| std::mem::discriminant(value) == primitive_type)
+            .ok_or_else(|| JsError::Thrown(Value::error("TypeError", "incompatible primitive receiver")))
+    };
+    prototype.insert_hidden(JsText::Static(VALUE_OF_KEY),
+        Value::compiled_function(false, move |receiver, _, _| value_of(receiver))
+            .with_builtin_signature("valueOf", 0));
+    if add_to_string {
+        prototype.insert_hidden(JsText::Static(TOSTRING_KEY),
+            Value::compiled_function(false, move |receiver, _, _| to_string(value_of(receiver)?))
+                .with_builtin_signature("toString", 0));
+    }
 }
 
 pub fn json_object() -> Value {
@@ -1676,7 +1690,60 @@ fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 pub fn object_prototype() -> Value {
-    OBJECT_PROTOTYPE.with(|prototype| Value::Object(prototype.clone()))
+    OBJECT_INTRINSICS.with(|(prototype, _)| Value::Object(prototype.clone()))
+}
+
+pub fn object_function() -> Value {
+    OBJECT_INTRINSICS.with(|(_, constructor)| constructor.clone())
+}
+
+fn make_object_constructor(prototype: &ObjectHandle) -> Value {
+    let mut constructor = Value::compiled_function(true, |receiver, new_target, args| {
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        if matches!(value, Value::Undefined | Value::Null) {
+            return Ok(if matches!(new_target, Value::Undefined) { Value::object() } else { receiver });
+        }
+        object_receiver(value)
+    }).with_builtin_signature("Object", 1);
+    let Value::Function(function) = &mut constructor else { unreachable!() };
+    Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
+    let mut properties = function.properties.borrow_mut();
+    properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
+    type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
+    let methods: [(&str, u8, ObjectMethod); 5] = [
+        ("keys", 1, |args| object_keys(argument(args, 0))),
+        ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
+        ("setPrototypeOf", 2, |args| set_prototype_of(argument(args, 0), argument(args, 1))),
+        ("hasOwn", 2, |args| has_own(argument(args, 0), argument(args, 1))),
+        ("create", 2, |args| {
+            if !matches!(argument(args, 1), Value::Undefined) {
+                return Err("Object.create property descriptors are outside the native subset".into());
+            }
+            object_create(argument(args, 0))
+        }),
+    ];
+    for (name, length, method) in methods {
+        properties.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())),
+            Value::compiled_function(false, move |_, _, args| method(args)).with_builtin_signature(name, length));
+    }
+    drop(properties);
+    prototype.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), Value::Function(function.clone()));
+    constructor
+}
+
+fn argument(args: &[Value], index: usize) -> Value {
+    args.get(index).cloned().unwrap_or(Value::Undefined)
+}
+
+fn primitive_prototype(value: &Value) -> Option<Value> {
+    let constructor = match value {
+        Value::Bool(_) => boolean_function(),
+        Value::Number(_) => number_function(),
+        Value::Text(_) => string_function(),
+        _ => return None,
+    };
+    let Value::Function(function) = constructor else { unreachable!() };
+    function.properties.borrow().get(PROTOTYPE_KEY).cloned()
 }
 
 fn prototype_value(value: Value) -> JsResult<Option<Value>> {
@@ -1700,6 +1767,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         Value::Array(_) => Ok(array_prototype()),
         Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Namespace(_) => Ok(Value::Null),
+        Value::Bool(_) | Value::Number(_) | Value::Text(_) => Ok(primitive_prototype(&value).unwrap()),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),
         _ => Err("prototype lookup for this value is outside the native subset".into()),
     }
@@ -1710,7 +1778,7 @@ pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
     let (Value::Object(object) | Value::Error(object)) = &target else {
         return Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object")));
     };
-    if OBJECT_PROTOTYPE.with(|root| Rc::ptr_eq(object, root)) && prototype.is_some() {
+    if OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) && prototype.is_some() {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot change Object.prototype's prototype")));
     }
     let mut parent = prototype.clone().unwrap_or(Value::Null);
@@ -1933,7 +2001,12 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
     {
         return Ok(MethodCall::Property { receiver, callee });
     }
-    if matches!(receiver, Value::Array(_) | Value::Text(_) | Value::Promise(_)) {
+    let is_intrinsic = match receiver {
+        Value::Array(_) | Value::Promise(_) => true,
+        Value::Text(_) => !matches!(name, "valueOf" | "toString"),
+        _ => false,
+    };
+    if is_intrinsic {
         Ok(MethodCall::Intrinsic { receiver, name })
     } else {
         let callee = get(&receiver, &Value::text_vec(name.encode_utf16().collect()))?;
@@ -2366,15 +2439,17 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
             }
             Ok(Value::array(keys))
         }
-        _ => Err("Object.keys requires an object or array".into()),
+        Value::Text(text) => Ok(Value::array((0..text.len())
+            .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
+            .collect())),
+        Value::Bool(_) | Value::Number(_) | Value::Promise(_) => Ok(Value::array(Vec::new())),
+        _ => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
     }
 }
 
 #[inline]
 pub fn to_number(value: &Value) -> JsResult<f64> {
-    if !value.is_object()
-        || matches!(value, Value::Object(object) if object.borrow().boxed_primitive.is_some())
-    {
+    if !value.is_object() {
         return value.number();
     }
     ordinary_to_primitive(value, [VALUE_OF_KEY, TOSTRING_KEY])?.number()

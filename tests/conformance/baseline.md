@@ -172,3 +172,13 @@ After wiring native Number and Boolean construction, boxed coercion, and
 Number's constant properties, the same selection passed all 12 variants.
 The direct specialized and general fixtures and a FerricVM eval fixture
 also matched Node for the constructor behavior they exercise.
+
+## Object construction and primitive boxing
+
+The native selection `built-ins/Boolean/S15.6.[12].1_*` moved from 16
+passes and four unsupported variants to 20 passes after adding ordinary
+Object construction. The newly passing tests call `Object` or `new Object`
+as part of Boolean conversion. Specialized and general fixtures matched
+Node on primitive prototype identity, constructor aliases, and overridden
+conversion. A FerricVM fixture also matched Node for boxing and prototype
+lookup.
