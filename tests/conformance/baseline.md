@@ -135,3 +135,13 @@ previously failing `Error.constructor.length` variants.
 The complete 182-variant regression rerun passed 38 native executions
 with 144 unsupported variants and zero failures. All 30 prior passes
 were retained.
+
+## Constructor reflection profile audit
+
+The pinned corpus still contains 103,454 variants. The revised AOT profile
+contains 91,678 variants, including 64 variants that inspect async or
+generator functions or their intrinsics without evaluating runtime-created
+source. The profile excludes 538 runtime-source variants and continues to
+inventory 11,238 Annex B, Intl, staging, and harness variants. These are
+selection counts from the pinned metadata. An execution report for the revised
+profile is pending.
