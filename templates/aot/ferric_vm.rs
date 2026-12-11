@@ -617,19 +617,9 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
             let r = args.get(1).cloned();
             Ok(Value::Number(runtime::parse_int(v, r)?))
         })),
-        "Number" => Some(Value::compiled_function(false, |_, _, args| {
-            Ok(Value::Number(
-                args.first().cloned().unwrap_or(Value::Number(0.0)).number()?,
-            ))
-        })),
-        "String" => Some(Value::compiled_function(false, |_, _, args| {
-            runtime::to_string(args.first().cloned().unwrap_or(Value::text(&[])))
-        })),
-        "Boolean" => Some(Value::compiled_function(false, |_, _, args| {
-            Ok(Value::Bool(is_truthy(
-                args.first().unwrap_or(&Value::Undefined),
-            )))
-        })),
+        "Number" => Some(runtime::number_function()),
+        "String" => Some(runtime::string_function()),
+        "Boolean" => Some(runtime::boolean_function()),
         "Array" => Some(Value::compiled_function(true, |_, _, args| {
             runtime::array_new(args.to_vec())
         })),

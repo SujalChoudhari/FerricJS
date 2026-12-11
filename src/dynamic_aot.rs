@@ -3309,6 +3309,8 @@ impl<'a> Compiler<'a> {
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
                         Some("String") => "runtime::string_function()".into(),
+                        Some("Number") => "runtime::number_function()".into(),
+                        Some("Boolean") => "runtime::boolean_function()".into(),
                         Some("eval") if self.allow_ferric_vm => {
                             self.uses_ferric_vm.set(true);
                             self.vm_needs_parser.set(true);
@@ -4065,7 +4067,9 @@ impl<'a> Compiler<'a> {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
                             (Some("print"), [value]) if self.test_host => format!("runtime::log({value})?"),
-                            (Some("Number"), [arg]) => format!("Value::Number(({arg}).number()?)"),
+                            (Some("Number"), [arg]) => format!("Value::Number(runtime::to_number(&({arg}))?)"),
+                            (Some("Number"), _) => format!("runtime::number_function().call(&[{}])?", args.join(", ")),
+                            (Some("Boolean"), _) => format!("runtime::boolean_function().call(&[{}])?", args.join(", ")),
                             (Some("String"), [arg]) => format!("runtime::to_string({arg})?"),
                             (Some("parseInt"), [arg]) => {
                                 format!("Value::Number(runtime::parse_int({arg}, None)?)")
@@ -4195,6 +4199,8 @@ impl<'a> Compiler<'a> {
                                 | "fill"
                                 | "join"
                                 | "reverse"
+                                | "valueOf"
+                                | "toString"
                                 | "then"
                                 | "catch"
                         ) {
@@ -4263,7 +4269,9 @@ impl<'a> Compiler<'a> {
                         "runtime::promise::construct([{}].first().cloned().unwrap_or(Value::Undefined))?",
                         args.join(", ")
                     )
-                } else if self.shared_bindings {
+                } else if self.shared_bindings || matches!(unwrap_parens_expr(call.function()),
+                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "Boolean" | "String")))
+                {
                     let target = self.expression(call.function(), locals)?;
                     let args = call.args().iter().map(|arg| self.expression(arg, locals))
                         .collect::<Result<Vec<_>>>()?;

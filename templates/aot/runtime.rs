@@ -266,6 +266,31 @@ thread_local! {
             args.get(1).cloned().unwrap_or(Value::Undefined),
         ))
     }).with_builtin_signature("then", 2);
+    static NUMBER_FUNCTION: Value = {
+        let constructor = primitive_constructor("Number", Value::Number(0.0), |value| {
+            Ok(Value::Number(to_number(value)?))
+        });
+        let Value::Function(function) = &constructor else { unreachable!() };
+        let mut properties = function.properties.borrow_mut();
+        for (name, number) in [
+            ("EPSILON", f64::EPSILON),
+            ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+            ("MAX_VALUE", f64::MAX),
+            ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+            ("MIN_VALUE", f64::from_bits(1)),
+            ("NaN", f64::NAN),
+            ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+            ("POSITIVE_INFINITY", f64::INFINITY),
+        ] {
+            let key = JsText::Owned(Rc::new(name.encode_utf16().collect()));
+            properties.constant_properties.get_or_insert_with(Default::default).insert(key.clone());
+            properties.insert_hidden(key, Value::Number(number));
+        }
+        drop(properties);
+        constructor
+    };
+    static BOOLEAN_FUNCTION: Value = primitive_constructor("Boolean", Value::Bool(false),
+        |value| Ok(Value::Bool(value.truthy())));
     static STRING_FUNCTION: Value = {
         let constructor = Value::compiled_function(true, |receiver, new_target, args| {
             let value = match args.first() {
@@ -953,8 +978,8 @@ impl ArrayHandle {
     fn set_length(&self, value: &Value) -> JsResult<()> {
         // ArraySetLength converts twice. User conversion functions can mutate
         // the target, so neither conversion may run while its storage is borrowed.
-        let length = to_u32(array_length_number(value)?);
-        if f64::from(length) != array_length_number(value)? {
+        let length = to_u32(to_number(value)?);
+        if f64::from(length) != to_number(value)? {
             return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
         }
         let length = length as usize;
@@ -1542,6 +1567,59 @@ pub fn string_function() -> Value {
     STRING_FUNCTION.with(Clone::clone)
 }
 
+pub fn number_function() -> Value {
+    NUMBER_FUNCTION.with(Clone::clone)
+}
+
+pub fn boolean_function() -> Value {
+    BOOLEAN_FUNCTION.with(Clone::clone)
+}
+
+fn primitive_constructor(
+    name: &'static str,
+    default: Value,
+    convert: fn(&Value) -> JsResult<Value>,
+) -> Value {
+    let primitive_type = std::mem::discriminant(&default);
+    let fallback = default.clone();
+    let mut constructor = Value::compiled_function(true, move |receiver, new_target, args| {
+        let value = match args.first() {
+            Some(arg) => convert(arg)?,
+            None => fallback.clone(),
+        };
+        if matches!(new_target, Value::Undefined) {
+            return Ok(value);
+        }
+        let Value::Object(object) = &receiver else { unreachable!() };
+        object.borrow_mut().boxed_primitive = Some(value);
+        Ok(receiver)
+    }).with_builtin_signature(name, 1);
+    let Value::Function(function) = &mut constructor else { unreachable!() };
+    Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
+    function.ensure_prototype();
+    if let Some(Value::Object(prototype)) = function.properties.borrow().get(PROTOTYPE_KEY) {
+        let mut prototype = prototype.borrow_mut();
+        prototype.boxed_primitive = Some(default);
+        let value_of = move |receiver: Value, _, _: &[Value]| {
+            let value = match receiver {
+                Value::Object(object) => object.borrow().boxed_primitive.clone(),
+                primitive => Some(primitive),
+            };
+            value.filter(|value| std::mem::discriminant(value) == primitive_type)
+                .ok_or_else(|| JsError::Thrown(Value::error("TypeError", "incompatible primitive receiver")))
+        };
+        prototype.insert_hidden(JsText::Static(VALUE_OF_KEY),
+            Value::compiled_function(false, value_of).with_builtin_signature("valueOf", 0));
+        if name == "Boolean" {
+            prototype.insert_hidden(JsText::Static(TOSTRING_KEY),
+                Value::compiled_function(false, move |receiver, target, args| {
+                    to_string(value_of(receiver, target, args)?)
+                }).with_builtin_signature("toString", 0));
+        }
+    }
+    constructor
+}
+
 pub fn json_object() -> Value {
     JSON.with(Clone::clone)
 }
@@ -1789,14 +1867,16 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
         }
         Value::Function(function) => {
             let key = key.clone().key_rc()?;
-            if key.as_ref() == PROTOTYPE_KEY && function.fixed_prototype {
+            let mut properties = function.properties.borrow_mut();
+            if (key.as_ref() == PROTOTYPE_KEY && function.fixed_prototype)
+                || properties.is_constant(&key)
+            {
                 return if strict {
-                    Err(JsError::Thrown(Value::error("TypeError", "error constructor prototype is read-only")))
+                    Err(JsError::Thrown(Value::error("TypeError", "function property is read-only")))
                 } else {
                     Ok(value)
                 };
             }
-            let mut properties = function.properties.borrow_mut();
             if function.constructable && key.as_ref() == PROTOTYPE_KEY {
                 properties.insert_hidden(key, value.clone());
             } else {
@@ -2290,7 +2370,8 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
     }
 }
 
-fn array_length_number(value: &Value) -> JsResult<f64> {
+#[inline]
+pub fn to_number(value: &Value) -> JsResult<f64> {
     if !value.is_object()
         || matches!(value, Value::Object(object) if object.borrow().boxed_primitive.is_some())
     {

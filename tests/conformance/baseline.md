@@ -167,3 +167,8 @@ failures. The unsupported variants use Number constructor properties or
 boxed Boolean and Number values. Node comparisons in specialized and
 general modes cover shrinking, hole creation, inherited elements, and
 object coercion that mutates the target during assignment.
+
+After wiring native Number and Boolean construction, boxed coercion, and
+Number's constant properties, the same selection passed all 12 variants.
+The direct specialized and general fixtures and a FerricVM eval fixture
+also matched Node for the constructor behavior they exercise.

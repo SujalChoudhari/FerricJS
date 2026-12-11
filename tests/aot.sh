@@ -76,6 +76,9 @@ function remove(code) {
 console.log(remove("delete target.first"));
 console.log(remove("delete target['second']"));
 console.log(Object.keys(target).length);
+console.log(eval("new Number('3').valueOf()"));
+console.log(eval("new Boolean(false).valueOf()"));
+console.log(eval("Number.POSITIVE_INFINITY === Infinity"));
 JS
 if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
     echo 'AOT-only build unexpectedly accepted eval/Function' >&2
