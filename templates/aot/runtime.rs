@@ -220,6 +220,7 @@ pub struct ObjectStorage {
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
+    non_extensible: bool,
 }
 
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
@@ -1778,7 +1779,7 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 8] = [
+    let methods: [(&str, u8, ObjectMethod); 14] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
         ("defineProperty", 3, |args| define_property(argument(args, 0), argument(args, 1), argument(args, 2))),
         ("getOwnPropertyDescriptor", 2, |args| get_own_property_descriptor(argument(args, 0), argument(args, 1))),
@@ -1786,6 +1787,12 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
         ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
         ("setPrototypeOf", 2, |args| set_prototype_of(argument(args, 0), argument(args, 1))),
         ("hasOwn", 2, |args| has_own(argument(args, 0), argument(args, 1))),
+        ("preventExtensions", 1, |args| prevent_extensions(argument(args, 0))),
+        ("isExtensible", 1, |args| Ok(Value::Bool(is_extensible(&argument(args, 0))))),
+        ("seal", 1, |args| set_integrity_level(argument(args, 0), false)),
+        ("freeze", 1, |args| set_integrity_level(argument(args, 0), true)),
+        ("isSealed", 1, |args| test_integrity_level(argument(args, 0), false).map(Value::Bool)),
+        ("isFrozen", 1, |args| test_integrity_level(argument(args, 0), true).map(Value::Bool)),
         ("create", 2, |args| {
             if !matches!(argument(args, 1), Value::Undefined) {
                 return Err("Object.create property descriptors are outside the native subset".into());
@@ -1804,6 +1811,67 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
 
 fn argument(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
+}
+
+fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
+    match target {
+        Value::Object(object) | Value::Error(object) => Some(object),
+        Value::Function(function) => Some(&function.properties),
+        _ => None,
+    }
+}
+
+fn is_extensible(target: &Value) -> bool {
+    if let Some(storage) = ordinary_storage(target) {
+        return !storage.borrow().non_extensible;
+    }
+    matches!(target, Value::Array(_) | Value::Promise(_))
+}
+
+fn prevent_extensions(target: Value) -> JsResult<Value> {
+    if let Value::Function(function) = &target {
+        function.ensure_prototype();
+    }
+    if let Some(storage) = ordinary_storage(&target) {
+        storage.borrow_mut().non_extensible = true;
+    } else if matches!(target, Value::Array(_) | Value::Promise(_)) {
+        return Err("preventing extensions on this object is outside the native subset".into());
+    }
+    Ok(target)
+}
+
+fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
+    prevent_extensions(target.clone())?;
+    if let Some(storage) = ordinary_storage(&target) {
+        let mut storage = storage.borrow_mut();
+        for key in storage.insertion_order.clone() {
+            let mut attributes = storage.attributes(&key);
+            attributes.configurable = false;
+            attributes.writable &= !frozen;
+            storage.set_attributes(key, attributes);
+        }
+    } else if frozen && let Value::Namespace(exports) = &target && !exports.is_empty() {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot freeze a module namespace with exports")));
+    }
+    Ok(target)
+}
+
+fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
+    if is_extensible(&target) {
+        return Ok(false);
+    }
+    if let Some(storage) = ordinary_storage(&target) {
+        let keys = storage.borrow().insertion_order.clone();
+        for key in keys {
+            if let Some(property) = own_data_property(&target, &key)?
+                && (property.configurable || frozen && property.writable)
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(!frozen || !matches!(target, Value::Namespace(exports) if !exports.is_empty()))
 }
 
 fn primitive_prototype(value: &Value) -> Option<Value> {
@@ -1845,10 +1913,26 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
 }
 
 pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
+    if matches!(target, Value::Undefined | Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot set prototype of null or undefined")));
+    }
+    if !prototype.is_object() && !matches!(prototype, Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "expected an object or null prototype")));
+    }
+    if !target.is_object() {
+        return Ok(target);
+    }
     let prototype = prototype_value(prototype)?;
+    let requested = prototype.clone().unwrap_or(Value::Null);
+    if get_prototype_of(target.clone())?.equals(&requested) {
+        return Ok(target);
+    }
     let (Value::Object(object) | Value::Error(object)) = &target else {
         return Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object")));
     };
+    if object.borrow().non_extensible {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot change prototype of a non-extensible object")));
+    }
     if OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) && prototype.is_some() {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot change Object.prototype's prototype")));
     }
@@ -2087,6 +2171,9 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     let key = property_key(key)?;
     let update = DataPropertyUpdate::read(descriptor)?;
     let current = own_data_property(&target, &key)?;
+    if current.is_none() && !is_extensible(&target) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
+    }
     let next = update.complete(current.as_ref());
     if let Some(current) = current
         && !current.configurable
@@ -2235,6 +2322,9 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
             let key = key.clone().key_rc()?;
             function.ensure_prototype();
             let properties = function.properties.borrow();
+            if properties.non_extensible && properties.get(&key).is_none() {
+                return reject_property_addition(value, strict);
+            }
             if (key.as_ref() == PROTOTYPE_KEY && function.fixed_prototype)
                 || properties.is_read_only(&key)
                 || (properties.get(&key).is_none()
@@ -2259,6 +2349,9 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 return Err("prototype mutation is outside the native subset".into());
             }
             let existing = values.borrow();
+            if existing.non_extensible && existing.get(&key).is_none() && !existing.boxed_string_key(&key) {
+                return reject_property_addition(value, strict);
+            }
             let inherited = if existing.get(&key).is_none() && !existing.boxed_string_key(&key) {
                 existing.prototype.clone()
             } else {
@@ -2292,6 +2385,14 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
         _ => return Err("property assignment requires an array or object".into()),
     }
     Ok(value)
+}
+
+fn reject_property_addition(value: Value, strict: bool) -> JsResult<Value> {
+    if strict {
+        Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")))
+    } else {
+        Ok(value)
+    }
 }
 
 pub enum MethodCall {

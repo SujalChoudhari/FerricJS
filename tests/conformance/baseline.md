@@ -223,3 +223,13 @@ matched Node in both native modes and FerricVM for the cases they exercise.
 They cover descriptor defaults, redefinition, signed zero and NaN,
 inherited read-only properties, literal initialization, and computed-key
 evaluation order in native code.
+
+## Ordinary object integrity
+
+The focused integrity selection passed all eight variants, including
+the previously failing attempt to define a new property after
+`Object.preventExtensions`. A broader initial selection passed 18 of 38
+variants. The remaining variants exercise accessor descriptors, reflection
+helpers, or unsupported built-ins. The differential fixture passed in
+specialized and general native modes for ordinary objects and functions.
+Array and Promise integrity transitions remain unsupported.

@@ -61,6 +61,7 @@ for mode in specialized general; do
     compare properties "$mode"
     compare property-descriptors "$mode"
     compare object-constructor "$mode"
+    compare object-integrity "$mode"
     compare array-properties "$mode"
     compare number-predicates "$mode"
     compare delete "$mode"
