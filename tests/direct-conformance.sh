@@ -59,6 +59,7 @@ for mode in specialized general; do
     compare var-bindings "$mode"
     compare control-flow "$mode"
     compare properties "$mode"
+    compare property-descriptors "$mode"
     compare object-constructor "$mode"
     compare array-properties "$mode"
     compare number-predicates "$mode"

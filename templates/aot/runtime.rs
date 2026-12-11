@@ -171,6 +171,7 @@ const CAUSE_KEY: &[u16] = &[99, 97, 117, 115, 101];
 const TOSTRING_KEY: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
 const VALUE_OF_KEY: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
 const NAME_KEY: &[u16] = &[110, 97, 109, 101];
+const LENGTH_KEY: &[u16] = &[108, 101, 110, 103, 116, 104];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
 impl Callable {
@@ -204,6 +205,7 @@ pub struct ObjectStorage {
     insertion_order: Vec<JsText>,
     non_enumerable: HashSet<JsText, FxBuildHasher>,
     constant_properties: Option<Box<HashSet<JsText, FxBuildHasher>>>,
+    read_only_properties: Option<Box<HashSet<JsText, FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
@@ -215,7 +217,8 @@ thread_local! {
     static OBJECT_INTRINSICS: (ObjectHandle, Value) = {
         let mut storage = ObjectStorage::default();
         storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
-            Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver))));
+            Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver)))
+                .with_builtin_signature("toString", 0));
         storage.insert_hidden(JsText::Owned(Rc::new("toLocaleString".encode_utf16().collect())),
             Value::compiled_function(false, |receiver, _, _| {
                 let method = get(&receiver, &Value::static_text(TOSTRING_KEY))?;
@@ -226,8 +229,13 @@ thread_local! {
             Value::compiled_function(false, |receiver, _, args| {
                 let key = args.first().cloned().unwrap_or(Value::Undefined);
                 has_own(receiver, key)
-            }),
+            }).with_builtin_signature("hasOwnProperty", 1),
         );
+        storage.insert_hidden(JsText::Owned(Rc::new("propertyIsEnumerable".encode_utf16().collect())),
+            Value::compiled_function(false, |receiver, _, args| {
+                let key = to_string(argument(args, 0))?.primitive_text()?;
+                Ok(Value::Bool(own_data_property(&receiver, &key)?.is_some_and(|property| property.enumerable)))
+            }).with_builtin_signature("propertyIsEnumerable", 1));
         storage.insert_hidden(
             JsText::Static(&[118, 97, 108, 117, 101, 79, 102]),
             Value::compiled_function(false, |receiver, _, _| object_receiver(receiver))
@@ -260,7 +268,8 @@ thread_local! {
     static ARRAY_PROTOTYPE: ObjectHandle = {
         let Value::Object(object) = Value::object() else { unreachable!() };
         object.borrow_mut().insert_hidden(JsText::Static(&[109, 97, 112]),
-            Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args)));
+            Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args))
+                .with_builtin_signature("map", 1));
         object
     };
     static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
@@ -383,12 +392,25 @@ impl ObjectStorage {
         self.insert(key, value);
     }
 
+    fn insert_read_only(&mut self, key: JsText, value: Value) {
+        self.read_only_properties.get_or_insert_with(Default::default).insert(key.clone());
+        self.insert_hidden(key, value);
+    }
+
+    fn is_read_only(&self, key: &[u16]) -> bool {
+        self.is_constant(key)
+            || self.read_only_properties.as_ref().is_some_and(|properties| properties.contains(key))
+    }
+
     fn delete(&mut self, key: &[u16]) -> bool {
         if self.global_bindings.contains_key(key) || self.is_constant(key) || self.boxed_string_key(key) {
             return false;
         }
         if self.values.remove(key).is_some() {
             self.non_enumerable.remove(key);
+            if let Some(properties) = &mut self.read_only_properties {
+                properties.remove(key);
+            }
             self.insertion_order.retain(|name| name.as_ref() != key);
         }
         true
@@ -405,11 +427,11 @@ impl ObjectStorage {
         }
     }
 
-    fn keys(&self) -> Vec<Value> {
+    fn keys(&self, include_hidden: bool) -> Vec<Value> {
         let mut indices = Vec::new();
         let mut names = Vec::new();
         for key in &self.insertion_order {
-            if self.non_enumerable.contains(key) {
+            if !include_hidden && self.non_enumerable.contains(key) {
                 continue;
             }
             if let Some(index) = index(key) {
@@ -426,6 +448,8 @@ impl ObjectStorage {
         (0..string_length)
             .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
             .chain(indices.into_iter().map(|(_, key)| Value::Text(key.clone())))
+            .chain((include_hidden && matches!(self.boxed_primitive, Some(Value::Text(_))))
+                .then(|| Value::static_text(LENGTH_KEY)))
             .chain(names)
             .collect()
     }
@@ -575,15 +599,15 @@ impl Value {
     fn with_builtin_signature(self, name: &str, length: u8) -> Self {
         if let Self::Function(function) = &self {
             let mut properties = function.properties.borrow_mut();
-            properties.insert_hidden(JsText::Static(NAME_KEY), Self::text_vec(name.encode_utf16().collect()));
-            properties.insert_hidden(JsText::Static(&[108, 101, 110, 103, 116, 104]), Self::Number(f64::from(length)));
+            properties.insert_read_only(JsText::Static(LENGTH_KEY), Self::Number(f64::from(length)));
+            properties.insert_read_only(JsText::Static(NAME_KEY), Self::text_vec(name.encode_utf16().collect()));
         }
         self
     }
 
     pub fn with_function_name(self, name: Value) -> Self {
         if let Self::Function(function) = &self {
-            function.properties.borrow_mut().insert_hidden(JsText::Static(NAME_KEY), name);
+            function.properties.borrow_mut().insert_read_only(JsText::Static(NAME_KEY), name);
         }
         self
     }
@@ -1217,24 +1241,25 @@ impl ArrayHandle {
         }
     }
 
-    fn at(&self, index: usize) -> Value {
-        let own = match &*self.0.elements.borrow() {
+    fn own_element(&self, index: usize) -> Option<Value> {
+        match &*self.0.elements.borrow() {
             ArrayStorage::Packed(values) => values.get(index).copied().map(Value::Number),
             ArrayStorage::General(values) => values.get(index).cloned(),
-        };
-        match own {
-            Some(value) if !matches!(value, Value::Hole) => value,
-            _ => {
-                let mut buffer = ryu_js::Buffer::new();
-                let digits = buffer.format(index as f64);
-                let mut key = [0; 10];
-                for (unit, byte) in key.iter_mut().zip(digits.bytes()) {
-                    *unit = u16::from(byte);
-                }
-                ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key[..digits.len()]))
-                    .unwrap_or(Value::Undefined)
-            }
         }
+        .filter(|value| !matches!(value, Value::Hole))
+    }
+
+    fn at(&self, index: usize) -> Value {
+        self.own_element(index).unwrap_or_else(|| {
+            let mut buffer = ryu_js::Buffer::new();
+            let digits = buffer.format(index as f64);
+            let mut key = [0; 10];
+            for (unit, byte) in key.iter_mut().zip(digits.bytes()) {
+                *unit = u16::from(byte);
+            }
+            ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key[..digits.len()]))
+                .unwrap_or(Value::Undefined)
+        })
     }
 
     #[inline(always)]
@@ -1727,8 +1752,10 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 5] = [
+    let methods: [(&str, u8, ObjectMethod); 7] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
+        ("getOwnPropertyDescriptor", 2, |args| get_own_property_descriptor(argument(args, 0), argument(args, 1))),
+        ("getOwnPropertyNames", 1, |args| own_property_keys(argument(args, 0), true)),
         ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
         ("setPrototypeOf", 2, |args| set_prototype_of(argument(args, 0), argument(args, 1))),
         ("hasOwn", 2, |args| has_own(argument(args, 0), argument(args, 1))),
@@ -1864,6 +1891,117 @@ fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
     }
 }
 
+struct DataProperty {
+    value: Value,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl DataProperty {
+    fn new(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Self {
+        Self { value, writable, enumerable, configurable }
+    }
+
+    fn into_object(self) -> Value {
+        let object = Value::object();
+        if let Value::Object(storage) = &object {
+            let mut storage = storage.borrow_mut();
+            for (name, value) in [
+                ("value", self.value),
+                ("writable", Value::Bool(self.writable)),
+                ("enumerable", Value::Bool(self.enumerable)),
+                ("configurable", Value::Bool(self.configurable)),
+            ] {
+                storage.insert(JsText::Owned(Rc::new(name.encode_utf16().collect())), value);
+            }
+        }
+        object
+    }
+}
+
+fn stored_data_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option<DataProperty>> {
+    let binding = storage.global_bindings.get(key);
+    let value = match binding {
+        Some(binding) => Some(binding.get()?),
+        None => storage.get(key).cloned(),
+    };
+    if let Some(value) = value {
+        return Ok(Some(DataProperty::new(
+            value,
+            !storage.is_read_only(key),
+            !storage.non_enumerable.contains(key),
+            binding.is_none() && !storage.is_constant(key),
+        )));
+    }
+    if let Some(Value::Text(text)) = &storage.boxed_primitive {
+        return Ok(string_data_property(text, key));
+    }
+    Ok(None)
+}
+
+fn string_data_property(text: &JsText, key: &[u16]) -> Option<DataProperty> {
+    if length_key(key) {
+        return Some(DataProperty::new(Value::Number(text.len() as f64), false, false, false));
+    }
+    index(key).and_then(|index| text.get(index))
+        .map(|unit| DataProperty::new(Value::text(&[*unit]), false, true, false))
+}
+
+fn own_data_property(target: &Value, key: &[u16]) -> JsResult<Option<DataProperty>> {
+    match target {
+        Value::Object(object) | Value::Error(object) => stored_data_property(&object.borrow(), key),
+        Value::Function(function) => {
+            let prototype = function.constructable && key == PROTOTYPE_KEY;
+            if prototype {
+                function.ensure_prototype();
+            }
+            let mut property = stored_data_property(&function.properties.borrow(), key)?;
+            if prototype && let Some(descriptor) = &mut property {
+                descriptor.writable = !function.fixed_prototype;
+                descriptor.configurable = false;
+            }
+            Ok(property)
+        }
+        Value::Array(array) => {
+            if length_key(key) {
+                return Ok(Some(DataProperty::new(Value::Number(array.len()), true, false, false)));
+            }
+            if let Some(index) = index(key) {
+                return Ok(array.own_element(index).map(|value| DataProperty::new(value, true, true, true)));
+            }
+            match array.0.named.borrow().as_ref() {
+                Some(storage) => stored_data_property(storage, key),
+                None => Ok(None),
+            }
+        }
+        Value::Text(text) => Ok(string_data_property(text, key)),
+        Value::Namespace(exports) => exports.iter().find(|(name, _)| name.as_ref() == key)
+            .map(|(_, binding)| binding.get().map(|value| DataProperty::new(value, true, true, false)))
+            .transpose(),
+        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+        _ => Ok(None),
+    }
+}
+
+fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
+    if matches!(target, Value::Undefined | Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
+    }
+    let key = to_string(key)?.primitive_text()?;
+    Ok(own_data_property(&target, &key)?.map_or(Value::Undefined, DataProperty::into_object))
+}
+
+fn inherited_read_only(mut prototype: Value, key: &[u16]) -> JsResult<bool> {
+    while !matches!(prototype, Value::Null) {
+        if let Some(property) = own_data_property(&prototype, key)? {
+            return Ok(!property.writable);
+        }
+        prototype = get_prototype_of(prototype)?;
+    }
+    Ok(false)
+}
+
 pub fn has_own(target: Value, key: Value) -> JsResult<Value> {
     Ok(Value::Bool(owns_key(&target, &key.primitive_text()?)?))
 }
@@ -1952,9 +2090,15 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
         }
         Value::Function(function) => {
             let key = key.clone().key_rc()?;
-            let mut properties = function.properties.borrow_mut();
+            function.ensure_prototype();
+            let properties = function.properties.borrow();
             if (key.as_ref() == PROTOTYPE_KEY && function.fixed_prototype)
-                || properties.is_constant(&key)
+                || properties.is_read_only(&key)
+                || (properties.get(&key).is_none()
+                    && inherited_read_only(
+                        function.parent.clone().unwrap_or_else(function_prototype),
+                        &key,
+                    )?)
             {
                 return if strict {
                     Err(JsError::Thrown(Value::error("TypeError", "function property is read-only")))
@@ -1962,6 +2106,8 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                     Ok(value)
                 };
             }
+            drop(properties);
+            let mut properties = function.properties.borrow_mut();
             if function.constructable && key.as_ref() == PROTOTYPE_KEY {
                 properties.insert_hidden(key, value.clone());
             } else {
@@ -2019,8 +2165,8 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         return Ok(MethodCall::Property { receiver, callee });
     }
     let is_intrinsic = match receiver {
-        Value::Array(_) | Value::Promise(_) => true,
-        Value::Text(_) => !matches!(name, "valueOf" | "toString"),
+        Value::Array(_) | Value::Promise(_) => name != "propertyIsEnumerable",
+        Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"),
         _ => false,
     };
     if is_intrinsic {
@@ -2433,6 +2579,10 @@ pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
 }
 
 pub fn object_keys(target: Value) -> JsResult<Value> {
+    own_property_keys(target, false)
+}
+
+fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
     match target {
         Value::Namespace(exports) => Ok(Value::array(
             exports
@@ -2443,21 +2593,30 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
                 })
                 .collect::<JsResult<Vec<_>>>()?,
         )),
-        Value::Object(map) | Value::Error(map) => Ok(Value::array(map.borrow().keys())),
-        Value::Function(function) => Ok(Value::array(function.properties.borrow().keys())),
+        Value::Object(map) | Value::Error(map) => Ok(Value::array(map.borrow().keys(include_hidden))),
+        Value::Function(function) => {
+            if include_hidden {
+                function.ensure_prototype();
+            }
+            Ok(Value::array(function.properties.borrow().keys(include_hidden)))
+        }
         Value::Array(arr) => {
             let storage = arr.0.elements.borrow();
             let mut keys: Vec<_> = (0..storage.len())
                 .filter(|index| !matches!(&*storage, ArrayStorage::General(values) if matches!(values[*index], Value::Hole)))
                 .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
                 .collect();
+            if include_hidden {
+                keys.push(Value::static_text(LENGTH_KEY));
+            }
             if let Some(named) = arr.0.named.borrow().as_ref() {
-                keys.extend(named.keys());
+                keys.extend(named.keys(include_hidden));
             }
             Ok(Value::array(keys))
         }
         Value::Text(text) => Ok(Value::array((0..text.len())
             .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
+            .chain(include_hidden.then(|| Value::static_text(LENGTH_KEY)))
             .collect())),
         Value::Bool(_) | Value::Number(_) | Value::Promise(_) => Ok(Value::array(Vec::new())),
         _ => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
@@ -2933,7 +3092,7 @@ fn json_write(
                 output.push(u16::from(b']'));
             } else {
                 let keys = match &value {
-                    Value::Object(object) | Value::Error(object) => object.borrow().keys(),
+                    Value::Object(object) | Value::Error(object) => object.borrow().keys(false),
                     Value::Namespace(exports) => exports.iter().map(|(key, _)| Value::Text(key.clone())).collect(),
                     _ => Vec::new(),
                 };

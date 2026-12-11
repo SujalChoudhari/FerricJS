@@ -1,0 +1,33 @@
+function show(descriptor) {
+    console.log(descriptor.value);
+    console.log(descriptor.writable);
+    console.log(descriptor.enumerable);
+    console.log(descriptor.configurable);
+}
+const item = {field: undefined};
+show(Object.getOwnPropertyDescriptor(item, "field"));
+console.log(item.propertyIsEnumerable("field"));
+console.log(Object.getOwnPropertyDescriptor(item, "toString"));
+const array = [4, , 9];
+array.tag = "named";
+show(Object.getOwnPropertyDescriptor(array, "length"));
+show(Object.getOwnPropertyDescriptor(array, 0));
+show(Object.getOwnPropertyDescriptor(array, "tag"));
+console.log(Object.getOwnPropertyDescriptor(array, 1));
+console.log(array.propertyIsEnumerable(0));
+console.log(array.propertyIsEnumerable("length"));
+show(Object.getOwnPropertyDescriptor("abc", 1));
+show(Object.getOwnPropertyDescriptor("abc", "length"));
+show(Object.getOwnPropertyDescriptor(Number, "POSITIVE_INFINITY"));
+show(Object.getOwnPropertyDescriptor(Number.isFinite, "length"));
+show(Object.getOwnPropertyDescriptor(Number.isFinite, "name"));
+Number.isFinite.name = "ignored";
+console.log(Number.isFinite.name);
+console.log(delete Number.isFinite.name);
+Number.isFinite.name = "renamed";
+console.log(Object.getOwnPropertyDescriptor(Number.isFinite, "name"));
+Number.isFinite.extra = "ordinary";
+show(Object.getOwnPropertyDescriptor(Number.isFinite, "extra"));
+console.log(Object.getOwnPropertyNames(array).join(","));
+console.log(Object.getOwnPropertyNames(Object("abc")).join(","));
+console.log(Object.getOwnPropertyNames(Number.isInteger).join(","));

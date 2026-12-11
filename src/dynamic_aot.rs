@@ -4197,6 +4197,7 @@ impl<'a> Compiler<'a> {
                                 | "join"
                                 | "reverse"
                                 | "valueOf"
+                                | "propertyIsEnumerable"
                                 | "toString"
                                 | "toLocaleString"
                                 | "then"

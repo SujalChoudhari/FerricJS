@@ -201,3 +201,14 @@ The focused default/null/undefined Object construction selection
 `built-ins/Object/S15.2.[12].1_A1_T*.js` passed all 20 variants with
 `Object.prototype.toLocaleString` dispatching to the receiver's `toString`.
 A differential fixture also exercised a receiver with an overridden method.
+
+## Own property reflection
+
+The native runtime now exposes data descriptors, own property names, and
+`propertyIsEnumerable`. The Node comparison covers existing properties
+with value `undefined`, missing and inherited properties, sparse arrays,
+string indices, built-in metadata, rejected writes, and configurable
+metadata deletion. It passed in both specialized and general native modes.
+The first 30-variant Test262 selection for descriptor reflection passed 16
+variants. The remaining 14 exercised `Object.defineProperty` or
+`JSON.parse`, which are still missing.
