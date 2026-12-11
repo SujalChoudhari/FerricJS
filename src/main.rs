@@ -487,7 +487,6 @@ fn compile(directory: &Path, release: bool, vm_parser: bool) -> Result<PathBuf> 
     command.args([
         "build",
         "--locked",
-        "--offline",
         "--no-default-features",
         "--message-format=json-render-diagnostics",
     ]);
