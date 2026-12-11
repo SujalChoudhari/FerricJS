@@ -1323,8 +1323,8 @@ mod compiler {
         promise
     }
 
-    fn eval_runtime_module(source: &str, _path: &std::path::Path) -> Value {
-        use boa_ast::{ModuleItem, ModuleItemList};
+    fn eval_runtime_module(source: &str, path: &std::path::Path) -> Value {
+        use boa_ast::{ModuleItem, ModuleItemList, declaration::ImportKind};
         let mut interner = Interner::default();
         let scope = Scope::new_global();
         let module = match Parser::new(Source::from_bytes(source)).parse_module(&scope, &mut interner) {
@@ -1339,6 +1339,7 @@ mod compiler {
 
         let mut items: Vec<StatementListItem> = Vec::new();
         let mut exported_names: Vec<(String, Sym)> = Vec::new();
+        let mut imported_specs: Vec<(String, Option<Identifier>, ImportKind)> = Vec::new();
         let mut default_sym: Option<Sym> = None;
         let mut default_expr: Option<Expression> = None;
 
@@ -1394,13 +1395,10 @@ mod compiler {
                         }
                     }
                 }
-                ModuleItem::ImportDeclaration(_) => {
-                    return runtime::promise::spawn(async move {
-                        Err(JsError::Thrown(Value::error(
-                            "SyntaxError",
-                            "static import inside runtime-loaded module is not yet supported",
-                        )))
-                    });
+                ModuleItem::ImportDeclaration(imp) => {
+                    let s = interner.resolve_expect(imp.specifier().sym());
+                    let spec = s.utf8().map(str::to_owned).unwrap_or_else(|| String::from_utf16_lossy(s.utf16()));
+                    imported_specs.push((spec, imp.default(), imp.kind().clone()));
                 }
             }
         }
@@ -1420,12 +1418,42 @@ mod compiler {
                 env_bindings[i].1.clone(),
             ));
         }
-        if let Some(_) = default_sym {
+        if default_sym.is_some() {
             let b = env_bindings.last().unwrap().1.clone();
             ns_entries.push((
                 runtime::JsText::Static(&[100, 101, 102, 97, 117, 108, 116]),
                 b,
             ));
+        }
+
+        let path_str = path.to_string_lossy().into_owned();
+        let mut import_jobs: Vec<(Value, Vec<(String, Binding)>)> = Vec::new();
+        for (spec, default_id, kind) in imported_specs {
+            let dep_promise = load_runtime_module(&path_str, &spec);
+            let mut targets: Vec<(String, Binding)> = Vec::new();
+            let mut add_target = |local_sym: Sym, export_name: String| {
+                let s = interner.resolve_expect(local_sym);
+                let local_name = s.utf8().map(str::to_owned).unwrap_or_else(|| String::from_utf16_lossy(s.utf16()));
+                let b = Binding::uninitialized();
+                env_bindings.push((local_name, b.clone()));
+                targets.push((export_name, b));
+            };
+            if let Some(id) = default_id {
+                add_target(id.sym(), "default".to_string());
+            }
+            match kind {
+                ImportKind::DefaultOrUnnamed => {}
+                ImportKind::Namespaced { binding } => add_target(binding.sym(), "*".to_string()),
+                ImportKind::Named { names } => {
+                    for n in names.as_ref() {
+                        let export_sym = n.export_name();
+                        let s = interner.resolve_expect(export_sym);
+                        let export_name = s.utf8().map(str::to_owned).unwrap_or_else(|| String::from_utf16_lossy(s.utf16()));
+                        add_target(n.binding().sym(), export_name);
+                    }
+                }
+            }
+            import_jobs.push((dep_promise, targets));
         }
 
         let env_refs: Vec<(&str, Binding)> = env_bindings
@@ -1477,7 +1505,6 @@ mod compiler {
                 emitter.ops.push(Op::InitBinding(b_slot));
                 emitter.ops.push(Op::Pop);
             }
-            // Splice default export init before trailing LoadConst(Undefined)+Return
             let insert_at = bc.ops.len().saturating_sub(2);
             bc.ops.splice(insert_at..insert_at, emitter.ops);
             bc.consts = emitter.consts;
@@ -1491,13 +1518,46 @@ mod compiler {
             .filter_map(|name| env_refs.iter().find(|(k, _)| *k == name).map(|(_, b)| b.clone()))
             .collect();
         let ns = Value::namespace(ns_entries);
-        match exec_bytecode(bc, Value::Undefined, &[], bindings) {
-            Ok(Value::Promise(p)) => runtime::promise::spawn(async move {
-                runtime::promise::await_value(Value::Promise(p)).await?;
+        if import_jobs.is_empty() {
+            match exec_bytecode(bc, Value::Undefined, &[], bindings) {
+                Ok(Value::Promise(p)) => runtime::promise::spawn(async move {
+                    runtime::promise::await_value(Value::Promise(p)).await?;
+                    Ok(ns)
+                }),
+                Ok(_) => runtime::promise::resolved(ns),
+                Err(err) => runtime::promise::spawn(async move { Err(err) }),
+            }
+        } else {
+            runtime::promise::spawn(async move {
+                for (dep_promise, targets) in import_jobs {
+                    let dep_val = runtime::promise::await_value(dep_promise).await?;
+                    let Value::Namespace(exports) = &dep_val else {
+                        return Err(JsError::Thrown(Value::error("TypeError", "imported value is not a module namespace")));
+                    };
+                    for (export_name, binding) in targets {
+                        if export_name == "*" {
+                            binding.initialize(dep_val.clone());
+                        } else if let Some((_, exp_b)) = exports.iter().find(|(k, _)| {
+                            let s = String::from_utf16_lossy(k);
+                            s == export_name
+                        }) {
+                            binding.initialize(exp_b.get()?);
+                        } else {
+                            return Err(JsError::Thrown(Value::error(
+                                "SyntaxError",
+                                format!("module does not provide export {export_name:?}"),
+                            )));
+                        }
+                    }
+                }
+                match exec_bytecode(bc, Value::Undefined, &[], bindings)? {
+                    Value::Promise(p) => {
+                        runtime::promise::await_value(Value::Promise(p)).await?;
+                    }
+                    _ => {}
+                }
                 Ok(ns)
-            }),
-            Ok(_) => runtime::promise::resolved(ns),
-            Err(err) => runtime::promise::spawn(async move { Err(err) }),
+            })
         }
     }
 

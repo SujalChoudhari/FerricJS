@@ -78,3 +78,39 @@ fi
 "$scratch/vm-bin" > "$scratch/vm.out"
 node "$scratch/vm.js" > "$scratch/vm.reference"
 cmp "$scratch/vm.reference" "$scratch/vm.out"
+
+# Precompiled --vm generator without boa_parser
+"$shipment" emit-rust --vm "$scratch/runtime.js" -o "$scratch/vm-precompiled" | grep -F 'direct Rust compilation + FerricVM'
+cargo tree --locked --offline --manifest-path "$scratch/vm-precompiled/Cargo.toml" > "$scratch/vm-tree"
+if grep -qi 'boa_parser' "$scratch/vm-tree"; then
+    echo 'Precompiled --vm unexpectedly depended on boa_parser' >&2
+    exit 1
+fi
+"$shipment" build --vm "$scratch/runtime.js" -o "$scratch/vm-precompiled-bin" | grep -F 'direct Rust compilation + FerricVM'
+"$scratch/vm-precompiled-bin" > "$scratch/vm-precompiled.out"
+cmp "$scratch/direct.out" "$scratch/vm-precompiled.out"
+
+# Post-build runtime import() with static import inside the loaded module + Async/GeneratorFunction
+mkdir -p "$scratch/modtest"
+cat > "$scratch/modtest/entry.mjs" <<'JS'
+const suffix = "plugin";
+const mod = await import("./" + suffix + ".mjs");
+console.log(mod.answer);
+console.log(mod.greet("Ferric"));
+const g = new GeneratorFunction("a", "yield a + 1; yield a + 2;");
+console.log(g(10).next().value);
+const af = new AsyncFunction("x", "return await Promise.resolve(x * 2);");
+console.log(await af(21));
+JS
+"$shipment" build "$scratch/modtest/entry.mjs" -o "$scratch/modtest/app" | grep -F 'direct Rust compilation + FerricVM'
+cat > "$scratch/modtest/helper.mjs" <<'JS'
+export const base = 40;
+JS
+cat > "$scratch/modtest/plugin.mjs" <<'JS'
+import { base } from "./helper.mjs";
+export const answer = base + 2;
+export function greet(name) { return "hi " + name; }
+JS
+"$scratch/modtest/app" > "$scratch/modtest/app.out"
+printf '42\nhi Ferric\n11\n42\n' > "$scratch/modtest/expected.out"
+cmp "$scratch/modtest/expected.out" "$scratch/modtest/app.out"

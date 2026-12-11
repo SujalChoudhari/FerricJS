@@ -85,7 +85,13 @@ Callable values share `Function.prototype`. The prototype provides
 constructor link is available for reflection. Ordinary objects can
 inherit from callable prototypes. `new String(value)` creates a wrapper
 with indexed characters, a read-only length, and room for own properties.
-Runtime-created JavaScript through direct/indirect `eval` and `new Function(...)` automatically bundles `FerricVM` (+ `boa_parser`) alongside native AOT with a build-time warning (pass `--aot-only` to forbid bundling the VM/parser, or `--vm` to force it). The direct runtime provides `Object.prototype.toString`, generic `Array.prototype.map` for
+Runtime-created JavaScript through direct/indirect `eval` and `Function` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction` automatically bundles `FerricVM` (+ `boa_parser`) alongside native AOT with a build-time warning (pass `--aot-only` to forbid bundling the VM/parser, or `--vm` to force `FerricVM` — e.g. for precompiled `function*` / `async function*` without shipping `boa_parser`).
+
+For runtime `import(specifier)` in `.mjs` builds (when not `--aot-only`):
+- Precompiled modules in the static graph are checked first (preserving singleton module identity).
+- On a miss, `FerricVM` resolves relative `./` and `../` paths from the referrer on disk, caches by canonical path, and evaluates `.js` / `.mjs` modules (supporting static `import`, `export const`/`let`/`function`/`default`, and top-level `await`), propagating `TypeError` / `SyntaxError` rejections as Promise rejections.
+
+The direct runtime provides `Object.prototype.toString`, generic `Array.prototype.map` for
 arrays and ordinary array-like objects, and compact `JSON.stringify`
 for native values. JSON replacers and indentation are pending.
 
