@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 
 use std::{
-    cell::RefCell,
-    collections::{HashMap, hash_map::Entry},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt,
     hash::{BuildHasher, Hash, Hasher},
     io::{self, Read},
@@ -1076,6 +1076,14 @@ pub struct ArrayHandle(Rc<ArrayData>);
 struct ArrayData {
     elements: RefCell<ArrayStorage>,
     named: RefCell<Option<Box<ObjectStorage>>>,
+    indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
+    length_read_only: Cell<bool>,
+    non_extensible: Cell<bool>,
+}
+
+struct ElementMetadata {
+    attributes: PropertyAttributes,
+    accessor: Option<Accessor>,
 }
 
 impl ArrayHandle {
@@ -1122,11 +1130,23 @@ fn numeric_index(number: f64) -> Option<usize> {
     }
 }
 
+fn array_length_number(value: &Value) -> JsResult<usize> {
+    // Both conversions are observable and may mutate the array.
+    let length = to_u32(to_number(value)?);
+    if f64::from(length) != to_number(value)? {
+        return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
+    }
+    Ok(length as usize)
+}
+
 impl ArrayHandle {
     fn new(storage: ArrayStorage) -> Self {
         Self(Rc::new(ArrayData {
             elements: RefCell::new(storage),
             named: RefCell::new(None),
+            indexed: RefCell::new(None),
+            length_read_only: Cell::new(false),
+            non_extensible: Cell::new(false),
         }))
     }
 
@@ -1134,18 +1154,25 @@ impl ArrayHandle {
         self.0.named.borrow().as_ref()?.get(key).cloned()
     }
 
+    fn has_indexed_metadata(&self) -> bool {
+        self.0.indexed.borrow().is_some()
+    }
+
     fn set_named(&self, key: JsText, value: Value) {
         self.0.named.borrow_mut().get_or_insert_with(Default::default).insert(key, value);
     }
 
-    fn set_length(&self, value: &Value) -> JsResult<()> {
-        // ArraySetLength converts twice. User conversion functions can mutate
-        // the target, so neither conversion may run while its storage is borrowed.
-        let length = to_u32(to_number(value)?);
-        if f64::from(length) != to_number(value)? {
-            return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
-        }
-        let length = length as usize;
+    fn set_length(&self, value: &Value) -> JsResult<bool> {
+        self.resize(array_length_number(value)?)
+    }
+
+    fn resize(&self, requested: usize) -> JsResult<bool> {
+        let mut indexed = self.0.indexed.borrow_mut();
+        let length = indexed.as_ref().and_then(|metadata| {
+            metadata.range(requested..).rev()
+                .find(|(_, descriptor)| !descriptor.attributes.configurable)
+                .map(|(&index, _)| index + 1)
+        }).unwrap_or(requested);
         let mut storage = self.0.elements.borrow_mut();
         if length <= storage.len() {
             match &mut *storage {
@@ -1157,7 +1184,79 @@ impl ArrayHandle {
             values.try_reserve(length - values.len()).map_err(|error| error.to_string())?;
             values.resize(length, Value::Hole);
         }
+        if let Some(metadata) = indexed.as_mut() {
+            metadata.retain(|&index, _| index < length);
+            if metadata.is_empty() {
+                *indexed = None;
+            }
+        }
+        Ok(length == requested)
+    }
+
+    fn define_index(&self, index: usize, next: OwnProperty, attributes: PropertyAttributes) -> JsResult<()> {
+        if !self.can_write_index(index) {
+            return Err(JsError::Thrown(Value::error("TypeError", "array length is read-only")));
+        }
+        self.set(index, next.value)?;
+        let mut indexed = self.0.indexed.borrow_mut();
+        if attributes == PropertyAttributes::default() && next.accessor.is_none() {
+            if let Some(metadata) = indexed.as_mut() {
+                metadata.remove(&index);
+                if metadata.is_empty() {
+                    *indexed = None;
+                }
+            }
+        } else {
+            indexed.get_or_insert_with(Default::default).insert(index, ElementMetadata {
+                attributes, accessor: next.accessor,
+            });
+        }
         Ok(())
+    }
+
+    fn can_write_index(&self, index: usize) -> bool {
+        !self.0.length_read_only.get() || index < self.len_int() as usize
+    }
+
+    fn define_length(&self, update: PropertyUpdate) -> JsResult<()> {
+        let length = update.value.as_ref().map(array_length_number).transpose()?;
+        let read_only = self.0.length_read_only.get();
+        if update.configurable == Some(true) || update.enumerable == Some(true)
+            || update.getter.is_some() || update.setter.is_some()
+            || read_only && (update.writable == Some(true)
+                || length.is_some_and(|length| length != self.len_int() as usize))
+        {
+            return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine array length")));
+        }
+        let resized = match length {
+            Some(length) if !read_only => self.resize(length)?,
+            _ => true,
+        };
+        if update.writable == Some(false) {
+            self.0.length_read_only.set(true);
+        }
+        if !resized {
+            return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a non-configurable array element")));
+        }
+        Ok(())
+    }
+
+    fn delete_index(&self, index: usize) -> bool {
+        let mut indexed = self.0.indexed.borrow_mut();
+        if let Some(metadata) = indexed.as_mut() {
+            if metadata.get(&index).is_some_and(|element| !element.attributes.configurable) {
+                return false;
+            }
+            metadata.remove(&index);
+            if metadata.is_empty() {
+                *indexed = None;
+            }
+        }
+        let mut storage = self.0.elements.borrow_mut();
+        if index < storage.len() {
+            storage.generalize()[index] = Value::Hole;
+        }
+        true
     }
 
     fn named_method(&self, name: &str) -> Option<Value> {
@@ -1282,7 +1381,9 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_numeric(&self, key: f64) -> JsResult<Value> {
-        if let Some(index) = numeric_index(key) && let Some(value) = self.own_element(index) {
+        if self.0.indexed.borrow().is_none()
+            && let Some(index) = numeric_index(key) && let Some(value) = self.own_element(index)
+        {
             return Ok(value);
         }
         get(&Value::Array(self.clone()), &Value::Number(key))
@@ -1290,7 +1391,7 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_numeric_int(&self, index: i64) -> JsResult<Value> {
-        if (0..i64::from(u32::MAX)).contains(&index)
+        if self.0.indexed.borrow().is_none() && (0..i64::from(u32::MAX)).contains(&index)
             && let Some(value) = self.own_element(index as usize)
         {
             return Ok(value);
@@ -1299,7 +1400,9 @@ impl ArrayHandle {
     }
 
     pub fn set_numeric(&self, key: f64, value: Value, strict: bool) -> JsResult<Value> {
-        if let Some(index) = numeric_index(key) && self.own_element(index).is_some() {
+        if self.0.indexed.borrow().is_none()
+            && let Some(index) = numeric_index(key) && self.own_element(index).is_some()
+        {
             return self.set(index, value);
         }
         set_property(&Value::Array(self.clone()), &Value::Number(key), value, strict)
@@ -1331,13 +1434,16 @@ impl ArrayHandle {
     }
 
     #[inline]
-    pub fn push_number(&self, number: f64) -> Value {
+    pub fn push_number(&self, number: f64) -> JsResult<Value> {
+        if self.0.length_read_only.get() || self.0.non_extensible.get() || self.has_indexed_metadata() {
+            return described_array_method(self, Value::Array(self.clone()), "push", &[Value::Number(number)]);
+        }
         let mut storage = self.0.elements.borrow_mut();
         match &mut *storage {
             ArrayStorage::Packed(values) => values.push(number),
             ArrayStorage::General(values) => values.push(Value::Number(number)),
         }
-        Value::Number(storage.len() as f64)
+        Ok(Value::Number(storage.len() as f64))
     }
 
     fn push(&self, args: &[Value]) -> Value {
@@ -1776,7 +1882,11 @@ fn is_extensible(target: &Value) -> bool {
     if let Some(storage) = ordinary_storage(target) {
         return !storage.borrow().non_extensible;
     }
-    matches!(target, Value::Array(_) | Value::Promise(_))
+    match target {
+        Value::Array(array) => !array.0.non_extensible.get(),
+        Value::Promise(_) => true,
+        _ => false,
+    }
 }
 
 fn prevent_extensions(target: Value) -> JsResult<Value> {
@@ -1785,7 +1895,9 @@ fn prevent_extensions(target: Value) -> JsResult<Value> {
     }
     if let Some(storage) = ordinary_storage(&target) {
         storage.borrow_mut().non_extensible = true;
-    } else if matches!(target, Value::Array(_) | Value::Promise(_)) {
+    } else if let Value::Array(array) = &target {
+        array.0.non_extensible.set(true);
+    } else if matches!(target, Value::Promise(_)) {
         return Err("preventing extensions on this object is outside the native subset".into());
     }
     Ok(target)
@@ -1801,6 +1913,29 @@ fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
             attributes.writable &= !frozen;
             storage.set_attributes(key, attributes);
         }
+    } else if let Value::Array(array) = &target {
+        let Value::Array(keys) = own_property_keys(target.clone(), true)? else { unreachable!() };
+        for position in 0..keys.len_int() {
+            let Some(Value::Text(key)) = keys.own_element(position as usize) else { unreachable!() };
+            if length_key(&key) {
+                if frozen {
+                    array.0.length_read_only.set(true);
+                }
+            } else if let Some(index) = index(&key) {
+                let Some(property) = own_property(&target, &key)? else { continue };
+                let attributes = PropertyAttributes {
+                    writable: property.writable && !frozen,
+                    enumerable: property.enumerable,
+                    configurable: false,
+                };
+                array.define_index(index, property, attributes)?;
+            } else if let Some(named) = array.0.named.borrow_mut().as_mut() {
+                let mut attributes = named.attributes(&key);
+                attributes.configurable = false;
+                attributes.writable &= !frozen;
+                named.set_attributes(key, attributes);
+            }
+        }
     } else if frozen && let Value::Namespace(exports) = &target && !exports.is_empty() {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot freeze a module namespace with exports")));
     }
@@ -1810,6 +1945,18 @@ fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
 fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
     if is_extensible(&target) {
         return Ok(false);
+    }
+    if let Value::Array(_) = &target {
+        let Value::Array(keys) = own_property_keys(target.clone(), true)? else { unreachable!() };
+        for index in 0..keys.len_int() {
+            let Some(Value::Text(key)) = keys.own_element(index as usize) else { unreachable!() };
+            if let Some(property) = own_property(&target, &key)?
+                && (property.configurable || frozen && property.writable)
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     if let Some(storage) = ordinary_storage(&target) {
         let keys = storage.borrow().insertion_order.clone();
@@ -2043,9 +2190,20 @@ fn own_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
         }
         Value::Array(array) => {
             if length_key(key) {
-                return Ok(Some(OwnProperty::new(Value::Number(array.len()), true, false, false)));
+                return Ok(Some(OwnProperty::new(Value::Number(array.len()), !array.0.length_read_only.get(), false, false)));
             }
             if let Some(index) = index(key) {
+                if let Some(indexed) = array.0.indexed.borrow().as_ref()
+                    && let Some(metadata) = indexed.get(&index)
+                {
+                    return Ok(Some(OwnProperty {
+                        value: array.own_element(index).unwrap_or(Value::Undefined),
+                        accessor: metadata.accessor.clone(),
+                        writable: metadata.attributes.writable,
+                        enumerable: metadata.attributes.enumerable,
+                        configurable: metadata.attributes.configurable,
+                    }));
+                }
                 return Ok(array.own_element(index).map(|value| OwnProperty::new(value, true, true, true)));
             }
             match array.0.named.borrow().as_ref() {
@@ -2222,6 +2380,10 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     }
     let key = property_key(key)?;
     let update = PropertyUpdate::read(descriptor)?;
+    if let Value::Array(array) = &target && length_key(&key) {
+        array.define_length(update)?;
+        return Ok(target);
+    }
     let current = own_property(&target, &key)?;
     if current.is_none() && !is_extensible(&target) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
@@ -2264,6 +2426,19 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
                 storage.define_accessor(key, accessor, attributes);
             } else {
                 storage.define_data(key, next.value, attributes);
+            }
+        }
+        Value::Array(array) if !length_key(&key) => {
+            if let Some(index) = index(&key) {
+                array.define_index(index, next, attributes)?;
+            } else {
+                let mut named = array.0.named.borrow_mut();
+                let storage = named.get_or_insert_with(Default::default);
+                if let Some(accessor) = next.accessor {
+                    storage.define_accessor(key, accessor, attributes);
+                } else {
+                    storage.define_data(key, next.value, attributes);
+                }
             }
         }
         _ => return Err("defining properties on this object is outside the native subset".into()),
@@ -2312,11 +2487,7 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
         Value::Array(_) if length_key(key) => false,
         Value::Array(array) => {
             if let Some(index) = index(key) {
-                let mut storage = array.0.elements.borrow_mut();
-                if index < storage.len() {
-                    storage.generalize()[index] = Value::Hole;
-                }
-                true
+                array.delete_index(index)
             } else {
                 array.0.named.borrow_mut().as_mut().is_none_or(|named| named.delete(key))
             }
@@ -2389,10 +2560,15 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
     match target {
         Value::Array(array) => {
             if let Some(index) = index(&key) {
+                if !array.can_write_index(index) {
+                    return reject_property_write(value, strict);
+                }
                 return array.set(index, value);
             }
             if length_key(&key) {
-                array.set_length(&value)?;
+                if !array.set_length(&value)? {
+                    return reject_property_write(value, strict);
+                }
             } else {
                 array.set_named(key, value.clone());
             }
@@ -2464,6 +2640,11 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
 }
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
+    if let Value::Array(array) = &target
+        && (array.has_indexed_metadata() || array.0.length_read_only.get() || array.0.non_extensible.get())
+    {
+        return described_array_method(array, target.clone(), key, &args);
+    }
     if let Value::Promise(promise) = target {
         let first = args.first().cloned().unwrap_or(Value::Undefined);
         return match key {
@@ -2738,6 +2919,114 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
     }
 }
 
+fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args: &[Value]) -> JsResult<Value> {
+    let length = array.len_int();
+    let number_key = |index: i64| Value::Number(index as f64);
+    let has = |index| has_property(number_key(index), target.clone()).map(|value| value.truthy());
+    let read = |index| get(&target, &number_key(index));
+    let write = |index, value| set_property(&target, &number_key(index), value, true);
+    let remove = |index| delete_property(target.clone(), number_key(index), true);
+    let resize = |length| set_property(&target, &Value::static_text(LENGTH_KEY), number_key(length), true);
+    let relative_index = |value: &Value| -> JsResult<i64> {
+        let from = to_number(value)?.trunc() as i64;
+        Ok(if from < 0 { length.saturating_add(from).max(0) } else { from.min(length) })
+    };
+    match method {
+        "push" => {
+            for (offset, value) in args.iter().enumerate() {
+                write(length + offset as i64, value.clone())?;
+            }
+            let next = length + args.len() as i64;
+            resize(next)?;
+            Ok(number_key(next))
+        }
+        "pop" | "shift" if length == 0 => {
+            resize(0)?;
+            Ok(Value::Undefined)
+        }
+        "pop" => {
+            let value = read(length - 1)?;
+            remove(length - 1)?;
+            resize(length - 1)?;
+            Ok(value)
+        }
+        "shift" => {
+            let value = read(0)?;
+            for source in 1..length {
+                if has(source)? {
+                    write(source - 1, read(source)?)?;
+                } else {
+                    remove(source - 1)?;
+                }
+            }
+            remove(length - 1)?;
+            resize(length - 1)?;
+            Ok(value)
+        }
+        "reverse" => {
+            for lower in 0..length / 2 {
+                let upper = length - lower - 1;
+                let lower_value = if has(lower)? { Some(read(lower)?) } else { None };
+                let upper_value = if has(upper)? { Some(read(upper)?) } else { None };
+                match (lower_value, upper_value) {
+                    (Some(lower_value), Some(upper_value)) => {
+                        write(lower, upper_value)?;
+                        write(upper, lower_value)?;
+                    }
+                    (None, Some(upper_value)) => {
+                        write(lower, upper_value)?;
+                        remove(upper)?;
+                    }
+                    (Some(lower_value), None) => {
+                        remove(lower)?;
+                        write(upper, lower_value)?;
+                    }
+                    (None, None) => {}
+                }
+            }
+            Ok(target)
+        }
+        "fill" | "slice" => {
+            let (start, end) = if method == "fill" { (1, 2) } else { (0, 1) };
+            let start = relative_index(&argument(args, start))?;
+            let end = match args.get(end) {
+                None | Some(Value::Undefined) => length,
+                Some(value) => relative_index(value)?,
+            };
+            if method == "fill" {
+                let value = argument(args, 0);
+                for index in start..end {
+                    write(index, value.clone())?;
+                }
+                return Ok(target);
+            }
+            let mut items = Vec::new();
+            for index in start..end {
+                items.push(if has(index)? { read(index)? } else { Value::Hole });
+            }
+            Ok(Value::array(items))
+        }
+        "indexOf" | "includes" => {
+            let needle = argument(args, 0);
+            let start = relative_index(&argument(args, 1))?;
+            for index in start..length {
+                if method == "indexOf" && !has(index)? {
+                    continue;
+                }
+                let item = read(index)?;
+                if item.equals(&needle)
+                    || method == "includes" && matches!((&item, &needle),
+                        (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+                {
+                    return Ok(if method == "indexOf" { number_key(index) } else { Value::Bool(true) });
+                }
+            }
+            Ok(if method == "indexOf" { Value::Number(-1.0) } else { Value::Bool(false) })
+        }
+        _ => Err(format!("unsupported array method {method}").into()),
+    }
+}
+
 #[inline(always)]
 pub fn to_i32(n: f64) -> i32 {
     if n >= -2_147_483_648.0 && n <= 2_147_483_647.0 {
@@ -2863,8 +3152,11 @@ fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
         }
         Value::Array(arr) => {
             let storage = arr.0.elements.borrow();
+            let indexed = arr.0.indexed.borrow();
             let mut keys: Vec<_> = (0..storage.len())
                 .filter(|index| !matches!(&*storage, ArrayStorage::General(values) if matches!(values[*index], Value::Hole)))
+                .filter(|index| include_hidden || indexed.as_ref().and_then(|metadata| metadata.get(index))
+                    .is_none_or(|property| property.attributes.enumerable))
                 .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
                 .collect();
             if include_hidden {
@@ -3396,12 +3688,15 @@ fn json_revive(
 }
 
 fn json_replace_property(holder: &Value, key: JsText, value: Value) -> JsResult<()> {
+    if !own_property(holder, &key)?.map_or_else(|| is_extensible(holder), |property| property.configurable) {
+        return Ok(());
+    }
     if let Value::Array(array) = holder && let Some(index) = index(&key) {
-        array.set(index, value)?;
-    } else if let Some(storage) = ordinary_storage(holder) {
-        if own_property(holder, &key)?.map_or_else(|| is_extensible(holder), |property| property.configurable) {
-            storage.borrow_mut().define_data(key, value, PropertyAttributes::default());
+        if array.can_write_index(index) {
+            array.define_index(index, OwnProperty::new(value, true, true, true), PropertyAttributes::default())?;
         }
+    } else if let Some(storage) = ordinary_storage(holder) {
+        storage.borrow_mut().define_data(key, value, PropertyAttributes::default());
     }
     Ok(())
 }

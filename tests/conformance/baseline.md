@@ -271,3 +271,10 @@ passed six of 32 variants. Two cases reached missing
 The native JSON fixture matched Node in both modes for grammar, UTF-16,
 reviver source text, raw JSON, replacers, and pretty printing. A FerricVM
 fixture also matched Node for parsing.
+
+The first full JSON.parse selection passed 88 of 156 variants, including
+the related descriptor test. Sixty-two variants stopped during lowering.
+All six runtime failures involved array element descriptors used in a
+reviver. After adding indexed data and accessor descriptors, all six
+passed in a targeted rerun. The array fixture also matched Node in both
+native modes for partial shrinking, read-only length, sealing, and freezing.

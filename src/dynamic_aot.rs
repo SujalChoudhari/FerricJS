@@ -4218,7 +4218,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let receiver = self.array_ref_expression(property.target(), locals)?;
                                 format!(
-                                    "{{ let array = {receiver}; if let Some(callee) = array.own_push() {{ callee.call_with_receiver(Value::Array(array.clone()), &[Value::Number({number})])? }} else {{ array.push_number({number}) }} }}"
+                                    "{{ let array = {receiver}; if let Some(callee) = array.own_push() {{ callee.call_with_receiver(Value::Array(array.clone()), &[Value::Number({number})])? }} else {{ array.push_number({number})? }} }}"
                                 )
                             }
                         } else if method == "pop"
