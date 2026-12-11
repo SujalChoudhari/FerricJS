@@ -202,6 +202,7 @@ pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     non_enumerable: HashSet<JsText, FxBuildHasher>,
+    constant_properties: Option<Box<HashSet<JsText, FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
@@ -293,7 +294,22 @@ thread_local! {
         }
         object
     };
-    static GLOBAL_THIS: Value = Value::object();
+    static GLOBAL_THIS: Value = {
+        let global = Value::object();
+        if let Value::Object(object) = &global {
+            let mut storage = object.borrow_mut();
+            for (name, value) in [
+                ("undefined", Value::Undefined),
+                ("NaN", Value::Number(f64::NAN)),
+                ("Infinity", Value::Number(f64::INFINITY)),
+            ] {
+                let key = JsText::Owned(Rc::new(name.encode_utf16().collect()));
+                storage.constant_properties.get_or_insert_with(Default::default).insert(key.clone());
+                storage.insert_hidden(key, value);
+            }
+        }
+        global
+    };
 }
 
 impl ObjectStorage {
@@ -319,7 +335,7 @@ impl ObjectStorage {
     }
 
     fn delete(&mut self, key: &[u16]) -> bool {
-        if self.global_bindings.contains_key(key) || self.boxed_string_key(key) {
+        if self.global_bindings.contains_key(key) || self.is_constant(key) || self.boxed_string_key(key) {
             return false;
         }
         if self.values.remove(key).is_some() {
@@ -327,6 +343,10 @@ impl ObjectStorage {
             self.insertion_order.retain(|name| name.as_ref() != key);
         }
         true
+    }
+
+    fn is_constant(&self, key: &[u16]) -> bool {
+        self.constant_properties.as_ref().is_some_and(|constants| constants.contains(key))
     }
 
     fn boxed_string_key(&self, key: &[u16]) -> bool {
@@ -1719,9 +1739,15 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 return Err("prototype mutation is outside the native subset".into());
             }
             let mut storage = values.borrow_mut();
-            if storage.boxed_string_key(key.as_ref()) {
+            let boxed_string_property = storage.boxed_string_key(key.as_ref());
+            if boxed_string_property || storage.is_constant(key.as_ref()) {
                 return if strict {
-                    Err(JsError::Thrown(Value::error("TypeError", "string index or length is read-only")))
+                    let message = if boxed_string_property {
+                        "string index or length is read-only"
+                    } else {
+                        "property is read-only"
+                    };
+                    Err(JsError::Thrown(Value::error("TypeError", message)))
                 } else {
                     Ok(value)
                 };

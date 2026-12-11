@@ -31,6 +31,18 @@ console.log(packed.length);
 console.log(1 in packed);
 console.log(delete packed.length);
 console.log(delete "abc"[0]);
+const globalObject = this;
+console.log(delete globalObject.Infinity);
+console.log(globalObject.Infinity === Infinity);
+function strictDeleteGlobal() {
+    "use strict";
+    return delete globalObject.NaN;
+}
+try {
+    strictDeleteGlobal();
+} catch (error) {
+    console.log(error.name);
+}
 
 function constructor() {}
 console.log(delete constructor.prototype);

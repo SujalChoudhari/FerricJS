@@ -145,3 +145,12 @@ source. The profile excludes 538 runtime-source variants and continues to
 inventory 11,238 Annex B, Intl, staging, and harness variants. These are
 selection counts from the pinned metadata. An execution report for the revised
 profile is pending.
+
+## Native delete
+
+The first native-harness run of `language/expressions/delete/*` passed 43 of
+103 variants, including 41 native executions. It reported 54 unsupported
+variants and six failures. Five failures occurred during named array
+property assignment before the delete expression. The other was the strict
+deletion of the global `NaN` property. That case passed on a targeted rerun
+after representing the three constant properties on the global object.
