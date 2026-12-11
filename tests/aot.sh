@@ -29,15 +29,25 @@ cat examples/aot/numbers.js >> "$scratch/runtime.js"
 "$scratch/runtime" > "$scratch/runtime.out"
 cmp "$scratch/runtime.out" "$scratch/direct.out"
 
-if "$shipment" build "$scratch/runtime.js" --aot-only -o "$scratch/direct" 2>"$scratch/aot-error"; then
-    echo 'Direct-only build unexpectedly accepted a generator function' >&2
+"$shipment" build "$scratch/runtime.js" --aot-only -o "$scratch/gen-aot" | grep -F 'direct Rust compilation'
+"$scratch/gen-aot" > "$scratch/gen-aot.out"
+cmp "$scratch/runtime.out" "$scratch/gen-aot.out"
+
+cat <<'EOF' > "$scratch/eval-only.js"
+console.log(eval('1 + 2'));
+EOF
+if "$shipment" build "$scratch/eval-only.js" --aot-only -o "$scratch/direct" 2>"$scratch/aot-error"; then
+    echo 'Direct-only build unexpectedly accepted eval()' >&2
     exit 1
 fi
-grep -E 'line 1, col [0-9]+: expression is outside the native subset' "$scratch/aot-error"
+grep -E 'runtime-created JavaScript source|direct call requires' "$scratch/aot-error"
 "$scratch/direct" > "$scratch/preserved.out"
 cmp "$scratch/direct.out" "$scratch/preserved.out"
 
-if "$shipment" build "$scratch/runtime.js" -o "$scratch/direct" 2>"$scratch/default-error"; then
+cat <<'EOF' > "$scratch/unsupported.js"
+with ({}) {}
+EOF
+if "$shipment" build "$scratch/unsupported.js" -o "$scratch/direct" 2>"$scratch/default-error"; then
     echo 'Default build silently selected Boa' >&2
     exit 1
 fi
