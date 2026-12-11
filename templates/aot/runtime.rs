@@ -1963,10 +1963,15 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 14] = [
+    let methods: [(&str, u8, ObjectMethod); 19] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
+        ("values", 1, |args| object_enumerate(argument(args, 0), false)),
+        ("entries", 1, |args| object_enumerate(argument(args, 0), true)),
+        ("assign", 2, object_assign),
         ("defineProperty", 3, |args| define_property(argument(args, 0), argument(args, 1), argument(args, 2))),
+        ("defineProperties", 2, |args| define_properties(argument(args, 0), argument(args, 1))),
         ("getOwnPropertyDescriptor", 2, |args| get_own_property_descriptor(argument(args, 0), argument(args, 1))),
+        ("getOwnPropertyDescriptors", 1, |args| get_own_property_descriptors(argument(args, 0))),
         ("getOwnPropertyNames", 1, |args| own_property_keys(argument(args, 0), true)),
         ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
         ("setPrototypeOf", 2, |args| set_prototype_of(argument(args, 0), argument(args, 1))),
@@ -1978,10 +1983,11 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
         ("isSealed", 1, |args| test_integrity_level(argument(args, 0), false).map(Value::Bool)),
         ("isFrozen", 1, |args| test_integrity_level(argument(args, 0), true).map(Value::Bool)),
         ("create", 2, |args| {
-            if !matches!(argument(args, 1), Value::Undefined) {
-                return Err("Object.create property descriptors are outside the native subset".into());
+            let target = object_create(argument(args, 0))?;
+            match argument(args, 1) {
+                Value::Undefined => Ok(target),
+                descriptors => define_properties(target, descriptors),
             }
-            object_create(argument(args, 0))
         }),
     ];
     for (name, length, method) in methods {
@@ -2503,12 +2509,17 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     }
     let key = property_key(key)?;
     let update = PropertyUpdate::read(descriptor)?;
-    if let Value::Array(array) = &target && length_key(&key) {
+    apply_property_update(&target, key, update)?;
+    Ok(target)
+}
+
+fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) -> JsResult<()> {
+    if let Value::Array(array) = target && length_key(&key) {
         array.define_length(update)?;
-        return Ok(target);
+        return Ok(());
     }
-    let current = own_property(&target, &key)?;
-    if current.is_none() && !is_extensible(&target) {
+    let current = own_property(target, &key)?;
+    if current.is_none() && !is_extensible(target) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
     }
     let next = update.complete(current.as_ref());
@@ -2526,7 +2537,7 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     let attributes = PropertyAttributes {
         writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
     };
-    match &target {
+    match target {
         Value::Object(object) | Value::Error(object) => {
             let mut storage = object.borrow_mut();
             if !storage.boxed_string_key(&key) {
@@ -2566,7 +2577,7 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
         }
         _ => return Err("defining properties on this object is outside the native subset".into()),
     }
-    Ok(target)
+    Ok(())
 }
 
 pub fn has_own(target: Value, key: Value) -> JsResult<Value> {
@@ -3271,22 +3282,23 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
 }
 
 fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
+    collect_own_property_keys(&target, include_hidden).map(Value::array)
+}
+
+fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<Vec<Value>> {
     match target {
-        Value::Namespace(exports) => Ok(Value::array(
-            exports
-                .iter()
-                .map(|(name, binding)| {
-                    binding.get()?;
-                    Ok(Value::Text(name.clone()))
-                })
-                .collect::<JsResult<Vec<_>>>()?,
-        )),
-        Value::Object(map) | Value::Error(map) => Ok(Value::array(map.borrow().keys(include_hidden))),
+        Value::Namespace(exports) => exports.iter().map(|(name, binding)| {
+            if !include_hidden {
+                binding.get()?;
+            }
+            Ok(Value::Text(name.clone()))
+        }).collect(),
+        Value::Object(map) | Value::Error(map) => Ok(map.borrow().keys(include_hidden)),
         Value::Function(function) => {
             if include_hidden {
                 function.ensure_prototype();
             }
-            Ok(Value::array(function.properties.borrow().keys(include_hidden)))
+            Ok(function.properties.borrow().keys(include_hidden))
         }
         Value::Array(arr) => {
             let storage = arr.0.elements.borrow();
@@ -3309,15 +3321,76 @@ fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
             if let Some(named) = arr.0.named.borrow().as_ref() {
                 keys.extend(named.keys(include_hidden));
             }
-            Ok(Value::array(keys))
+            Ok(keys)
         }
-        Value::Text(text) => Ok(Value::array((0..text.len())
+        Value::Text(text) => Ok((0..text.len())
             .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
             .chain(include_hidden.then(|| Value::static_text(LENGTH_KEY)))
-            .collect())),
-        Value::Bool(_) | Value::Number(_) | Value::Promise(_) => Ok(Value::array(Vec::new())),
+            .collect()),
+        Value::Bool(_) | Value::Number(_) | Value::Promise(_) => Ok(Vec::new()),
         _ => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
     }
+}
+
+fn object_enumerate(target: Value, entries: bool) -> JsResult<Value> {
+    let target = object_receiver(target)?;
+    let mut result = Vec::new();
+    for key in collect_own_property_keys(&target, true)? {
+        if own_property(&target, &key.primitive_text()?)?.is_some_and(|property| property.enumerable) {
+            let value = get(&target, &key)?;
+            result.push(if entries { Value::array(vec![key, value]) } else { value });
+        }
+    }
+    Ok(Value::array(result))
+}
+
+fn object_assign(args: &[Value]) -> JsResult<Value> {
+    let target = object_receiver(argument(args, 0))?;
+    for source in args.iter().skip(1) {
+        if matches!(source, Value::Null | Value::Undefined) {
+            continue;
+        }
+        let source = object_receiver(source.clone())?;
+        for key in collect_own_property_keys(&source, true)? {
+            if own_property(&source, &key.primitive_text()?)?.is_some_and(|property| property.enumerable) {
+                let value = get(&source, &key)?;
+                set_property(&target, &key, value, true)?;
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn define_properties(target: Value, descriptors: Value) -> JsResult<Value> {
+    if !target.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "property target must be an object")));
+    }
+    let descriptors = object_receiver(descriptors)?;
+    let mut updates = Vec::new();
+    for key in collect_own_property_keys(&descriptors, true)? {
+        let Value::Text(name) = key else { unreachable!() };
+        if own_property(&descriptors, &name)?.is_some_and(|property| property.enumerable) {
+            let update = PropertyUpdate::read(get(&descriptors, &Value::Text(name.clone()))?)?;
+            updates.push((name, update));
+        }
+    }
+    for (key, update) in updates {
+        apply_property_update(&target, key, update)?;
+    }
+    Ok(target)
+}
+
+fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
+    let target = object_receiver(target)?;
+    let result = Value::object();
+    let Value::Object(storage) = &result else { unreachable!() };
+    for key in collect_own_property_keys(&target, true)? {
+        let Value::Text(name) = key else { unreachable!() };
+        if let Some(property) = own_property(&target, &name)? {
+            storage.borrow_mut().insert(name, property.into_object());
+        }
+    }
+    Ok(result)
 }
 
 #[inline]

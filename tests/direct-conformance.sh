@@ -61,6 +61,7 @@ for mode in specialized general; do
     compare control-flow "$mode"
     compare properties "$mode"
     compare property-descriptors "$mode"
+    compare object-enumeration "$mode"
     compare json-parse "$mode"
     compare accessors "$mode"
     compare loose-equality "$mode"
