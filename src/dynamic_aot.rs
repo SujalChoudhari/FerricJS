@@ -3417,9 +3417,10 @@ impl<'a> Compiler<'a> {
             Expression::ObjectLiteral(object) => {
                 let mut code = String::from("{ let object = Value::object();");
                 for property in object.properties() {
-                    let (name, value) = match property {
+                    let (name, value, prototype_setter) = match property {
                         PropertyDefinition::Property(name, value) => {
-                            (name, self.expression(value, locals)?)
+                            (name, self.expression(value, locals)?,
+                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")))
                         }
                         PropertyDefinition::MethodDefinition(method)
                             if self.shared_bindings && matches!(
@@ -3433,7 +3434,7 @@ impl<'a> Compiler<'a> {
                                 method.kind() == MethodDefinitionKind::Async,
                                 FunctionKind::Method,
                             )?;
-                            (method.name(), value)
+                            (method.name(), value, false)
                         }
                         _ => return Err(at(expr, "object literal requires data properties or ordinary methods")),
                     };
@@ -3441,7 +3442,7 @@ impl<'a> Compiler<'a> {
                         PropertyName::Literal(name) => self.text(name.sym()),
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
-                    write!(code, "runtime::set(&object, &({key}), {value})?;").unwrap();
+                    write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, {prototype_setter})?;").unwrap();
                 }
                 code.push_str("object }");
                 code

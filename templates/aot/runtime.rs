@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     fmt,
     hash::{BuildHasher, Hash, Hasher},
     io::{self, Read},
@@ -199,13 +199,24 @@ impl BuildHasher for FxBuildHasher {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PropertyAttributes {
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl Default for PropertyAttributes {
+    fn default() -> Self {
+        Self { writable: true, enumerable: true, configurable: true }
+    }
+}
+
 #[derive(Default)]
 pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
-    non_enumerable: HashSet<JsText, FxBuildHasher>,
-    constant_properties: Option<Box<HashSet<JsText, FxBuildHasher>>>,
-    read_only_properties: Option<Box<HashSet<JsText, FxBuildHasher>>>,
+    attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
@@ -299,8 +310,9 @@ thread_local! {
             ("POSITIVE_INFINITY", f64::INFINITY),
         ] {
             let key = JsText::Owned(Rc::new(name.encode_utf16().collect()));
-            properties.constant_properties.get_or_insert_with(Default::default).insert(key.clone());
-            properties.insert_hidden(key, Value::Number(number));
+            properties.define_data(key, Value::Number(number), PropertyAttributes {
+                writable: false, enumerable: false, configurable: false,
+            });
         }
         let predicates: [(&str, fn(f64) -> bool); 4] = [
             ("isFinite", f64::is_finite),
@@ -362,8 +374,9 @@ thread_local! {
                 ("Infinity", Value::Number(f64::INFINITY)),
             ] {
                 let key = JsText::Owned(Rc::new(name.encode_utf16().collect()));
-                storage.constant_properties.get_or_insert_with(Default::default).insert(key.clone());
-                storage.insert_hidden(key, value);
+                storage.define_data(key, value, PropertyAttributes {
+                    writable: false, enumerable: false, configurable: false,
+                });
             }
         }
         global
@@ -387,37 +400,50 @@ impl ObjectStorage {
         }
     }
 
-    fn insert_hidden(&mut self, key: JsText, value: Value) {
-        self.non_enumerable.insert(key.clone());
+    fn attributes(&self, key: &[u16]) -> PropertyAttributes {
+        self.attributes.as_ref().and_then(|attributes| attributes.get(key)).copied().unwrap_or_default()
+    }
+
+    fn set_attributes(&mut self, key: JsText, attributes: PropertyAttributes) {
+        if attributes == PropertyAttributes::default() {
+            if let Some(existing) = &mut self.attributes {
+                existing.remove(key.as_ref());
+            }
+        } else {
+            self.attributes.get_or_insert_with(Default::default).insert(key, attributes);
+        }
+    }
+
+    fn define_data(&mut self, key: JsText, value: Value, attributes: PropertyAttributes) {
+        self.set_attributes(key.clone(), attributes);
         self.insert(key, value);
     }
 
+    fn insert_hidden(&mut self, key: JsText, value: Value) {
+        self.define_data(key, value, PropertyAttributes { enumerable: false, ..PropertyAttributes::default() });
+    }
+
     fn insert_read_only(&mut self, key: JsText, value: Value) {
-        self.read_only_properties.get_or_insert_with(Default::default).insert(key.clone());
-        self.insert_hidden(key, value);
+        self.define_data(key, value, PropertyAttributes {
+            writable: false, enumerable: false, configurable: true,
+        });
     }
 
     fn is_read_only(&self, key: &[u16]) -> bool {
-        self.is_constant(key)
-            || self.read_only_properties.as_ref().is_some_and(|properties| properties.contains(key))
+        !self.attributes(key).writable
     }
 
     fn delete(&mut self, key: &[u16]) -> bool {
-        if self.global_bindings.contains_key(key) || self.is_constant(key) || self.boxed_string_key(key) {
+        if self.global_bindings.contains_key(key) || !self.attributes(key).configurable || self.boxed_string_key(key) {
             return false;
         }
         if self.values.remove(key).is_some() {
-            self.non_enumerable.remove(key);
-            if let Some(properties) = &mut self.read_only_properties {
-                properties.remove(key);
+            if let Some(attributes) = &mut self.attributes {
+                attributes.remove(key);
             }
             self.insertion_order.retain(|name| name.as_ref() != key);
         }
         true
-    }
-
-    fn is_constant(&self, key: &[u16]) -> bool {
-        self.constant_properties.as_ref().is_some_and(|constants| constants.contains(key))
     }
 
     fn boxed_string_key(&self, key: &[u16]) -> bool {
@@ -431,7 +457,7 @@ impl ObjectStorage {
         let mut indices = Vec::new();
         let mut names = Vec::new();
         for key in &self.insertion_order {
-            if !include_hidden && self.non_enumerable.contains(key) {
+            if !include_hidden && !self.attributes(key).enumerable {
                 continue;
             }
             if let Some(index) = index(key) {
@@ -1752,8 +1778,9 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 7] = [
+    let methods: [(&str, u8, ObjectMethod); 8] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
+        ("defineProperty", 3, |args| define_property(argument(args, 0), argument(args, 1), argument(args, 2))),
         ("getOwnPropertyDescriptor", 2, |args| get_own_property_descriptor(argument(args, 0), argument(args, 1))),
         ("getOwnPropertyNames", 1, |args| own_property_keys(argument(args, 0), true)),
         ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
@@ -1930,8 +1957,8 @@ fn stored_data_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option
         return Ok(Some(DataProperty::new(
             value,
             !storage.is_read_only(key),
-            !storage.non_enumerable.contains(key),
-            binding.is_none() && !storage.is_constant(key),
+            storage.attributes(key).enumerable,
+            binding.is_none() && storage.attributes(key).configurable,
         )));
     }
     if let Some(Value::Text(text)) = &storage.boxed_primitive {
@@ -1958,7 +1985,7 @@ fn own_data_property(target: &Value, key: &[u16]) -> JsResult<Option<DataPropert
             }
             let mut property = stored_data_property(&function.properties.borrow(), key)?;
             if prototype && let Some(descriptor) = &mut property {
-                descriptor.writable = !function.fixed_prototype;
+                descriptor.writable &= !function.fixed_prototype;
                 descriptor.configurable = false;
             }
             Ok(property)
@@ -1990,6 +2017,106 @@ fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
     }
     let key = to_string(key)?.primitive_text()?;
     Ok(own_data_property(&target, &key)?.map_or(Value::Undefined, DataProperty::into_object))
+}
+
+#[derive(Default)]
+struct DataPropertyUpdate {
+    value: Option<Value>,
+    writable: Option<bool>,
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+}
+
+impl DataPropertyUpdate {
+    fn read(descriptor: Value) -> JsResult<Self> {
+        if !descriptor.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "property descriptor must be an object")));
+        }
+        let field = |name: &str| -> JsResult<Option<Value>> {
+            let key = Value::text_vec(name.encode_utf16().collect());
+            if has_property(key.clone(), descriptor.clone())?.truthy() {
+                Ok(Some(get(&descriptor, &key)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let enumerable = field("enumerable")?.map(|value| value.truthy());
+        let configurable = field("configurable")?.map(|value| value.truthy());
+        let value = field("value")?;
+        let writable = field("writable")?.map(|value| value.truthy());
+        let getter = field("get")?;
+        if getter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined | Value::Function(_))) {
+            return Err(JsError::Thrown(Value::error("TypeError", "invalid property getter")));
+        }
+        let setter = field("set")?;
+        if setter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined | Value::Function(_))) {
+            return Err(JsError::Thrown(Value::error("TypeError", "invalid property setter")));
+        }
+        if getter.is_some() || setter.is_some() {
+            if value.is_some() || writable.is_some() {
+                return Err(JsError::Thrown(Value::error("TypeError", "invalid property descriptor")));
+            }
+            return Err("accessor descriptors are outside the native subset".into());
+        }
+        Ok(Self { value, writable, enumerable, configurable })
+    }
+
+    fn complete(self, current: Option<&DataProperty>) -> DataProperty {
+        let value = self.value.unwrap_or_else(|| current.map_or(Value::Undefined, |property| property.value.clone()));
+        DataProperty::new(
+            value,
+            self.writable.unwrap_or_else(|| current.is_some_and(|property| property.writable)),
+            self.enumerable.unwrap_or_else(|| current.is_some_and(|property| property.enumerable)),
+            self.configurable.unwrap_or_else(|| current.is_some_and(|property| property.configurable)),
+        )
+    }
+}
+
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) =>
+            left.to_bits() == right.to_bits() || left.is_nan() && right.is_nan(),
+        _ => left.equals(right),
+    }
+}
+
+fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Value> {
+    if !target.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "property target must be an object")));
+    }
+    let key = property_key(key)?;
+    let update = DataPropertyUpdate::read(descriptor)?;
+    let current = own_data_property(&target, &key)?;
+    let next = update.complete(current.as_ref());
+    if let Some(current) = current
+        && !current.configurable
+        && (next.configurable || next.enumerable != current.enumerable
+            || !current.writable && (next.writable || !same_value(&current.value, &next.value)))
+    {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine a non-configurable property")));
+    }
+    let attributes = PropertyAttributes {
+        writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
+    };
+    match &target {
+        Value::Object(object) | Value::Error(object) => {
+            let mut storage = object.borrow_mut();
+            if !storage.boxed_string_key(&key) {
+                if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
+                    if storage.attributes(&key).writable {
+                        binding.set(next.value.clone(), true)?;
+                    }
+                }
+                storage.define_data(key, next.value, attributes);
+            }
+        }
+        Value::Function(function) => {
+            function.ensure_prototype();
+            function.properties.borrow_mut().define_data(key, next.value, attributes);
+        }
+        _ => return Err("defining properties on this object is outside the native subset".into()),
+    }
+    Ok(target)
 }
 
 fn inherited_read_only(mut prototype: Value, key: &[u16]) -> JsResult<bool> {
@@ -2068,6 +2195,22 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
     set_property(target, key, value, false)
 }
 
+pub fn property_key(key: Value) -> JsResult<JsText> {
+    if key.is_object() { to_string(key)?.key_rc() } else { key.key_rc() }
+}
+
+pub fn define_literal_property(target: &Value, key: JsText, value: Value, prototype_setter: bool) -> JsResult<()> {
+    if prototype_setter && key.iter().copied().eq("__proto__".encode_utf16()) {
+        if value.is_object() || matches!(value, Value::Null) {
+            set_prototype_of(target.clone(), value)?;
+        }
+        return Ok(());
+    }
+    let Value::Object(object) = target else { unreachable!("object literal target") };
+    object.borrow_mut().insert(key, value);
+    Ok(())
+}
+
 pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> JsResult<Value> {
     match target {
         Value::Namespace(_) => return Err(JsError::Thrown(Value::error(
@@ -2108,20 +2251,27 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
             }
             drop(properties);
             let mut properties = function.properties.borrow_mut();
-            if function.constructable && key.as_ref() == PROTOTYPE_KEY {
-                properties.insert_hidden(key, value.clone());
-            } else {
-                properties.insert(key, value.clone());
-            }
+            properties.insert(key, value.clone());
         }
         Value::Object(values) | Value::Error(values) => {
             let key = key.clone().key_rc()?;
             if key.iter().copied().eq("__proto__".encode_utf16()) {
                 return Err("prototype mutation is outside the native subset".into());
             }
+            let existing = values.borrow();
+            let inherited = if existing.get(&key).is_none() && !existing.boxed_string_key(&key) {
+                existing.prototype.clone()
+            } else {
+                None
+            };
+            drop(existing);
+            let inherited_read_only = match inherited {
+                Some(prototype) => inherited_read_only(prototype, &key)?,
+                None => false,
+            };
             let mut storage = values.borrow_mut();
             let boxed_string_property = storage.boxed_string_key(key.as_ref());
-            if boxed_string_property || storage.is_constant(key.as_ref()) {
+            if boxed_string_property || storage.is_read_only(key.as_ref()) || inherited_read_only {
                 return if strict {
                     let message = if boxed_string_property {
                         "string index or length is read-only"

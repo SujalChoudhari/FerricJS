@@ -212,3 +212,14 @@ metadata deletion. It passed in both specialized and general native modes.
 The first 30-variant Test262 selection for descriptor reflection passed 16
 variants. The remaining 14 exercised `Object.defineProperty` or
 `JSON.parse`, which are still missing.
+
+## Data property definition
+
+Ordinary data descriptors passed all 12 variants in the focused
+`built-ins/Object/defineProperty/15.2.3.6-4-[245789].js` selection. The
+broader definition and reflection selection passed 18 of 36, with
+accessor descriptors and extensibility support still missing. Fixtures
+matched Node in both native modes and FerricVM for the cases they exercise.
+They cover descriptor defaults, redefinition, signed zero and NaN,
+inherited read-only properties, literal initialization, and computed-key
+evaluation order in native code.

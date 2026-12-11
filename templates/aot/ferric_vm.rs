@@ -75,6 +75,7 @@ pub enum Op {
     GetProp(u16),
     GetElem,
     SetProp(u16),
+    DefineLiteralProp(u16),
     SetElem,
     DeleteElem,
     Call(u16),
@@ -432,6 +433,11 @@ impl VmFrame {
                     let key = Value::text(&names[idx as usize]);
                     let res = runtime::set_property(&obj, &key, val, bc.strict)?;
                     self.stack.push(res);
+                }
+                Op::DefineLiteralProp(idx) => {
+                    let value = self.pop();
+                    let object = self.pop();
+                    runtime::define_literal_property(&object, runtime::property_key(Value::text(&names[idx as usize]))?, value, true)?;
                 }
                 Op::SetElem => {
                     let val = self.pop();
@@ -985,6 +991,12 @@ fn exec_sync_fast(
                 let val = std::mem::replace(&mut stack[sp], Value::Undefined);
                 let key = Value::text(&names[idx as usize]);
                 stack[sp - 1] = runtime::set_property(&stack[sp - 1], &key, val, bc.strict)?;
+            }
+            Op::DefineLiteralProp(idx) => {
+                sp -= 2;
+                let object = std::mem::replace(&mut stack[sp], Value::Undefined);
+                let value = std::mem::replace(&mut stack[sp + 1], Value::Undefined);
+                runtime::define_literal_property(&object, runtime::property_key(Value::text(&names[idx as usize]))?, value, true)?;
             }
             Op::SetElem => {
                 sp -= 2;
@@ -2087,8 +2099,7 @@ mod compiler {
                         let name_idx = self.intern_name(&name);
                         self.ops.push(Op::Dup);
                         self.compile_expr(val)?;
-                        self.ops.push(Op::SetProp(name_idx));
-                        self.ops.push(Op::Pop);
+                        self.ops.push(Op::DefineLiteralProp(name_idx));
                     }
                 }
                 Expression::PropertyAccess(PropertyAccess::Simple(prop)) => {
