@@ -27,6 +27,8 @@ pub mod regexp;
 pub mod date;
 #[path = "generator.rs"]
 pub mod generator;
+#[path = "extras.rs"]
+pub mod extras;
 
 pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
 pub type TypedArrayHandle = Rc<typed_array::TypedArrayData>;
@@ -1488,6 +1490,10 @@ pub fn global_this() -> Value {
                     ("RegExp", regexp::regexp_function()),
                     ("Date", date::date_function()),
                     ("Promise", promise::promise_function()),
+                    ("Atomics", extras::atomics_object()),
+                    ("Iterator", extras::iterator_function()),
+                    ("DisposableStack", extras::disposable_stack_function()),
+                    ("AsyncDisposableStack", extras::async_disposable_stack_function()),
                     ("AggregateError", date::aggregate_error_constructor()),
                     ("SuppressedError", date::suppressed_error_constructor()),
                     ("isNaN", Value::function(date::global_is_nan).with_builtin_signature("isNaN", 1)),

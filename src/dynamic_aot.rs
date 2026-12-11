@@ -647,9 +647,7 @@ impl<'a> Compiler<'a> {
         // gaps. Treating them as absent would give misleading negative passes.
         self.shared_bindings && !self.reserved(symbol) && self.error_name(symbol).is_none()
             && !matches!(self.name(symbol), Some(
-                "AsyncDisposableStack" | "Atomics" |
-                "DisposableStack" | "Intl" | "Iterator" |
-                "eval" | "globalThis" |
+                "Intl" | "eval" | "globalThis" |
                 "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" |
                 "escape" | "unescape" | "$262" | "$DONE" | "print"
             ))
@@ -3442,6 +3440,10 @@ impl<'a> Compiler<'a> {
                         Some("RegExp") => "runtime::regexp::regexp_function()".into(),
                         Some("Date") => "runtime::date::date_function()".into(),
                         Some("Promise") => "runtime::promise::promise_function()".into(),
+                        Some("Atomics") => "runtime::extras::atomics_object()".into(),
+                        Some("Iterator") => "runtime::extras::iterator_function()".into(),
+                        Some("DisposableStack") => "runtime::extras::disposable_stack_function()".into(),
+                        Some("AsyncDisposableStack") => "runtime::extras::async_disposable_stack_function()".into(),
                         Some("AggregateError") => "runtime::date::aggregate_error_constructor()".into(),
                         Some("SuppressedError") => "runtime::date::suppressed_error_constructor()".into(),
                         Some("isNaN") => "Value::function(runtime::date::global_is_nan)".into(),
@@ -3493,14 +3495,14 @@ impl<'a> Compiler<'a> {
             Expression::ArrowFunction(function) => {
                 self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Arrow)?
             }
-            Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Ordinary)?
+            Expression::FunctionExpression(function) => {
+                self.closure_named(function.name().map(|n| n.sym()), function.parameters(), function.body(), locals, false, false, FunctionKind::Ordinary)?
             }
             Expression::AsyncArrowFunction(function) => {
                 self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Arrow)?
             }
-            Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Ordinary)?
+            Expression::AsyncFunctionExpression(function) => {
+                self.closure_named(function.name().map(|n| n.sym()), function.parameters(), function.body(), locals, true, false, FunctionKind::Ordinary)?
             }
             Expression::GeneratorExpression(function)
                 if self.force_ferric_vm && !function.has_binding_identifier() =>
@@ -4466,7 +4468,7 @@ impl<'a> Compiler<'a> {
                             "runtime::monotonic_millis()".into()
                         } else if matches!(target_name, Some(
                             "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy"
-                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date"
+                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
                             | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
                             | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
                             | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
@@ -5151,6 +5153,29 @@ impl<'a> Compiler<'a> {
             uses_ferric_vm: std::cell::Cell::new(false),
             vm_needs_parser: std::cell::Cell::new(false),
         }
+    }
+
+    fn closure_named(
+        &self,
+        name: Option<Sym>,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        captures: &Locals,
+        asynchronous: bool,
+        generator: bool,
+        kind: FunctionKind,
+    ) -> Result<String> {
+        let Some(sym) = name else {
+            return self.closure_gen(parameters, body, captures, asynchronous, generator, kind);
+        };
+        let mut inner_captures = captures.clone();
+        inner_captures.insert(sym, false);
+        let fn_expr = self.closure_gen(parameters, body, &inner_captures, asynchronous, generator, kind)?;
+        let text = self.text(sym);
+        Ok(format!(
+            "{{ let v{id} = runtime::Binding::uninitialized(); let fn_val = ({fn_expr}).with_function_name({text}); v{id}.initialize(fn_val.clone()); fn_val }}",
+            id = sym.get()
+        ))
     }
 
     fn closure(
