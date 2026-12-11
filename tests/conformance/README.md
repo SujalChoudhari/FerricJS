@@ -29,6 +29,11 @@ To execute Script and Module cases with the pinned Test262 assertion harness,
 enable `--native-harness` and select a focused group. This adds a native
 build per supported variant, so a full enabled run takes substantially longer
 than the frontend inventory.
+Each generated project is built once in its own Cargo target directory. The
+runner defaults to `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0` to
+avoid generating data that would be discarded with that directory. Debug
+assertions remain enabled. The report records both settings and honors any
+values supplied in the environment.
 
 ```sh
 python3 tests/conformance/test262.py /tmp/ferricjs-test262 --native-harness \

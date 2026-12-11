@@ -191,6 +191,10 @@ def build_case(case, source_path, args, env):
         # Cargo publishes a fixed binary name. Isolate targets so parallel
         # tests cannot replace another build's artifact before shipment copies it.
         build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
+        # A variant's generated project is compiled once and then discarded.
+        # Keep debug assertions enabled while skipping debug and incremental data.
+        build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+        build_env.setdefault("CARGO_INCREMENTAL", "0")
         build = invoke(argv, cwd=cwd, timeout=args.build_timeout, env=build_env)
         syntax_error = diagnostic(build.stderr, entry, "Boa parse error")
         resolution_error = diagnostic(build.stderr, entry, "Boa module loading error")
@@ -404,7 +408,10 @@ def main():
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
               "edition": EDITION, "shipment_sha256": digest.hexdigest(),
-              "execution_path": DIRECT, "native_harness": args.native_harness, "summary": summary}
+              "execution_path": DIRECT, "native_harness": args.native_harness,
+              "cargo_dev_debug": env.get("CARGO_PROFILE_DEV_DEBUG", "0"),
+              "cargo_incremental": env.get("CARGO_INCREMENTAL", "0"),
+              "summary": summary}
     if args.require_complete_profile:
         report["completion_gate"] = dict(incomplete_profile(results))
     if args.json:

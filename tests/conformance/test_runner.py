@@ -60,6 +60,8 @@ class Test262RunnerTests(unittest.TestCase):
                 self.assertIn("--aot-only", argv)
                 self.assertEqual(argv[2].read_bytes(), original)
                 self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), argv[2].parent / "target")
+                self.assertEqual(options["env"]["CARGO_PROFILE_DEV_DEBUG"], "0")
+                self.assertEqual(options["env"]["CARGO_INCREMENTAL"], "0")
                 argv[4].touch()
                 return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
 
