@@ -4323,6 +4323,19 @@ impl<'a> Compiler<'a> {
                 let _ = names.visit_expression(initializer);
             }
         }
+        if self.allow_ferric_vm {
+            let mut eval = EvalOrDynamicFinder { eval: self.interner.get("eval") };
+            let uses_eval = body.visit_with(&mut eval).is_break()
+                || parameters.as_ref().iter().any(|parameter| {
+                    parameter.init().is_some_and(|init| init.visit_with(&mut eval).is_break())
+                });
+            if uses_eval {
+                // Runtime source can refer to any visible binding and to this
+                // even when the function's static source does not mention them.
+                names.bindings.extend(captures.keys().copied());
+                names.receiver = true;
+            }
+        }
         let captured = names.bindings.iter()
             .filter(|symbol| captures.contains_key(symbol))
             .map(|symbol| symbol.get())
@@ -4631,6 +4644,30 @@ impl<'a> VmPrecompiler<'a> {
                 }
             }
             Expression::Parenthesized(p) => self.compile_expr(p.expression())?,
+            Expression::Unary(unary) if unary.op() == UnaryOp::Delete => {
+                match unwrap_parens_expr(unary.target()) {
+                    Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
+                        self.compile_expr(property.target())?;
+                        match property.field() {
+                            PropertyAccessField::Const(name) => {
+                                let units = self.interner.resolve_expect(name.sym()).utf16();
+                                let slot = self.add_const(format!("ferric_vm::ConstVal::Text(vec!{units:?})"));
+                                self.ops.push(format!("ferric_vm::Op::LoadConst({slot})"));
+                            }
+                            PropertyAccessField::Expr(key) => self.compile_expr(key)?,
+                        }
+                        self.ops.push("ferric_vm::Op::DeleteElem".into());
+                    }
+                    Expression::Identifier(_) | Expression::Optional(_) | Expression::PropertyAccess(_) =>
+                        return Err("unsupported delete reference in precompiled FerricVM".into()),
+                    target => {
+                        self.compile_expr(target)?;
+                        self.ops.push("ferric_vm::Op::Pop".into());
+                        let slot = self.add_const("ferric_vm::ConstVal::Bool(true)".into());
+                        self.ops.push(format!("ferric_vm::Op::LoadConst({slot})"));
+                    }
+                }
+            }
             Expression::Binary(b) => {
                 self.compile_expr(b.lhs())?;
                 self.compile_expr(b.rhs())?;

@@ -76,6 +76,7 @@ pub enum Op {
     GetElem,
     SetProp(u16),
     SetElem,
+    DeleteElem,
     Call(u16),
     CallMethod(u16, u16),
     New(u16),
@@ -438,6 +439,11 @@ impl VmFrame {
                     let obj = self.pop();
                     let res = runtime::set_property(&obj, &key, val, bc.strict)?;
                     self.stack.push(res);
+                }
+                Op::DeleteElem => {
+                    let key = self.pop();
+                    let target = self.pop();
+                    self.stack.push(runtime::delete_property(target, key, bc.strict)?);
                 }
                 Op::Call(argc) => {
                     let start = self.stack.len().saturating_sub(argc as usize);
@@ -994,6 +1000,12 @@ fn exec_sync_fast(
                 let val = std::mem::replace(&mut stack[sp + 1], Value::Undefined);
                 let key = std::mem::replace(&mut stack[sp], Value::Undefined);
                 stack[sp - 1] = runtime::set_property(&stack[sp - 1], &key, val, bc.strict)?;
+            }
+            Op::DeleteElem => {
+                sp -= 1;
+                let key = std::mem::replace(&mut stack[sp], Value::Undefined);
+                let target = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
+                stack[sp - 1] = runtime::delete_property(target, key, bc.strict)?;
             }
             Op::Call(argc) => {
                 let start = sp - argc as usize;
@@ -2196,6 +2208,9 @@ mod compiler {
         }
 
         fn compile_unary(&mut self, u: &Unary) -> Result<(), String> {
+            if u.op() == UnaryOp::Delete {
+                return self.compile_delete(u.target());
+            }
             self.compile_expr(u.target())?;
             let op = match u.op() {
                 UnaryOp::Minus => Op::Neg,
@@ -2211,6 +2226,36 @@ mod compiler {
                 _ => return Err("unsupported unary op".into()),
             };
             self.ops.push(op);
+            Ok(())
+        }
+
+        fn compile_delete(&mut self, mut target: &Expression) -> Result<(), String> {
+            while let Expression::Parenthesized(parenthesized) = target {
+                target = parenthesized.expression();
+            }
+            match target {
+                Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
+                    self.compile_expr(property.target())?;
+                    match property.field() {
+                        PropertyAccessField::Const(name) => {
+                            let key = self.interner.resolve_expect(name.sym()).utf16().to_vec();
+                            let slot = self.add_const(ConstVal::Text(key));
+                            self.ops.push(Op::LoadConst(slot));
+                        }
+                        PropertyAccessField::Expr(key) => self.compile_expr(key)?,
+                    }
+                    self.ops.push(Op::DeleteElem);
+                    return Ok(());
+                }
+                Expression::Identifier(_) | Expression::Optional(_) | Expression::PropertyAccess(_) =>
+                    return Err("unsupported delete reference in FerricVM".into()),
+                _ => {
+                    self.compile_expr(target)?;
+                    self.ops.push(Op::Pop);
+                }
+            }
+            let slot = self.add_const(ConstVal::Bool(true));
+            self.ops.push(Op::LoadConst(slot));
             Ok(())
         }
 

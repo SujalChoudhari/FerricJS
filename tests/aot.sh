@@ -69,6 +69,13 @@ console.log((0, eval)("20 + 22"));
 const fn = new Function("a", "b", "return (a * 3 + b) % 1000000007;");
 console.log(fn(10, 5));
 console.log(fn.toString().includes("return (a * 3 + b)"));
+const target = {first: 1, second: 2};
+function remove(code) {
+    return eval(code);
+}
+console.log(remove("delete target.first"));
+console.log(remove("delete target['second']"));
+console.log(Object.keys(target).length);
 JS
 if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
     echo 'AOT-only build unexpectedly accepted eval/Function' >&2
@@ -89,6 +96,22 @@ fi
 "$shipment" build --vm "$scratch/runtime.js" -o "$scratch/vm-precompiled-bin" | grep -F 'direct Rust compilation + FerricVM'
 "$scratch/vm-precompiled-bin" > "$scratch/vm-precompiled.out"
 cmp "$scratch/direct.out" "$scratch/vm-precompiled.out"
+
+cat > "$scratch/vm-delete.js" <<'JS'
+const target = {first: 1, second: 2};
+const remove = function* (object, key) {
+    yield delete object.first;
+    return delete object[key];
+};
+const steps = remove(target, "second");
+console.log(steps.next().value);
+console.log(steps.next().value);
+console.log(Object.keys(target).length);
+JS
+"$shipment" build --vm "$scratch/vm-delete.js" -o "$scratch/vm-delete" | grep -F 'direct Rust compilation + FerricVM'
+PATH= "$scratch/vm-delete" > "$scratch/vm-delete.out"
+node "$scratch/vm-delete.js" > "$scratch/vm-delete.reference"
+cmp "$scratch/vm-delete.reference" "$scratch/vm-delete.out"
 
 # Post-build runtime import() with static import inside the loaded module + Async/GeneratorFunction
 mkdir -p "$scratch/modtest"
