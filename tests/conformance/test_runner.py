@@ -157,6 +157,9 @@ class Test262RunnerTests(unittest.TestCase):
         core = Case("language/test.js", "strict", (), (), False, None, None)
         deferred = Case("language/eval-code/test.js", "strict", (), (), False, None, None)
         self.assertEqual(incomplete_profile([Result(core, "passed"), Result(deferred, "skipped")]), {})
+        summary = summarize([Result(core, "skipped"), Result(deferred, "skipped")])
+        self.assertEqual(summary["aot_profile_variants"], 1)
+        self.assertEqual(summary["aot_pass_rate_percent"], 0)
         for status in ("skipped", "unsupported", "failed", "timeout", "infrastructure_error"):
             with self.subTest(status=status):
                 self.assertEqual(incomplete_profile([Result(core, status)]), {status: 1})

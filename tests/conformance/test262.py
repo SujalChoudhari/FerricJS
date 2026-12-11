@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,14 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 import yaml
 
 
 REVISION = "d13898713a32f2078d86b3248e03c3dd5bd8fbcd"
+EDITION = "ECMA-262 2026"
 TREES = ("language", "built-ins", "annexB", "intl402", "staging", "harness")
 COUNTS = ("passed", "unsupported", "failed", "skipped", "timeout", "infrastructure_error")
 DIRECT = "direct Rust compilation"
@@ -251,7 +254,9 @@ def summarize(results):
         result.case.path.split("/", 1)[0] in {"language", "built-ins"}
         for result in results
     )
-    in_profile = selected - totals["skipped"]
+    profile_results = [result for result in results if not outside_profile(result.case)]
+    in_profile = len(profile_results)
+    profile_passed = sum(result.status == "passed" for result in profile_results)
     return {
         "selected_variants": selected,
         "selected_files": len({result.case.path for result in results}),
@@ -270,7 +275,7 @@ def summarize(results):
         "core_selected_variants": core,
         "aot_profile_variants": in_profile,
         "core_pass_rate_percent": round(100 * totals["passed"] / core, 3) if core else None,
-        "aot_pass_rate_percent": round(100 * totals["passed"] / in_profile, 3) if in_profile else None,
+        "aot_pass_rate_percent": round(100 * profile_passed / in_profile, 3) if in_profile else None,
         "reasons": dict(sorted(reasons.items())),
         "by_feature": {key: dict(sorted(value.items())) for key, value in sorted(features.items())},
     }
@@ -354,11 +359,24 @@ def main():
         parser.error("no Test262 cases selected")
 
     env = dict(os.environ)
-    with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-        results = list(workers.map(lambda case: run_case(case, root, args, env), selected))
+    with tempfile.TemporaryDirectory(prefix="ferricjs-test262-compiler-") as snapshot:
+        compiler = Path(snapshot) / "shipment"
+        shutil.copy2(args.shipment, compiler)
+        digest = hashlib.sha256()
+        with compiler.open("rb") as executable:
+            for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+                digest.update(chunk)
+        args.shipment = compiler
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            results = []
+            for result in workers.map(lambda case: run_case(case, root, args, env), selected):
+                results.append(result)
+                if len(results) % 1000 == 0:
+                    print(f"Test262: {len(results)}/{len(selected)} variants", file=sys.stderr, flush=True)
 
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
+              "edition": EDITION, "shipment_sha256": digest.hexdigest(),
               "execution_path": DIRECT, "native_harness": args.native_harness, "summary": summary}
     if args.require_complete_profile:
         report["completion_gate"] = dict(incomplete_profile(results))

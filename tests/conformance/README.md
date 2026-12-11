@@ -16,6 +16,9 @@ git -C /tmp/ferricjs-test262 checkout --detach FETCH_HEAD
 Run the complete inventory and write the detailed report. This can take several
 minutes and produce a report of tens of megabytes. The runner validates the
 revision and refuses modified tests and harness files.
+It snapshots the compiler before running any variants and records its SHA-256
+and the target ECMAScript edition in the JSON report. An in-profile skip stays
+in the AOT pass-rate denominator and fails the completion gate.
 
 ```sh
 /tmp/ferricjs-conformance-venv/bin/python tests/conformance/test262.py \
