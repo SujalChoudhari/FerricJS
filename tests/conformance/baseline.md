@@ -233,3 +233,13 @@ variants. The remaining variants exercise accessor descriptors, reflection
 helpers, or unsupported built-ins. The differential fixture passed in
 specialized and general native modes for ordinary objects and functions.
 Array and Promise integrity transitions remain unsupported.
+
+## Ordinary accessor properties
+
+The combined definition, reflection, and freezing selection passed 36 of
+38 variants. The remaining two use unsupported loose equality. The 16
+previously failing accessor variants passed on a focused rerun. The
+differential fixtures cover receiver identity, getter exceptions,
+non-configurable redefinition, inherited accessors on non-extensible
+objects, array holes, and the legacy prototype accessor. A FerricVM
+fixture also passed using native callbacks from evaluated code.

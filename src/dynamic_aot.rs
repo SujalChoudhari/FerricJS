@@ -3142,13 +3142,13 @@ impl<'a> Compiler<'a> {
                     if rhs_fact.is_number() {
                         let rhs = self.number_expression(assign.rhs(), locals)?;
                         return Ok(Some(format!(
-                            "({receiver}).set_nested_number({row}, {col}, {rhs})?;"
+                            "({receiver}).set_nested_number({row}, {col}, {rhs}, {})?;", self.strict
                         )));
                     }
                     if rhs_fact.is_numeric_or_undef() {
                         let rhs = self.number_opt_expression(assign.rhs(), locals)?;
                         return Ok(Some(format!(
-                            "({receiver}).set_nested_number_opt({row}, {col}, {rhs})?;"
+                            "({receiver}).set_nested_number_opt({row}, {col}, {rhs}, {})?;", self.strict
                         )));
                     }
                 }
@@ -3236,11 +3236,11 @@ impl<'a> Compiler<'a> {
                     let receiver = self.array_ref_expression(prop.target(), locals)?;
                     if rhs_fact.is_number() {
                         let rhs = self.number_expression(assign.rhs(), locals)?;
-                        return Ok(Some(format!("({receiver}).set_number({idx}, {rhs})?;")));
+                        return Ok(Some(format!("({receiver}).set_number({idx}, {rhs}, {})?;", self.strict)));
                     }
                     if rhs_fact.is_numeric_or_undef() {
                         let rhs = self.number_opt_expression(assign.rhs(), locals)?;
-                        return Ok(Some(format!("({receiver}).set_number_opt({idx}, {rhs})?;")));
+                        return Ok(Some(format!("({receiver}).set_number_opt({idx}, {rhs}, {})?;", self.strict)));
                     }
                 }
             }
@@ -3417,14 +3417,15 @@ impl<'a> Compiler<'a> {
             Expression::ObjectLiteral(object) => {
                 let mut code = String::from("{ let object = Value::object();");
                 for property in object.properties() {
-                    let (name, value, prototype_setter) = match property {
+                    let (name, value, prototype_setter, accessor) = match property {
                         PropertyDefinition::Property(name, value) => {
                             (name, self.expression(value, locals)?,
-                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")))
+                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")), None)
                         }
                         PropertyDefinition::MethodDefinition(method)
                             if self.shared_bindings && matches!(
                                 method.kind(), MethodDefinitionKind::Ordinary | MethodDefinitionKind::Async
+                                    | MethodDefinitionKind::Get | MethodDefinitionKind::Set
                             ) =>
                         {
                             let value = self.closure(
@@ -3434,7 +3435,12 @@ impl<'a> Compiler<'a> {
                                 method.kind() == MethodDefinitionKind::Async,
                                 FunctionKind::Method,
                             )?;
-                            (method.name(), value, false)
+                            let accessor = match method.kind() {
+                                MethodDefinitionKind::Get => Some(true),
+                                MethodDefinitionKind::Set => Some(false),
+                                _ => None,
+                            };
+                            (method.name(), value, false, accessor)
                         }
                         _ => return Err(at(expr, "object literal requires data properties or ordinary methods")),
                     };
@@ -3442,7 +3448,11 @@ impl<'a> Compiler<'a> {
                         PropertyName::Literal(name) => self.text(name.sym()),
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
-                    write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, {prototype_setter})?;").unwrap();
+                    if let Some(getter) = accessor {
+                        write!(code, "runtime::define_literal_accessor(&object, runtime::property_key({key})?, {value}, {getter});").unwrap();
+                    } else {
+                        write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, {prototype_setter})?;").unwrap();
+                    }
                 }
                 code.push_str("object }");
                 code
@@ -3493,7 +3503,7 @@ impl<'a> Compiler<'a> {
                         });
                     }
                     let receiver = self.array_ref_expression(prop.target(), locals)?;
-                    return Ok(format!("({receiver}).get_numeric_int({idx})"));
+                    return Ok(format!("({receiver}).get_numeric_int({idx})?"));
                 }
                 if let Some((receiver, index)) = self.numeric_array_access(property, locals)? {
                     if let PropertyAccess::Simple(prop) = property
@@ -3516,7 +3526,7 @@ impl<'a> Compiler<'a> {
                             ),
                         });
                     }
-                    return Ok(format!("({receiver}).get_numeric({index})"));
+                    return Ok(format!("({receiver}).get_numeric({index})?"));
                 }
                 if let PropertyAccess::Simple(property) = property
                     && self.facts.expression(property.target()).is_array()
@@ -3615,7 +3625,7 @@ impl<'a> Compiler<'a> {
                             if let Some((receiver, index)) =
                                 self.numeric_array_access(property, locals)?
                             {
-                                return Ok(format!("({receiver}).set_numeric({index}, {value})?"));
+                                return Ok(format!("({receiver}).set_numeric({index}, {value}, {})?", self.strict));
                             }
                             let (target, key) = self.property_ref(property, locals)?;
                             format!("runtime::set_property({target}, {key}, {value}, {})?", self.strict)
@@ -3772,7 +3782,7 @@ impl<'a> Compiler<'a> {
                                         .ok_or_else(unsupported)?;
                                 let receiver = self.array_ref_expression(prop.target(), locals)?;
                                 return Ok(format!(
-                                    "{{ let _idx = {idx}; let _cur = ({receiver}).get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(({receiver}).set_number(_idx, _nv)?) }}"
+                                    "{{ let _idx = {idx}; let _cur = ({receiver}).get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(({receiver}).set_number(_idx, _nv, {})?) }}", self.strict
                                 ));
                             }
                             let (target, key) = self.property(property, locals)?;

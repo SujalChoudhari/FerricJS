@@ -60,6 +60,7 @@ for mode in specialized general; do
     compare control-flow "$mode"
     compare properties "$mode"
     compare property-descriptors "$mode"
+    compare accessors "$mode"
     compare object-constructor "$mode"
     compare object-integrity "$mode"
     compare array-properties "$mode"

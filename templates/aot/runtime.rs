@@ -71,8 +71,8 @@ pub fn report_test_error(error: &JsError) {
     } else {
         eprintln!("FerricJS:UncaughtConstructor:null");
     }
-    if let JsError::Thrown(Value::Object(object)) = error
-        && let Some(Value::Text(message)) = object_lookup(object, &[109, 101, 115, 115, 97, 103, 101])
+    if let JsError::Thrown(value @ Value::Object(_)) = error
+        && let Ok(Some(OwnProperty { value: Value::Text(message), .. })) = lookup_property(value, MESSAGE_KEY)
     {
         eprintln!("{}", String::from_utf16_lossy(&message));
     } else {
@@ -217,6 +217,7 @@ pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
+    accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
@@ -246,8 +247,27 @@ thread_local! {
         storage.insert_hidden(JsText::Owned(Rc::new("propertyIsEnumerable".encode_utf16().collect())),
             Value::compiled_function(false, |receiver, _, args| {
                 let key = to_string(argument(args, 0))?.primitive_text()?;
-                Ok(Value::Bool(own_data_property(&receiver, &key)?.is_some_and(|property| property.enumerable)))
+                Ok(Value::Bool(own_property(&receiver, &key)?.is_some_and(|property| property.enumerable)))
             }).with_builtin_signature("propertyIsEnumerable", 1));
+        storage.define_accessor(
+            JsText::Owned(Rc::new("__proto__".encode_utf16().collect())),
+            Accessor {
+                getter: Value::compiled_function(false, |receiver, _, _| {
+                    get_prototype_of(receiver)
+                }).with_builtin_signature("get __proto__", 0),
+                setter: Value::compiled_function(false, |receiver, _, args| {
+                    if matches!(receiver, Value::Null | Value::Undefined) {
+                        return Err(JsError::Thrown(Value::error("TypeError", "invalid prototype receiver")));
+                    }
+                    let prototype = argument(args, 0);
+                    if receiver.is_object() && (prototype.is_object() || matches!(prototype, Value::Null)) {
+                        set_prototype_of(receiver, prototype)?;
+                    }
+                    Ok(Value::Undefined)
+                }).with_builtin_signature("set __proto__", 1),
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
         storage.insert_hidden(
             JsText::Static(&[118, 97, 108, 117, 101, 79, 102]),
             Value::compiled_function(false, |receiver, _, _| object_receiver(receiver))
@@ -416,8 +436,21 @@ impl ObjectStorage {
     }
 
     fn define_data(&mut self, key: JsText, value: Value, attributes: PropertyAttributes) {
+        if let Some(accessors) = &mut self.accessors {
+            accessors.remove(key.as_ref());
+        }
         self.set_attributes(key.clone(), attributes);
         self.insert(key, value);
+    }
+
+    fn define_accessor(&mut self, key: JsText, accessor: Accessor, attributes: PropertyAttributes) {
+        self.accessors.get_or_insert_with(Default::default).insert(key.clone(), accessor);
+        self.set_attributes(key.clone(), attributes);
+        self.insert(key, Value::Undefined);
+    }
+
+    fn accessor(&self, key: &[u16]) -> Option<&Accessor> {
+        self.accessors.as_ref()?.get(key)
     }
 
     fn insert_hidden(&mut self, key: JsText, value: Value) {
@@ -439,6 +472,9 @@ impl ObjectStorage {
             return false;
         }
         if self.values.remove(key).is_some() {
+            if let Some(accessors) = &mut self.accessors {
+                accessors.remove(key);
+            }
             if let Some(attributes) = &mut self.attributes {
                 attributes.remove(key);
             }
@@ -1072,10 +1108,6 @@ impl ArrayHandle {
         Ok(())
     }
 
-    fn named_or_inherited(&self, key: &[u16]) -> Option<Value> {
-        self.named(key).or_else(|| ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, key)))
-    }
-
     fn named_method(&self, name: &str) -> Option<Value> {
         let named = self.0.named.borrow();
         let named = named.as_ref()?;
@@ -1103,108 +1135,48 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_number_int(&self, index: i64) -> JsResult<Option<f64>> {
-        Self::number_element(self.get_numeric_int(index))
+        Self::number_element(self.get_numeric_int(index)?)
     }
 
     #[inline(always)]
-    pub fn set_number_int(&self, index: i64, value: f64) -> JsResult<f64> {
-        if index < 0 || index >= i64::from(u32::MAX) {
-            return self.set_number(index as f64, value);
-        }
-        let idx = index as usize;
-        let mut storage = self.0.elements.borrow_mut();
-        if let ArrayStorage::Packed(values) = &mut *storage
-            && idx <= values.len()
-        {
-            if idx == values.len() {
-                values.push(value);
-            } else {
-                values[idx] = value;
-            }
-            return Ok(value);
-        }
-        let values = storage.generalize();
-        if idx >= values.len() {
-            let additional = idx + 1 - values.len();
-            values
-                .try_reserve(additional)
-                .map_err(|error| error.to_string())?;
-            values.resize(idx + 1, Value::Hole);
-        }
-        values[idx] = Value::Number(value);
+    pub fn set_number_int(&self, index: i64, value: f64, strict: bool) -> JsResult<f64> {
+        self.set_numeric(index as f64, Value::Number(value), strict)?;
         Ok(value)
     }
 
     #[inline]
     pub fn get_nested_number_int(&self, row: i64, col: i64) -> JsResult<Option<f64>> {
-        if row < 0 {
-            return Err("cannot read properties of undefined".into());
-        }
-        let storage = self.0.elements.borrow();
-        let ArrayStorage::General(rows) = &*storage else {
-            return Err("cannot read properties of undefined".into());
-        };
-        let Some(Value::Array(inner)) = rows.get(row as usize) else {
+        let Value::Array(inner) = self.get_numeric_int(row)? else {
             return Err("cannot read properties of undefined".into());
         };
         inner.get_number_int(col)
     }
 
     #[inline]
-    pub fn set_nested_number_int(&self, row: i64, col: i64, value: f64) -> JsResult<f64> {
-        if row < 0 {
-            return Err("cannot set properties of undefined".into());
-        }
-        let storage = self.0.elements.borrow();
-        let ArrayStorage::General(rows) = &*storage else {
+    pub fn set_nested_number_int(&self, row: i64, col: i64, value: f64, strict: bool) -> JsResult<f64> {
+        let Value::Array(inner) = self.get_numeric_int(row)? else {
             return Err("cannot set properties of undefined".into());
         };
-        let Some(Value::Array(inner)) = rows.get(row as usize) else {
-            return Err("cannot set properties of undefined".into());
-        };
-        inner.set_number_int(col, value)
+        inner.set_number_int(col, value, strict)
     }
 
     #[inline(always)]
     pub fn get_number(&self, key: f64) -> JsResult<Option<f64>> {
-        Self::number_element(self.get_numeric(key))
+        Self::number_element(self.get_numeric(key)?)
     }
 
     #[inline(always)]
-    pub fn set_number(&self, key: f64, value: f64) -> JsResult<f64> {
-        let Some(index) = numeric_index(key) else {
-            self.set_numeric(key, Value::Number(value))?;
-            return Ok(value);
-        };
-        let mut storage = self.0.elements.borrow_mut();
-        if let ArrayStorage::Packed(values) = &mut *storage
-            && index <= values.len()
-        {
-            if index == values.len() {
-                values.push(value);
-            } else {
-                values[index] = value;
-            }
-            return Ok(value);
-        }
-        let values = storage.generalize();
-        if index >= values.len() {
-            let additional = index + 1 - values.len();
-            values
-                .try_reserve(additional)
-                .map_err(|error| error.to_string())?;
-            values.resize(index + 1, Value::Hole);
-        }
-        values[index] = Value::Number(value);
+    pub fn set_number(&self, key: f64, value: f64, strict: bool) -> JsResult<f64> {
+        self.set_numeric(key, Value::Number(value), strict)?;
         Ok(value)
     }
 
     #[inline]
-    pub fn set_number_opt(&self, key: f64, value: Option<f64>) -> JsResult<Option<f64>> {
+    pub fn set_number_opt(&self, key: f64, value: Option<f64>, strict: bool) -> JsResult<Option<f64>> {
         match value {
-            Some(number) => self.set_number(key, number).map(Some),
+            Some(number) => self.set_number(key, number, strict).map(Some),
             None => {
-                self.set_numeric(key, Value::Undefined)?;
+                self.set_numeric(key, Value::Undefined, strict)?;
                 Ok(None)
             }
         }
@@ -1212,32 +1184,18 @@ impl ArrayHandle {
 
     #[inline]
     pub fn get_nested_number(&self, row: f64, col: f64) -> JsResult<Option<f64>> {
-        let Some(r) = numeric_index(row) else {
-            return Err("cannot read properties of undefined".into());
-        };
-        let storage = self.0.elements.borrow();
-        let ArrayStorage::General(rows) = &*storage else {
-            return Err("cannot read properties of undefined".into());
-        };
-        let Some(Value::Array(inner)) = rows.get(r) else {
+        let Value::Array(inner) = self.get_numeric(row)? else {
             return Err("cannot read properties of undefined".into());
         };
         inner.get_number(col)
     }
 
     #[inline]
-    pub fn set_nested_number(&self, row: f64, col: f64, value: f64) -> JsResult<f64> {
-        let Some(r) = numeric_index(row) else {
+    pub fn set_nested_number(&self, row: f64, col: f64, value: f64, strict: bool) -> JsResult<f64> {
+        let Value::Array(inner) = self.get_numeric(row)? else {
             return Err("cannot set properties of undefined".into());
         };
-        let storage = self.0.elements.borrow();
-        let ArrayStorage::General(rows) = &*storage else {
-            return Err("cannot set properties of undefined".into());
-        };
-        let Some(Value::Array(inner)) = rows.get(r) else {
-            return Err("cannot set properties of undefined".into());
-        };
-        inner.set_number(col, value)
+        inner.set_number(col, value, strict)
     }
 
     #[inline]
@@ -1246,18 +1204,12 @@ impl ArrayHandle {
         row: f64,
         col: f64,
         value: Option<f64>,
+        strict: bool,
     ) -> JsResult<Option<f64>> {
-        let Some(r) = numeric_index(row) else {
+        let Value::Array(inner) = self.get_numeric(row)? else {
             return Err("cannot set properties of undefined".into());
         };
-        let storage = self.0.elements.borrow();
-        let ArrayStorage::General(rows) = &*storage else {
-            return Err("cannot set properties of undefined".into());
-        };
-        let Some(Value::Array(inner)) = rows.get(r) else {
-            return Err("cannot set properties of undefined".into());
-        };
-        inner.set_number_opt(col, value)
+        inner.set_number_opt(col, value, strict)
     }
 
     fn number_element(value: Value) -> JsResult<Option<f64>> {
@@ -1276,43 +1228,29 @@ impl ArrayHandle {
         .filter(|value| !matches!(value, Value::Hole))
     }
 
-    fn at(&self, index: usize) -> Value {
-        self.own_element(index).unwrap_or_else(|| {
-            let mut buffer = ryu_js::Buffer::new();
-            let digits = buffer.format(index as f64);
-            let mut key = [0; 10];
-            for (unit, byte) in key.iter_mut().zip(digits.bytes()) {
-                *unit = u16::from(byte);
-            }
-            ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key[..digits.len()]))
-                .unwrap_or(Value::Undefined)
-        })
+    #[inline(always)]
+    pub fn get_numeric(&self, key: f64) -> JsResult<Value> {
+        if let Some(index) = numeric_index(key) && let Some(value) = self.own_element(index) {
+            return Ok(value);
+        }
+        get(&Value::Array(self.clone()), &Value::Number(key))
     }
 
     #[inline(always)]
-    pub fn get_numeric(&self, key: f64) -> Value {
-        if let Some(index) = numeric_index(key) {
-            return self.at(index);
+    pub fn get_numeric_int(&self, index: i64) -> JsResult<Value> {
+        if (0..i64::from(u32::MAX)).contains(&index)
+            && let Some(value) = self.own_element(index as usize)
+        {
+            return Ok(value);
         }
-        let key = Value::Number(key).key_rc().unwrap_or_else(|_| unreachable!("Number is a property key"));
-        self.named_or_inherited(&key).unwrap_or(Value::Undefined)
+        get(&Value::Array(self.clone()), &Value::Number(index as f64))
     }
 
-    #[inline(always)]
-    pub fn get_numeric_int(&self, index: i64) -> Value {
-        if (0..i64::from(u32::MAX)).contains(&index) {
-            self.at(index as usize)
-        } else {
-            self.get_numeric(index as f64)
-        }
-    }
-
-    pub fn set_numeric(&self, key: f64, value: Value) -> JsResult<Value> {
-        if let Some(index) = numeric_index(key) {
+    pub fn set_numeric(&self, key: f64, value: Value, strict: bool) -> JsResult<Value> {
+        if let Some(index) = numeric_index(key) && self.own_element(index).is_some() {
             return self.set(index, value);
         }
-        self.set_named(Value::Number(key).key_rc()?, value.clone());
-        Ok(value)
+        set_property(&Value::Array(self.clone()), &Value::Number(key), value, strict)
     }
 
     fn set(&self, index: usize, value: Value) -> JsResult<Value> {
@@ -1382,102 +1320,53 @@ impl ArrayHandle {
 
 #[inline]
 pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
-    if let Value::Array(values) = target
-        && let Value::Number(key) = key
-    {
-        return Ok(values.get_numeric(*key));
+    if let (Value::Object(object) | Value::Error(object), Value::Text(key)) = (target, key) {
+        let storage = object.borrow();
+        if storage.accessor(key).is_none() && !storage.global_bindings.contains_key(key.as_ref())
+            && let Some(value) = storage.get(key)
+        {
+            return Ok(value.clone());
+        }
     }
-    if let Value::Object(values) | Value::Error(values) = target
-        && let Value::Text(text) = key
-    {
-        return Ok(object_lookup(values, text.as_ref()).unwrap_or(Value::Undefined));
+    let key = match key {
+        Value::Text(text) => text.clone(),
+        _ => property_key(key.clone())?,
+    };
+    if matches!(target, Value::Null | Value::Undefined) {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
-    let key = key.primitive_text()?;
-    match target {
-        Value::Null | Value::Undefined => Err(JsError::Thrown(Value::error(
-            "TypeError",
-            "cannot read a property of null or undefined",
-        ))),
-        Value::Array(values) => {
-            if length_key(&key) {
-                return Ok(Value::Number(values.len()));
-            }
-            if let Some(index) = index(&key) {
-                return Ok(values.at(index));
-            }
-            Ok(values.named_or_inherited(&key).unwrap_or(Value::Undefined))
-        }
-        Value::Text(text) => {
-            if length_key(&key) {
-                return Ok(Value::Number(text.len() as f64));
-            }
-            if let Some(unit) = index(&key).and_then(|index| text.get(index)) {
-                return Ok(Value::text(&[*unit]));
-            }
-            get(&primitive_prototype(target).unwrap(), &Value::text(&key))
-        }
-        Value::Bool(_) | Value::Number(_) =>
-            get(&primitive_prototype(target).unwrap(), &Value::text(&key)),
-        Value::Object(values) | Value::Error(values) => Ok(object_lookup(values, &key).unwrap_or(Value::Undefined)),
-        Value::Function(function) => {
-            if key == PROTOTYPE_KEY {
-                function.ensure_prototype();
-            }
-            if let Some(value) = function.properties.borrow().get(&key) {
-                return Ok(value.clone());
-            }
-            let parent = function.parent.clone().unwrap_or_else(function_prototype);
-            get(&parent, &Value::text(&key))
-        }
-        Value::Promise(_) if key == [116, 104, 101, 110] => Ok(PROMISE_THEN.with(Clone::clone)),
-        Value::Promise(_) => Ok(OBJECT_INTRINSICS.with(|(prototype, _)| object_lookup(prototype, &key)).unwrap_or(Value::Undefined)),
-        Value::Namespace(exports) => exports
-            .iter()
-            .find(|(name, _)| name.as_ref() == key.as_slice())
-            .map_or(Ok(Value::Undefined), |(_, binding)| binding.get()),
-        _ => Err("property read requires an array, string, or object".into()),
+    if matches!(target, Value::Promise(_)) && key.as_ref() == [116, 104, 101, 110] {
+        return Ok(PROMISE_THEN.with(Clone::clone));
+    }
+    let Some(property) = lookup_property(target, &key)? else {
+        return Ok(Value::Undefined);
+    };
+    match property.accessor {
+        Some(accessor) if matches!(accessor.getter, Value::Undefined) => Ok(Value::Undefined),
+        Some(accessor) => accessor.getter.call_with_receiver(target.clone(), &[]),
+        None => Ok(property.value),
     }
 }
 
-fn object_lookup(object: &ObjectHandle, key: &[u16]) -> Option<Value> {
-    let current = object.borrow();
-    if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
-        return binding.get().ok();
+fn lookup_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
+    if let Some(property) = own_property(target, key)? {
+        return Ok(Some(property));
     }
-    if let Some(value) = current.get(key) {
-        return Some(value.clone());
+    let mut parent = lookup_prototype(target)?;
+    while !matches!(parent, Value::Null) {
+        if let Some(property) = own_property(&parent, key)? {
+            return Ok(Some(property));
+        }
+        parent = lookup_prototype(&parent)?;
     }
-    if let Some(Value::Text(text)) = &current.boxed_primitive {
-        if length_key(key) {
-            return Some(Value::Number(text.len() as f64));
-        }
-        if let Some(unit) = index(key).and_then(|index| text.get(index)) {
-            return Some(Value::text(&[*unit]));
-        }
+    Ok(None)
+}
+
+fn lookup_prototype(target: &Value) -> JsResult<Value> {
+    match target {
+        Value::Promise(_) => Ok(object_prototype()),
+        _ => get_prototype_of(target.clone()),
     }
-    let mut prototype = current.prototype.clone();
-    drop(current);
-    while let Some(parent) = prototype {
-        let object = match parent {
-            Value::Object(object) | Value::Error(object) => object,
-            function @ Value::Function(_) => {
-                let value = get(&function, &Value::text(key)).ok()?;
-                let exists = !matches!(value, Value::Undefined)
-                    || has_property(Value::text(key), function).ok()?.truthy();
-                return exists.then_some(value);
-            }
-            _ => unreachable!("unsupported ordinary object prototype"),
-        };
-        let current = object.borrow();
-        if !current.global_bindings.is_empty() && let Some(binding) = current.global_bindings.get(key) {
-            return binding.get().ok();
-        }
-        if let Some(value) = current.get(key) {
-            return Some(value.clone());
-        }
-        prototype = current.prototype.clone();
-    }
-    None
 }
 
 pub fn function_constructor() -> Value {
@@ -1863,7 +1752,7 @@ fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
     if let Some(storage) = ordinary_storage(&target) {
         let keys = storage.borrow().insertion_order.clone();
         for key in keys {
-            if let Some(property) = own_data_property(&target, &key)?
+            if let Some(property) = own_property(&target, &key)?
                 && (property.configurable || frozen && property.writable)
             {
                 return Ok(false);
@@ -2002,28 +1891,37 @@ fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
     }
 }
 
-struct DataProperty {
+#[derive(Clone)]
+struct Accessor {
+    getter: Value,
+    setter: Value,
+}
+
+struct OwnProperty {
     value: Value,
+    accessor: Option<Accessor>,
     writable: bool,
     enumerable: bool,
     configurable: bool,
 }
 
-impl DataProperty {
+impl OwnProperty {
     fn new(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Self {
-        Self { value, writable, enumerable, configurable }
+        Self { value, accessor: None, writable, enumerable, configurable }
     }
 
     fn into_object(self) -> Value {
         let object = Value::object();
         if let Value::Object(storage) = &object {
             let mut storage = storage.borrow_mut();
-            for (name, value) in [
-                ("value", self.value),
-                ("writable", Value::Bool(self.writable)),
+            let fields = match self.accessor {
+                Some(accessor) => [("get", accessor.getter), ("set", accessor.setter)],
+                None => [("value", self.value), ("writable", Value::Bool(self.writable))],
+            };
+            for (name, value) in fields.into_iter().chain([
                 ("enumerable", Value::Bool(self.enumerable)),
                 ("configurable", Value::Bool(self.configurable)),
-            ] {
+            ]) {
                 storage.insert(JsText::Owned(Rc::new(name.encode_utf16().collect())), value);
             }
         }
@@ -2031,14 +1929,21 @@ impl DataProperty {
     }
 }
 
-fn stored_data_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option<DataProperty>> {
+fn stored_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option<OwnProperty>> {
+    if let Some(accessor) = storage.accessor(key) {
+        let attributes = storage.attributes(key);
+        return Ok(Some(OwnProperty {
+            value: Value::Undefined, accessor: Some(accessor.clone()), writable: false,
+            enumerable: attributes.enumerable, configurable: attributes.configurable,
+        }));
+    }
     let binding = storage.global_bindings.get(key);
     let value = match binding {
         Some(binding) => Some(binding.get()?),
         None => storage.get(key).cloned(),
     };
     if let Some(value) = value {
-        return Ok(Some(DataProperty::new(
+        return Ok(Some(OwnProperty::new(
             value,
             !storage.is_read_only(key),
             storage.attributes(key).enumerable,
@@ -2051,23 +1956,23 @@ fn stored_data_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option
     Ok(None)
 }
 
-fn string_data_property(text: &JsText, key: &[u16]) -> Option<DataProperty> {
+fn string_data_property(text: &JsText, key: &[u16]) -> Option<OwnProperty> {
     if length_key(key) {
-        return Some(DataProperty::new(Value::Number(text.len() as f64), false, false, false));
+        return Some(OwnProperty::new(Value::Number(text.len() as f64), false, false, false));
     }
     index(key).and_then(|index| text.get(index))
-        .map(|unit| DataProperty::new(Value::text(&[*unit]), false, true, false))
+        .map(|unit| OwnProperty::new(Value::text(&[*unit]), false, true, false))
 }
 
-fn own_data_property(target: &Value, key: &[u16]) -> JsResult<Option<DataProperty>> {
+fn own_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
     match target {
-        Value::Object(object) | Value::Error(object) => stored_data_property(&object.borrow(), key),
+        Value::Object(object) | Value::Error(object) => stored_property(&object.borrow(), key),
         Value::Function(function) => {
             let prototype = function.constructable && key == PROTOTYPE_KEY;
             if prototype {
                 function.ensure_prototype();
             }
-            let mut property = stored_data_property(&function.properties.borrow(), key)?;
+            let mut property = stored_property(&function.properties.borrow(), key)?;
             if prototype && let Some(descriptor) = &mut property {
                 descriptor.writable &= !function.fixed_prototype;
                 descriptor.configurable = false;
@@ -2076,19 +1981,19 @@ fn own_data_property(target: &Value, key: &[u16]) -> JsResult<Option<DataPropert
         }
         Value::Array(array) => {
             if length_key(key) {
-                return Ok(Some(DataProperty::new(Value::Number(array.len()), true, false, false)));
+                return Ok(Some(OwnProperty::new(Value::Number(array.len()), true, false, false)));
             }
             if let Some(index) = index(key) {
-                return Ok(array.own_element(index).map(|value| DataProperty::new(value, true, true, true)));
+                return Ok(array.own_element(index).map(|value| OwnProperty::new(value, true, true, true)));
             }
             match array.0.named.borrow().as_ref() {
-                Some(storage) => stored_data_property(storage, key),
+                Some(storage) => stored_property(storage, key),
                 None => Ok(None),
             }
         }
         Value::Text(text) => Ok(string_data_property(text, key)),
         Value::Namespace(exports) => exports.iter().find(|(name, _)| name.as_ref() == key)
-            .map(|(_, binding)| binding.get().map(|value| DataProperty::new(value, true, true, false)))
+            .map(|(_, binding)| binding.get().map(|value| OwnProperty::new(value, true, true, false)))
             .transpose(),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
         _ => Ok(None),
@@ -2100,18 +2005,20 @@ fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
     }
     let key = to_string(key)?.primitive_text()?;
-    Ok(own_data_property(&target, &key)?.map_or(Value::Undefined, DataProperty::into_object))
+    Ok(own_property(&target, &key)?.map_or(Value::Undefined, OwnProperty::into_object))
 }
 
 #[derive(Default)]
-struct DataPropertyUpdate {
+struct PropertyUpdate {
     value: Option<Value>,
+    getter: Option<Value>,
+    setter: Option<Value>,
     writable: Option<bool>,
     enumerable: Option<bool>,
     configurable: Option<bool>,
 }
 
-impl DataPropertyUpdate {
+impl PropertyUpdate {
     fn read(descriptor: Value) -> JsResult<Self> {
         if !descriptor.is_object() {
             return Err(JsError::Thrown(Value::error("TypeError", "property descriptor must be an object")));
@@ -2136,22 +2043,30 @@ impl DataPropertyUpdate {
         if setter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined | Value::Function(_))) {
             return Err(JsError::Thrown(Value::error("TypeError", "invalid property setter")));
         }
-        if getter.is_some() || setter.is_some() {
-            if value.is_some() || writable.is_some() {
-                return Err(JsError::Thrown(Value::error("TypeError", "invalid property descriptor")));
-            }
-            return Err("accessor descriptors are outside the native subset".into());
+        if (getter.is_some() || setter.is_some()) && (value.is_some() || writable.is_some()) {
+            return Err(JsError::Thrown(Value::error("TypeError", "invalid property descriptor")));
         }
-        Ok(Self { value, writable, enumerable, configurable })
+        Ok(Self { value, getter, setter, writable, enumerable, configurable })
     }
 
-    fn complete(self, current: Option<&DataProperty>) -> DataProperty {
-        let value = self.value.unwrap_or_else(|| current.map_or(Value::Undefined, |property| property.value.clone()));
-        DataProperty::new(
-            value,
+    fn complete(self, current: Option<&OwnProperty>) -> OwnProperty {
+        let existing_accessor = current.and_then(|property| property.accessor.as_ref());
+        let accessor = self.getter.is_some() || self.setter.is_some()
+            || (self.value.is_none() && self.writable.is_none() && existing_accessor.is_some());
+        let enumerable = self.enumerable.unwrap_or_else(|| current.is_some_and(|property| property.enumerable));
+        let configurable = self.configurable.unwrap_or_else(|| current.is_some_and(|property| property.configurable));
+        if accessor {
+            let accessor = Accessor {
+                getter: self.getter.unwrap_or_else(|| existing_accessor.map_or(Value::Undefined, |existing| existing.getter.clone())),
+                setter: self.setter.unwrap_or_else(|| existing_accessor.map_or(Value::Undefined, |existing| existing.setter.clone())),
+            };
+            return OwnProperty { value: Value::Undefined, accessor: Some(accessor), writable: false, enumerable, configurable };
+        }
+        OwnProperty::new(
+            self.value.unwrap_or_else(|| current.map_or(Value::Undefined, |property| property.value.clone())),
             self.writable.unwrap_or_else(|| current.is_some_and(|property| property.writable)),
-            self.enumerable.unwrap_or_else(|| current.is_some_and(|property| property.enumerable)),
-            self.configurable.unwrap_or_else(|| current.is_some_and(|property| property.configurable)),
+            enumerable,
+            configurable,
         )
     }
 }
@@ -2169,18 +2084,22 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
         return Err(JsError::Thrown(Value::error("TypeError", "property target must be an object")));
     }
     let key = property_key(key)?;
-    let update = DataPropertyUpdate::read(descriptor)?;
-    let current = own_data_property(&target, &key)?;
+    let update = PropertyUpdate::read(descriptor)?;
+    let current = own_property(&target, &key)?;
     if current.is_none() && !is_extensible(&target) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
     }
     let next = update.complete(current.as_ref());
-    if let Some(current) = current
-        && !current.configurable
-        && (next.configurable || next.enumerable != current.enumerable
-            || !current.writable && (next.writable || !same_value(&current.value, &next.value)))
-    {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine a non-configurable property")));
+    if let Some(current) = current && !current.configurable {
+        let incompatible = match (&current.accessor, &next.accessor) {
+            (Some(current), Some(next)) =>
+                !same_value(&current.getter, &next.getter) || !same_value(&current.setter, &next.setter),
+            (None, None) => !current.writable && (next.writable || !same_value(&current.value, &next.value)),
+            _ => true,
+        };
+        if next.configurable || next.enumerable != current.enumerable || incompatible {
+            return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine a non-configurable property")));
+        }
     }
     let attributes = PropertyAttributes {
         writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
@@ -2194,50 +2113,48 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
                         binding.set(next.value.clone(), true)?;
                     }
                 }
-                storage.define_data(key, next.value, attributes);
+                if let Some(accessor) = next.accessor {
+                    storage.define_accessor(key, accessor, attributes);
+                } else {
+                    storage.define_data(key, next.value, attributes);
+                }
             }
         }
         Value::Function(function) => {
             function.ensure_prototype();
-            function.properties.borrow_mut().define_data(key, next.value, attributes);
+            let mut storage = function.properties.borrow_mut();
+            if let Some(accessor) = next.accessor {
+                storage.define_accessor(key, accessor, attributes);
+            } else {
+                storage.define_data(key, next.value, attributes);
+            }
         }
         _ => return Err("defining properties on this object is outside the native subset".into()),
     }
     Ok(target)
 }
 
-fn inherited_read_only(mut prototype: Value, key: &[u16]) -> JsResult<bool> {
-    while !matches!(prototype, Value::Null) {
-        if let Some(property) = own_data_property(&prototype, key)? {
-            return Ok(!property.writable);
-        }
-        prototype = get_prototype_of(prototype)?;
-    }
-    Ok(false)
-}
-
 pub fn has_own(target: Value, key: Value) -> JsResult<Value> {
     Ok(Value::Bool(owns_key(&target, &key.primitive_text()?)?))
 }
 
-pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
-    let key = key.primitive_text()?;
-    let found = match target {
-        Value::Object(object) | Value::Error(object) => object_lookup(&object, &key).is_some(),
-        Value::Array(_) => owns_key(&target, &key)?
-            || ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).is_some(),
-        Value::Function(ref function) => {
-            if owns_key(&target, &key)? {
-                true
-            } else {
-                let parent = function.parent.clone().unwrap_or_else(function_prototype);
-                return has_property(Value::text(&key), parent);
-            }
+pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
+    let key = property_key(key)?;
+    if !target.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "in requires an object")));
+    }
+    while !matches!(target, Value::Null) {
+        let owns = match &target {
+            Value::Namespace(exports) => exports.iter().any(|(name, _)| name.as_ref() == key.as_ref()),
+            Value::Promise(_) => key.as_ref() == [116, 104, 101, 110],
+            _ => owns_key(&target, &key)?,
+        };
+        if owns {
+            return Ok(Value::Bool(true));
         }
-        Value::Namespace(exports) => exports.iter().any(|(name, _)| name.as_ref() == key.as_slice()),
-        _ => return Err(JsError::Thrown(Value::error("TypeError", "in requires an object"))),
-    };
-    Ok(Value::Bool(found))
+        target = lookup_prototype(&target)?;
+    }
+    Ok(Value::Bool(false))
 }
 
 pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Value> {
@@ -2294,97 +2211,78 @@ pub fn define_literal_property(target: &Value, key: JsText, value: Value, protot
         return Ok(());
     }
     let Value::Object(object) = target else { unreachable!("object literal target") };
-    object.borrow_mut().insert(key, value);
+    object.borrow_mut().define_data(key, value, PropertyAttributes::default());
     Ok(())
 }
 
+pub fn define_literal_accessor(target: &Value, key: JsText, method: Value, getter: bool) {
+    let Value::Object(object) = target else { unreachable!("object literal target") };
+    let mut storage = object.borrow_mut();
+    let mut accessor = storage.accessor(&key).cloned().unwrap_or(Accessor {
+        getter: Value::Undefined, setter: Value::Undefined,
+    });
+    if getter {
+        accessor.getter = method;
+    } else {
+        accessor.setter = method;
+    }
+    storage.define_accessor(key, accessor, PropertyAttributes { writable: false, ..PropertyAttributes::default() });
+}
+
 pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> JsResult<Value> {
-    match target {
-        Value::Namespace(_) => return Err(JsError::Thrown(Value::error(
-            "TypeError",
-            "module namespace properties are read-only",
-        ))),
-        Value::Array(values) => {
-            if let Value::Number(key) = key {
-                return values.set_numeric(*key, value);
+    let key = property_key(key.clone())?;
+    if matches!(target, Value::Namespace(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
+    }
+    if let Some(property) = lookup_property(target, &key)? {
+        if let Some(accessor) = property.accessor {
+            if matches!(accessor.setter, Value::Undefined) {
+                return reject_property_write(value, strict);
             }
-            let key = key.clone().key_rc()?;
+            accessor.setter.call_with_receiver(target.clone(), &[value.clone()])?;
+            return Ok(value);
+        }
+        if !property.writable {
+            return reject_property_write(value, strict);
+        }
+    }
+    if !is_extensible(target) && !owns_key(target, &key)? {
+        return reject_property_addition(value, strict);
+    }
+    match target {
+        Value::Array(array) => {
             if let Some(index) = index(&key) {
-                return values.set(index, value);
+                return array.set(index, value);
             }
             if length_key(&key) {
-                values.set_length(&value)?;
+                array.set_length(&value)?;
             } else {
-                values.set_named(key, value.clone());
+                array.set_named(key, value.clone());
             }
         }
-        Value::Function(function) => {
-            let key = key.clone().key_rc()?;
-            function.ensure_prototype();
-            let properties = function.properties.borrow();
-            if properties.non_extensible && properties.get(&key).is_none() {
-                return reject_property_addition(value, strict);
-            }
-            if (key.as_ref() == PROTOTYPE_KEY && function.fixed_prototype)
-                || properties.is_read_only(&key)
-                || (properties.get(&key).is_none()
-                    && inherited_read_only(
-                        function.parent.clone().unwrap_or_else(function_prototype),
-                        &key,
-                    )?)
-            {
-                return if strict {
-                    Err(JsError::Thrown(Value::error("TypeError", "function property is read-only")))
-                } else {
-                    Ok(value)
-                };
-            }
-            drop(properties);
-            let mut properties = function.properties.borrow_mut();
-            properties.insert(key, value.clone());
-        }
-        Value::Object(values) | Value::Error(values) => {
-            let key = key.clone().key_rc()?;
-            if key.iter().copied().eq("__proto__".encode_utf16()) {
-                return Err("prototype mutation is outside the native subset".into());
-            }
-            let existing = values.borrow();
-            if existing.non_extensible && existing.get(&key).is_none() && !existing.boxed_string_key(&key) {
-                return reject_property_addition(value, strict);
-            }
-            let inherited = if existing.get(&key).is_none() && !existing.boxed_string_key(&key) {
-                existing.prototype.clone()
-            } else {
-                None
-            };
-            drop(existing);
-            let inherited_read_only = match inherited {
-                Some(prototype) => inherited_read_only(prototype, &key)?,
-                None => false,
-            };
-            let mut storage = values.borrow_mut();
-            let boxed_string_property = storage.boxed_string_key(key.as_ref());
-            if boxed_string_property || storage.is_read_only(key.as_ref()) || inherited_read_only {
-                return if strict {
-                    let message = if boxed_string_property {
-                        "string index or length is read-only"
-                    } else {
-                        "property is read-only"
-                    };
-                    Err(JsError::Thrown(Value::error("TypeError", message)))
-                } else {
-                    Ok(value)
-                };
-            }
+        Value::Object(object) | Value::Error(object) => {
+            let mut storage = object.borrow_mut();
             if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
                 binding.set(value.clone(), true)?;
             } else {
                 storage.insert(key, value.clone());
             }
         }
-        _ => return Err("property assignment requires an array or object".into()),
+        Value::Function(function) => {
+            function.ensure_prototype();
+            function.properties.borrow_mut().insert(key, value.clone());
+        }
+        _ => return reject_property_write(value, strict),
     }
     Ok(value)
+}
+
+fn reject_property_write(value: Value, strict: bool) -> JsResult<Value> {
+    if strict {
+        Err(JsError::Thrown(Value::error("TypeError", "property is read-only")))
+    } else {
+        Ok(value)
+    }
 }
 
 fn reject_property_addition(value: Value, strict: bool) -> JsResult<Value> {

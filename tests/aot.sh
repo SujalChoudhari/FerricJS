@@ -82,6 +82,9 @@ console.log(eval("Number.POSITIVE_INFINITY === Infinity"));
 console.log(eval("Object('x').valueOf()"));
 console.log(eval("Object.getPrototypeOf(new Boolean(false)) === Boolean.prototype"));
 console.log(eval("var parent = {}; Object.defineProperty(parent, 'x', {value: 3}); var item = {__proto__: parent}; item.x = 4; item.x"));
+const getter = function () { return this.own; };
+const setter = function (v) { this.own = v; };
+console.log(eval("var proto = {}; Object.defineProperty(proto, 'x', { get: getter, set: setter }); var holder = {__proto__: proto, own: 3}; holder.x = 8; holder.x"));
 JS
 if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
     echo 'AOT-only build unexpectedly accepted eval/Function' >&2
