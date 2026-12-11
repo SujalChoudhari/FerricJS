@@ -304,6 +304,27 @@ thread_local! {
         object.borrow_mut().insert_hidden(JsText::Static(&[109, 97, 112]),
             Value::compiled_function(false, |receiver, _, args| map_array_like(receiver, args))
                 .with_builtin_signature("map", 1));
+        object.borrow_mut().insert_hidden(JsText::Owned(Rc::new("forEach".encode_utf16().collect())),
+            Value::compiled_function(false, |receiver, _, args| {
+                let receiver = object_receiver(receiver)?;
+                let length = to_number(&get(&receiver, &Value::static_text(LENGTH_KEY))?)?
+                    .floor().clamp(0.0, 9_007_199_254_740_991.0) as u64;
+                let callback = argument(args, 0);
+                if !matches!(callback, Value::Function(_)) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "forEach callback must be callable")));
+                }
+                let this_arg = argument(args, 1);
+                let mut cursor = 0;
+                while let Some(index) = next_array_iteration_index(&receiver, cursor, length)? {
+                    cursor = index + 1;
+                    let key = Value::Number(index as f64);
+                    if has_property(key.clone(), receiver.clone())?.truthy() {
+                        let value = get(&receiver, &key)?;
+                        callback.clone().call_with_receiver(this_arg.clone(), &[value, key, receiver.clone()])?;
+                    }
+                }
+                Ok(Value::Undefined)
+            }).with_builtin_signature("forEach", 1));
         object.borrow_mut().insert_hidden(JsText::Static(JOIN_KEY),
             Value::compiled_function(false, |receiver, _, args| array_join(receiver, argument(args, 0)))
                 .with_builtin_signature("join", 1));
@@ -1079,7 +1100,15 @@ struct ArrayData {
     indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
     length_read_only: Cell<bool>,
     non_extensible: Cell<bool>,
+    sparse: RefCell<Option<Box<SparseElements>>>,
 }
+
+struct SparseElements {
+    length: usize,
+    values: BTreeMap<usize, Value>,
+}
+
+const MAX_DENSE_ARRAY_GAP: usize = 1024;
 
 struct ElementMetadata {
     attributes: PropertyAttributes,
@@ -1147,6 +1176,7 @@ impl ArrayHandle {
             indexed: RefCell::new(None),
             length_read_only: Cell::new(false),
             non_extensible: Cell::new(false),
+            sparse: RefCell::new(None),
         }))
     }
 
@@ -1156,6 +1186,10 @@ impl ArrayHandle {
 
     fn has_indexed_metadata(&self) -> bool {
         self.0.indexed.borrow().is_some()
+    }
+
+    fn is_sparse(&self) -> bool {
+        self.0.sparse.borrow().is_some()
     }
 
     fn set_named(&self, key: JsText, value: Value) {
@@ -1174,15 +1208,25 @@ impl ArrayHandle {
                 .map(|(&index, _)| index + 1)
         }).unwrap_or(requested);
         let mut storage = self.0.elements.borrow_mut();
+        let mut sparse = self.0.sparse.borrow_mut();
         if length <= storage.len() {
             match &mut *storage {
                 ArrayStorage::Packed(values) => values.truncate(length),
                 ArrayStorage::General(values) => values.truncate(length),
             }
-        } else {
+        } else if sparse.is_none() && length - storage.len() <= MAX_DENSE_ARRAY_GAP {
             let values = storage.generalize();
             values.try_reserve(length - values.len()).map_err(|error| error.to_string())?;
             values.resize(length, Value::Hole);
+        }
+        if length > storage.len() {
+            let sparse = sparse.get_or_insert_with(|| Box::new(SparseElements {
+                length, values: BTreeMap::new(),
+            }));
+            sparse.length = length;
+            sparse.values.retain(|&index, _| index < length);
+        } else {
+            *sparse = None;
         }
         if let Some(metadata) = indexed.as_mut() {
             metadata.retain(|&index, _| index < length);
@@ -1255,6 +1299,8 @@ impl ArrayHandle {
         let mut storage = self.0.elements.borrow_mut();
         if index < storage.len() {
             storage.generalize()[index] = Value::Hole;
+        } else if let Some(sparse) = self.0.sparse.borrow_mut().as_mut() {
+            sparse.values.remove(&index);
         }
         true
     }
@@ -1276,12 +1322,15 @@ impl ArrayHandle {
 
     #[inline]
     pub fn len(&self) -> f64 {
-        self.0.elements.borrow().len() as f64
+        self.len_int() as f64
     }
 
     #[inline(always)]
     pub fn len_int(&self) -> i64 {
-        self.0.elements.borrow().len() as i64
+        self.0.sparse.borrow().as_ref().map_or_else(
+            || self.0.elements.borrow().len() as i64,
+            |sparse| sparse.length as i64,
+        )
     }
 
     #[inline(always)]
@@ -1372,11 +1421,15 @@ impl ArrayHandle {
     }
 
     fn own_element(&self, index: usize) -> Option<Value> {
-        match &*self.0.elements.borrow() {
-            ArrayStorage::Packed(values) => values.get(index).copied().map(Value::Number),
-            ArrayStorage::General(values) => values.get(index).cloned(),
+        let storage = self.0.elements.borrow();
+        if index >= storage.len() {
+            drop(storage);
+            return self.0.sparse.borrow().as_ref()?.values.get(&index).cloned();
         }
-        .filter(|value| !matches!(value, Value::Hole))
+        match &*storage {
+            ArrayStorage::Packed(values) => Some(Value::Number(values[index])),
+            ArrayStorage::General(values) => (!matches!(values[index], Value::Hole)).then(|| values[index].clone()),
+        }
     }
 
     #[inline(always)]
@@ -1410,6 +1463,18 @@ impl ArrayHandle {
 
     fn set(&self, index: usize, value: Value) -> JsResult<Value> {
         let mut storage = self.0.elements.borrow_mut();
+        let dense_length = storage.len();
+        if index >= dense_length {
+            let mut sparse = self.0.sparse.borrow_mut();
+            if sparse.is_some() || index - dense_length > MAX_DENSE_ARRAY_GAP {
+                let sparse = sparse.get_or_insert_with(|| Box::new(SparseElements {
+                    length: dense_length, values: BTreeMap::new(),
+                }));
+                sparse.length = sparse.length.max(index + 1);
+                sparse.values.insert(index, value.clone());
+                return Ok(value);
+            }
+        }
         if let ArrayStorage::Packed(values) = &mut *storage
             && let Value::Number(number) = value
             && index <= values.len()
@@ -1435,7 +1500,7 @@ impl ArrayHandle {
 
     #[inline]
     pub fn push_number(&self, number: f64) -> JsResult<Value> {
-        if self.0.length_read_only.get() || self.0.non_extensible.get() || self.has_indexed_metadata() {
+        if self.0.length_read_only.get() || self.0.non_extensible.get() || self.has_indexed_metadata() || self.is_sparse() {
             return described_array_method(self, Value::Array(self.clone()), "push", &[Value::Number(number)]);
         }
         let mut storage = self.0.elements.borrow_mut();
@@ -1801,6 +1866,21 @@ fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
         return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
     }
     let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if matches!(&receiver, Value::Array(array) if array.is_sparse()) {
+        let result = ArrayHandle::packed(Vec::new());
+        result.resize(length as usize)?;
+        let mut cursor = 0;
+        while let Some(index) = next_array_iteration_index(&receiver, cursor, length as u64)? {
+            cursor = index + 1;
+            let key = Value::Number(index as f64);
+            if has_property(key.clone(), receiver.clone())?.truthy() {
+                let value = get(&receiver, &key)?;
+                let mapped = callback.clone().call_with_receiver(this_arg.clone(), &[value, key, receiver.clone()])?;
+                result.set(index as usize, mapped)?;
+            }
+        }
+        return Ok(Value::Array(result));
+    }
     let mut result = Vec::new();
     result.try_reserve_exact(length as usize).map_err(|_| "array length exceeds available memory")?;
     for index in 0..length as usize {
@@ -1813,6 +1893,53 @@ fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
         });
     }
     Ok(Value::array(result))
+}
+
+fn next_array_iteration_index(target: &Value, start: u64, end: u64) -> JsResult<Option<u64>> {
+    if start >= end {
+        return Ok(None);
+    }
+    let Value::Array(array) = target else { return Ok(Some(start)) };
+    if end - start <= MAX_DENSE_ARRAY_GAP as u64 {
+        return Ok(Some(start));
+    }
+    let dense = array.0.elements.borrow();
+    if end <= dense.len() as u64 {
+        return Ok(Some(start));
+    }
+    let dense_end = dense.len().min(end as usize);
+    let mut next = match &*dense {
+        ArrayStorage::Packed(_) => (start < dense_end as u64).then_some(start),
+        ArrayStorage::General(values) if start < dense_end as u64 => values[start as usize..dense_end]
+            .iter().position(|value| !matches!(value, Value::Hole)).map(|offset| start + offset as u64),
+        _ => None,
+    };
+    drop(dense);
+    if let Some(sparse) = &*array.0.sparse.borrow()
+        && let Some((&index, _)) = sparse.values.range(start as usize..end as usize).next()
+    {
+        next = Some(next.map_or(index as u64, |current| current.min(index as u64)));
+    }
+    let mut parent = array_prototype();
+    while !matches!(parent, Value::Null) {
+        if let Some(storage) = ordinary_storage(&parent) {
+            let storage = storage.borrow();
+            if let Some(Value::Text(text)) = &storage.boxed_primitive
+                && start < text.len() as u64
+            {
+                return Ok(Some(start));
+            }
+            for key in &storage.insertion_order {
+                if let Some(index) = index(key).map(|index| index as u64)
+                    && (start..end).contains(&index)
+                {
+                    next = Some(next.map_or(index, |current| current.min(index)));
+                }
+            }
+        }
+        parent = get_prototype_of(parent)?;
+    }
+    Ok(next)
 }
 
 pub fn object_prototype() -> Value {
@@ -2083,11 +2210,7 @@ fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
             let Some(index) = index(key) else {
                 return Ok(array.named(key).is_some());
             };
-            let present = match &*array.0.elements.borrow() {
-                ArrayStorage::Packed(values) => index < values.len(),
-                ArrayStorage::General(values) => matches!(values.get(index), Some(value) if !matches!(value, Value::Hole)),
-            };
-            Ok(present)
+            Ok(array.own_element(index).is_some())
         }
         Value::Text(text) => Ok(length_key(key) || index(key).is_some_and(|index| index < text.len())),
         Value::Namespace(exports) => match exports.iter().find(|(name, _)| name.as_ref() == key) {
@@ -2641,7 +2764,8 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
     if let Value::Array(array) = &target
-        && (array.has_indexed_metadata() || array.0.length_read_only.get() || array.0.non_extensible.get())
+        && (array.has_indexed_metadata() || array.0.length_read_only.get() || array.0.non_extensible.get()
+            || array.is_sparse())
     {
         return described_array_method(array, target.clone(), key, &args);
     }
@@ -3000,16 +3124,27 @@ fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args
                 }
                 return Ok(target);
             }
-            let mut items = Vec::new();
-            for index in start..end {
-                items.push(if has(index)? { read(index)? } else { Value::Hole });
+            let result = ArrayHandle::packed(Vec::new());
+            result.resize(end.saturating_sub(start).max(0) as usize)?;
+            let mut cursor = start as u64;
+            while let Some(index) = next_array_iteration_index(&target, cursor, end as u64)? {
+                cursor = index + 1;
+                if has(index as i64)? {
+                    result.set(index as usize - start as usize, read(index as i64)?)?;
+                }
             }
-            Ok(Value::array(items))
+            Ok(Value::Array(result))
         }
         "indexOf" | "includes" => {
             let needle = argument(args, 0);
             let start = relative_index(&argument(args, 1))?;
-            for index in start..length {
+            let mut cursor = start as u64;
+            while let Some(position) = next_array_iteration_index(&target, cursor, length as u64)? {
+                if position > cursor && method == "includes" && matches!(needle, Value::Undefined) {
+                    return Ok(Value::Bool(true));
+                }
+                cursor = position + 1;
+                let index = position as i64;
                 if method == "indexOf" && !has(index)? {
                     continue;
                 }
@@ -3020,6 +3155,9 @@ fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args
                 {
                     return Ok(if method == "indexOf" { number_key(index) } else { Value::Bool(true) });
                 }
+            }
+            if cursor < length as u64 && method == "includes" && matches!(needle, Value::Undefined) {
+                return Ok(Value::Bool(true));
             }
             Ok(if method == "indexOf" { Value::Number(-1.0) } else { Value::Bool(false) })
         }
@@ -3159,6 +3297,12 @@ fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
                     .is_none_or(|property| property.attributes.enumerable))
                 .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
                 .collect();
+            if let Some(sparse) = arr.0.sparse.borrow().as_ref() {
+                keys.extend(sparse.values.keys()
+                    .filter(|index| include_hidden || indexed.as_ref().and_then(|metadata| metadata.get(index))
+                        .is_none_or(|property| property.attributes.enumerable))
+                    .map(|index| Value::text_vec(index.to_string().encode_utf16().collect())));
+            }
             if include_hidden {
                 keys.push(Value::static_text(LENGTH_KEY));
             }
@@ -3547,8 +3691,10 @@ pub fn str_trim(value: &Value) -> JsResult<Value> {
 #[inline]
 pub fn array_new(args: Vec<Value>) -> JsResult<Value> {
     if let [Value::Number(n)] = args.as_slice() {
-        let len = numeric_index(*n).ok_or("invalid array length")?;
-        return Ok(Value::array(vec![Value::Hole; len]));
+        let length = array_length_number(&Value::Number(*n))?;
+        let array = ArrayHandle::packed(Vec::new());
+        array.resize(length)?;
+        return Ok(Value::Array(array));
     }
     Ok(Value::array(args))
 }

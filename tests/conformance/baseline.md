@@ -278,3 +278,13 @@ All six runtime failures involved array element descriptors used in a
 reviver. After adding indexed data and accessor descriptors, all six
 passed in a targeted rerun. The array fixture also matched Node in both
 native modes for partial shrinking, read-only length, sealing, and freezing.
+
+## Sparse arrays
+
+The five-file Array length and non-extensible index selection passed all
+eight executed variants. The differential fixture exercises the maximum
+array length, named keys beyond the array-index range, descriptor
+enumeration, shrinkage, and callbacks that add properties during iteration.
+A standalone maximum-length check also verified inherited elements,
+forEach, map, slice, indexOf, and includes in both native modes. Each local
+run finished in under 0.02 seconds with approximately 3 MiB peak RSS.

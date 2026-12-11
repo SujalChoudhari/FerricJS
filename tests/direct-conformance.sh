@@ -68,6 +68,7 @@ for mode in specialized general; do
     compare object-integrity "$mode"
     compare array-properties "$mode"
     compare array-descriptors "$mode"
+    compare sparse-arrays "$mode"
     compare number-predicates "$mode"
     compare delete "$mode"
     compare prototypes "$mode"
