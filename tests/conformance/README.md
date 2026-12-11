@@ -67,7 +67,10 @@ matches the metadata. The remaining `$262` host APIs and dynamic imports outside
   APIs belong to separate host compatibility targets.
 - The **core** denominator includes all selected `language` and `built-ins`
   variants, including known runtime-source groups that are deferred. The
-  **AOT profile** omits those deferred groups. Annex B, Intl, staging, and
+  **AOT profile** omits the deferred runtime-source cases. Test cases that
+  inspect async or generator functions and their intrinsics remain eligible
+  unless they execute a dynamic constructor or evaluate runtime source.
+  Annex B, Intl, staging, and
   harness self-tests are inventoried as skipped and sit outside both scores.
   The per-feature counters overlap because cases can carry multiple tags.
   These scores describe the selected pinned test variants. The first baseline

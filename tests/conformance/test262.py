@@ -28,6 +28,31 @@ DIRECT = "direct Rust compilation"
 FRONTMATTER = re.compile(r"/\*---\s*(.*?)\s*---\*/", re.DOTALL)
 UNCAUGHT_CONSTRUCTOR = "FerricJS:UncaughtConstructor:"
 ERROR_TYPE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*Error)(?::|$)")
+GENERATOR_CONSTRUCTOR_CASES = frozenset({
+    "has-instance.js",
+    "instance-construct-throws.js",
+    "instance-length.js",
+    "instance-name.js",
+    "instance-prototype.js",
+    "instance-yield-expr-in-param.js",
+    "invoked-as-constructor-no-arguments.js",
+    "invoked-as-function-multiple-arguments.js",
+    "invoked-as-function-no-arguments.js",
+    "invoked-as-function-single-argument.js",
+    "is-a-constructor.js",
+    "proto-from-ctor-realm-prototype.js",
+    "proto-from-ctor-realm.js",
+})
+RUNTIME_CONSTRUCTOR_CASES = {
+    "AsyncFunction": frozenset({
+        "AsyncFunction-construct.js",
+        "instance-construct-throws.js",
+        "is-a-constructor.js",
+        "proto-from-ctor-realm.js",
+    }),
+    "GeneratorFunction": GENERATOR_CONSTRUCTOR_CASES | {"instance-restricted-properties.js"},
+    "AsyncGeneratorFunction": GENERATOR_CONSTRUCTOR_CASES | {"instance-await-expr-in-param.js"},
+}
 
 
 @dataclass(frozen=True)
@@ -84,14 +109,16 @@ def outside_profile(case):
     tree = case.path.split("/", 1)[0]
     if tree in {"annexB", "intl402", "staging", "harness"}:
         return f"{tree} is outside the core AOT profile"
-    if any(case.path.startswith(path) for path in (
-        "language/eval-code/", "built-ins/eval/", "built-ins/Function/constructor",
-        "built-ins/AsyncFunction/", "built-ins/GeneratorFunction/",
-        "built-ins/AsyncGeneratorFunction/",
-    )):
-        # Keep grammar-only cases in scope, since parsing them requires no execution.
-        if case.phase != "parse":
+    # Inspect each constructor case in the pinned corpus. Tests that only
+    # reflect on precompiled functions and their intrinsics stay in scope.
+    if case.phase != "parse":
+        if case.path.startswith(("language/eval-code/", "built-ins/eval/", "built-ins/Function/constructor")):
             return "runtime-created source is deferred"
+        if tree == "built-ins":
+            _, _, remainder = case.path.partition("/")
+            constructor, _, filename = remainder.partition("/")
+            if filename in RUNTIME_CONSTRUCTOR_CASES.get(constructor, ()):
+                return "runtime-created source is deferred"
     return ""
 
 
