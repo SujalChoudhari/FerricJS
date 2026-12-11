@@ -182,3 +182,22 @@ as part of Boolean conversion. Specialized and general fixtures matched
 Node on primitive prototype identity, constructor aliases, and overridden
 conversion. A FerricVM fixture also matched Node for boxing and prototype
 lookup.
+
+## Numeric predicates and runner build cost
+
+The first native run across `built-ins/Number/is*/*.js` passed 28 of 68
+variants with no runtime failures. The remaining cases require unsupported
+argument types or reflection helpers. The specialized and general predicates
+fixture matched Node for primitive and boxed inputs, non-finite values,
+negative zero, and the safe-integer boundaries.
+
+The Cargo build-profile comparison passed the same eight Boolean variants
+with either configuration. In four fresh builds of one small Object program,
+the two builds with debug and incremental data consumed 3.23 and 4.06 CPU
+seconds. With both disabled they consumed 1.70 and 2.24 CPU seconds and
+produced the same output. This measures build cost for that example.
+
+The focused default/null/undefined Object construction selection
+`built-ins/Object/S15.2.[12].1_A1_T*.js` passed all 20 variants with
+`Object.prototype.toLocaleString` dispatching to the receiver's `toString`.
+A differential fixture also exercised a receiver with an overridden method.

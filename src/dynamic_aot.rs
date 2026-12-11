@@ -4117,7 +4117,7 @@ impl<'a> Compiler<'a> {
                             && args.is_empty()
                         {
                             "runtime::monotonic_millis()".into()
-                        } else if target_name == Some("Object") {
+                        } else if matches!(target_name, Some("Object" | "Number")) {
                             let receiver = self.expression(property.target(), locals)?;
                             format!(
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
@@ -4198,6 +4198,7 @@ impl<'a> Compiler<'a> {
                                 | "reverse"
                                 | "valueOf"
                                 | "toString"
+                                | "toLocaleString"
                                 | "then"
                                 | "catch"
                         ) {

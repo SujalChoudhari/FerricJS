@@ -1,0 +1,13 @@
+console.log(Number.isFinite(3));
+console.log(Number.isFinite(Infinity));
+console.log(Number.isFinite("3"));
+console.log(Number.isInteger(-0));
+console.log(Number.isInteger(3.5));
+console.log(Number.isInteger(new Number(3)));
+console.log(Number.isNaN(NaN));
+console.log(Number.isNaN(undefined));
+console.log(Number.isNaN());
+console.log(Number.isSafeInteger(Number.MAX_SAFE_INTEGER));
+console.log(Number.isSafeInteger(Number.MAX_SAFE_INTEGER + 1));
+console.log(Number.isSafeInteger(Number.MIN_SAFE_INTEGER));
+console.log(Number.isSafeInteger(Number.MIN_SAFE_INTEGER - 1));

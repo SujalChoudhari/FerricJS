@@ -216,6 +216,11 @@ thread_local! {
         let mut storage = ObjectStorage::default();
         storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
             Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver))));
+        storage.insert_hidden(JsText::Owned(Rc::new("toLocaleString".encode_utf16().collect())),
+            Value::compiled_function(false, |receiver, _, _| {
+                let method = get(&receiver, &Value::static_text(TOSTRING_KEY))?;
+                method.call_with_receiver(receiver, &[])
+            }).with_builtin_signature("toLocaleString", 0));
         storage.insert_hidden(
             JsText::Static(&[104, 97, 115, 79, 119, 110, 80, 114, 111, 112, 101, 114, 116, 121]),
             Value::compiled_function(false, |receiver, _, args| {
@@ -287,6 +292,18 @@ thread_local! {
             let key = JsText::Owned(Rc::new(name.encode_utf16().collect()));
             properties.constant_properties.get_or_insert_with(Default::default).insert(key.clone());
             properties.insert_hidden(key, Value::Number(number));
+        }
+        let predicates: [(&str, fn(f64) -> bool); 4] = [
+            ("isFinite", f64::is_finite),
+            ("isInteger", |value| value.is_finite() && value.trunc() == value),
+            ("isNaN", f64::is_nan),
+            ("isSafeInteger", |value| value.abs() <= 9_007_199_254_740_991.0 && value.trunc() == value),
+        ];
+        for (name, test) in predicates {
+            properties.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |_, _, args| {
+                    Ok(Value::Bool(matches!(args.first(), Some(Value::Number(value)) if test(*value))))
+                }).with_builtin_signature(name, 1));
         }
         drop(properties);
         constructor
