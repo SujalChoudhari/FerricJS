@@ -157,6 +157,7 @@ dependencies = [
  "boa_interner",
  "boa_parser",
  "num-bigint 0.4.8",
+ "regress",
  "ryu-js",
 ]
 

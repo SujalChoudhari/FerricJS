@@ -277,3 +277,217 @@ pub fn await_value(value: Value) -> impl Future<Output = JsResult<Value>> {
         waiting: false,
     }
 }
+
+pub fn promise_function() -> Value {
+    let ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Promise constructor cannot be invoked without 'new'")));
+        }
+        construct(args.first().cloned().unwrap_or(Value::Undefined))
+    });
+    let set_fn = |name: &str, f: fn(&[Value]) -> JsResult<Value>| {
+        let _ = super::set_property(&ctor, &Value::text_vec(name.encode_utf16().collect()), Value::function(f), false);
+    };
+    set_fn("resolve", |args| Ok(resolved(args.first().cloned().unwrap_or(Value::Undefined))));
+    set_fn("reject", |args| Ok(rejected(args.first().cloned().unwrap_or(Value::Undefined))));
+    set_fn("withResolvers", |_| {
+        let p = PromiseHandle::default();
+        let called = Rc::new(Cell::new(false));
+        let res = {
+            let p = p.clone();
+            let called = called.clone();
+            Value::function(move |args| {
+                if !called.replace(true) {
+                    p.resolve(args.first().cloned().unwrap_or(Value::Undefined));
+                }
+                Ok(Value::Undefined)
+            })
+        };
+        let rej = {
+            let p = p.clone();
+            let called = called.clone();
+            Value::function(move |args| {
+                if !called.replace(true) {
+                    p.settle(Err(JsError::Thrown(args.first().cloned().unwrap_or(Value::Undefined))));
+                }
+                Ok(Value::Undefined)
+            })
+        };
+        let obj = Value::object();
+        super::set_property(&obj, &Value::text_vec("promise".encode_utf16().collect()), Value::Promise(p), false)?;
+        super::set_property(&obj, &Value::text_vec("resolve".encode_utf16().collect()), res, false)?;
+        super::set_property(&obj, &Value::text_vec("reject".encode_utf16().collect()), rej, false)?;
+        Ok(obj)
+    });
+    set_fn("try", |args| {
+        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+        let rest = args.get(1..).unwrap_or(&[]);
+        match cb.call(rest) {
+            Ok(v) => Ok(resolved(v)),
+            Err(JsError::Thrown(v)) => Ok(rejected(v)),
+            Err(e) => Ok(rejected(Value::error("Error", e.to_string()))),
+        }
+    });
+    set_fn("all", |args| {
+        let iterable = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut iter = match super::get_iterator(&iterable) {
+            Ok(it) => it,
+            Err(JsError::Thrown(e)) => return Ok(rejected(e)),
+            Err(e) => return Err(e),
+        };
+        let mut items = Vec::new();
+        while let Some(item) = iter.step()? { items.push(item); }
+        if items.is_empty() { return Ok(resolved(Value::array(Vec::new()))); }
+        let out = PromiseHandle::default();
+        let results = Rc::new(RefCell::new(vec![Value::Undefined; items.len()]));
+        let remaining = Rc::new(Cell::new(items.len()));
+        for (i, item) in items.into_iter().enumerate() {
+            let p = match item {
+                Value::Promise(p) => p,
+                other => {
+                    let p = PromiseHandle::default();
+                    p.resolve(other);
+                    p
+                }
+            };
+            let out_c = out.clone();
+            let res_c = results.clone();
+            let rem_c = remaining.clone();
+            p.observe(move |r| match r {
+                Ok(v) => {
+                    res_c.borrow_mut()[i] = v;
+                    let left = rem_c.get() - 1;
+                    rem_c.set(left);
+                    if left == 0 {
+                        let final_vec = res_c.borrow().clone();
+                        out_c.resolve(Value::array(final_vec));
+                    }
+                }
+                Err(e) => out_c.settle(Err(e)),
+            });
+        }
+        Ok(Value::Promise(out))
+    });
+    set_fn("race", |args| {
+        let iterable = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut iter = match super::get_iterator(&iterable) {
+            Ok(it) => it,
+            Err(JsError::Thrown(e)) => return Ok(rejected(e)),
+            Err(e) => return Err(e),
+        };
+        let out = PromiseHandle::default();
+        while let Some(item) = iter.step()? {
+            let p = match item {
+                Value::Promise(p) => p,
+                other => {
+                    let p = PromiseHandle::default();
+                    p.resolve(other);
+                    p
+                }
+            };
+            let out_c = out.clone();
+            p.observe(move |r| out_c.settle(r));
+        }
+        Ok(Value::Promise(out))
+    });
+    set_fn("allSettled", |args| {
+        let iterable = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut iter = match super::get_iterator(&iterable) {
+            Ok(it) => it,
+            Err(JsError::Thrown(e)) => return Ok(rejected(e)),
+            Err(e) => return Err(e),
+        };
+        let mut items = Vec::new();
+        while let Some(item) = iter.step()? { items.push(item); }
+        if items.is_empty() { return Ok(resolved(Value::array(Vec::new()))); }
+        let out = PromiseHandle::default();
+        let results = Rc::new(RefCell::new(vec![Value::Undefined; items.len()]));
+        let remaining = Rc::new(Cell::new(items.len()));
+        for (i, item) in items.into_iter().enumerate() {
+            let p = match item {
+                Value::Promise(p) => p,
+                other => {
+                    let p = PromiseHandle::default();
+                    p.resolve(other);
+                    p
+                }
+            };
+            let out_c = out.clone();
+            let res_c = results.clone();
+            let rem_c = remaining.clone();
+            p.observe(move |r| {
+                let entry = Value::object();
+                match r {
+                    Ok(v) => {
+                        let _ = super::set_property(&entry, &Value::text_vec("status".encode_utf16().collect()), Value::text_vec("fulfilled".encode_utf16().collect()), false);
+                        let _ = super::set_property(&entry, &Value::text_vec("value".encode_utf16().collect()), v, false);
+                    }
+                    Err(e) => {
+                        let reason = match e {
+                            JsError::Thrown(v) => v,
+                            JsError::Runtime(m) => Value::error("Error", m),
+                        };
+                        let _ = super::set_property(&entry, &Value::text_vec("status".encode_utf16().collect()), Value::text_vec("rejected".encode_utf16().collect()), false);
+                        let _ = super::set_property(&entry, &Value::text_vec("reason".encode_utf16().collect()), reason, false);
+                    }
+                }
+                res_c.borrow_mut()[i] = entry;
+                let left = rem_c.get() - 1;
+                rem_c.set(left);
+                if left == 0 {
+                    let final_vec = res_c.borrow().clone();
+                    out_c.resolve(Value::array(final_vec));
+                }
+            });
+        }
+        Ok(Value::Promise(out))
+    });
+    set_fn("any", |args| {
+        let iterable = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut iter = match super::get_iterator(&iterable) {
+            Ok(it) => it,
+            Err(JsError::Thrown(e)) => return Ok(rejected(e)),
+            Err(e) => return Err(e),
+        };
+        let mut items = Vec::new();
+        while let Some(item) = iter.step()? { items.push(item); }
+        if items.is_empty() {
+            return Ok(rejected(Value::error("AggregateError", "All promises were rejected")));
+        }
+        let out = PromiseHandle::default();
+        let errors = Rc::new(RefCell::new(vec![Value::Undefined; items.len()]));
+        let remaining = Rc::new(Cell::new(items.len()));
+        for (i, item) in items.into_iter().enumerate() {
+            let p = match item {
+                Value::Promise(p) => p,
+                other => {
+                    let p = PromiseHandle::default();
+                    p.resolve(other);
+                    p
+                }
+            };
+            let out_c = out.clone();
+            let err_c = errors.clone();
+            let rem_c = remaining.clone();
+            p.observe(move |r| match r {
+                Ok(v) => out_c.resolve(v),
+                Err(e) => {
+                    let reason = match e {
+                        JsError::Thrown(v) => v,
+                        JsError::Runtime(m) => Value::error("Error", m),
+                    };
+                    err_c.borrow_mut()[i] = reason;
+                    let left = rem_c.get() - 1;
+                    rem_c.set(left);
+                    if left == 0 {
+                        let err = super::create_error("AggregateError", Some(Value::text_vec("All promises were rejected".encode_utf16().collect())), None);
+                        let _ = super::set_property(&err, &Value::text_vec("errors".encode_utf16().collect()), Value::array(err_c.borrow().clone()), false);
+                        out_c.settle(Err(JsError::Thrown(err)));
+                    }
+                }
+            });
+        }
+        Ok(Value::Promise(out))
+    });
+    ctor
+}

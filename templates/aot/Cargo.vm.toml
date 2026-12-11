@@ -11,6 +11,7 @@ parser = ["dep:boa_ast", "dep:boa_interner", "dep:boa_parser"]
 [dependencies]
 ryu-js = "=1.0.4"
 num-bigint = "=0.4.8"
+regress = "=0.12.0"
 boa_ast = { version = "=0.22.0", optional = true }
 boa_interner = { version = "=0.22.0", optional = true }
 boa_parser = { version = "=0.22.0", optional = true }

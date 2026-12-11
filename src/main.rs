@@ -428,6 +428,26 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             src.join("typed_array.rs"),
             include_str!("../templates/aot/typed_array.rs"),
         )?;
+        fs::write(
+            src.join("gc.rs"),
+            include_str!("../templates/aot/gc.rs"),
+        )?;
+        fs::write(
+            src.join("collections.rs"),
+            include_str!("../templates/aot/collections.rs"),
+        )?;
+        fs::write(
+            src.join("regexp.rs"),
+            include_str!("../templates/aot/regexp.rs"),
+        )?;
+        fs::write(
+            src.join("date.rs"),
+            include_str!("../templates/aot/date.rs"),
+        )?;
+        fs::write(
+            src.join("generator.rs"),
+            include_str!("../templates/aot/generator.rs"),
+        )?;
         if program.uses_ferric_vm {
             fs::write(
                 src.join("ferric_vm.rs"),

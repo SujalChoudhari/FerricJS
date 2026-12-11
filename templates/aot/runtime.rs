@@ -17,6 +17,16 @@ pub mod promise;
 pub mod modules;
 #[path = "typed_array.rs"]
 pub mod typed_array;
+#[path = "gc.rs"]
+pub mod gc;
+#[path = "collections.rs"]
+pub mod collections;
+#[path = "regexp.rs"]
+pub mod regexp;
+#[path = "date.rs"]
+pub mod date;
+#[path = "generator.rs"]
+pub mod generator;
 
 pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
 pub type TypedArrayHandle = Rc<typed_array::TypedArrayData>;
@@ -783,6 +793,7 @@ thread_local! {
         (prototype, constructor)
     };
     static REFLECT_OBJECT: Value = make_reflect_object();
+    static PROXY_CONSTRUCTOR: Value = make_proxy_constructor();
     static GLOBAL_BUILTINS_INIT: Cell<bool> = const { Cell::new(false) };
     static GLOBAL_THIS: Value = {
         let global = Value::object();
@@ -924,6 +935,72 @@ impl ObjectStorage {
             .filter(|id| include_hidden || symbols.attributes(*id).enumerable)
             .collect()
     }
+
+    pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
+        for v in self.values.values() {
+            v.trace_gc(out);
+        }
+        if let Some(proto) = &self.prototype {
+            proto.trace_gc(out);
+        }
+        if let Some(accessors) = &self.accessors {
+            for acc in accessors.values() {
+                acc.getter.trace_gc(out);
+                acc.setter.trace_gc(out);
+            }
+        }
+        if let Some(symbols) = &self.symbols {
+            for v in symbols.values.values() {
+                v.trace_gc(out);
+            }
+            for acc in symbols.accessors.values() {
+                acc.getter.trace_gc(out);
+                acc.setter.trace_gc(out);
+            }
+        }
+        if let Some(priv_fields) = &self.private_fields {
+            for v in priv_fields.values() {
+                v.trace_gc(out);
+            }
+        }
+    }
+
+    pub(crate) fn clear_for_gc(&mut self) {
+        self.values.clear();
+        self.insertion_order.clear();
+        self.attributes = None;
+        self.accessors = None;
+        self.symbols = None;
+        self.private_fields = None;
+        self.global_bindings.clear();
+        self.prototype = None;
+        self.boxed_primitive = None;
+    }
+}
+
+impl ArrayData {
+    pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
+        if let ArrayStorage::General(items) = &*self.elements.borrow() {
+            for v in items {
+                v.trace_gc(out);
+            }
+        }
+        if let Some(sparse) = self.sparse.borrow().as_ref() {
+            for v in sparse.values.values() {
+                v.trace_gc(out);
+            }
+        }
+        if let Some(named) = self.named.borrow().as_ref() {
+            named.trace_gc(out);
+        }
+    }
+
+    pub(crate) fn clear_for_gc(&self) {
+        *self.elements.borrow_mut() = ArrayStorage::General(Vec::new());
+        *self.sparse.borrow_mut() = None;
+        *self.named.borrow_mut() = None;
+        *self.indexed.borrow_mut() = None;
+    }
 }
 
 pub struct FxHasher(u64);
@@ -1032,6 +1109,43 @@ pub enum Value {
     ArrayBuffer(ArrayBufferHandle),
     TypedArray(TypedArrayHandle),
     DataView(DataViewHandle),
+    Proxy(Rc<ProxyData>),
+    Map(Rc<RefCell<collections::MapData>>),
+    Set(Rc<RefCell<collections::SetData>>),
+    WeakMap(Rc<RefCell<collections::WeakMapData>>),
+    WeakSet(Rc<RefCell<collections::WeakSetData>>),
+    WeakRef(Rc<collections::WeakRefData>),
+    FinalizationRegistry(Rc<collections::FinalizationRegistryData>),
+    RegExp(Rc<regexp::RegExpData>),
+    Date(Rc<date::DateData>),
+}
+
+pub struct ProxyData {
+    target: RefCell<Option<Value>>,
+    handler: RefCell<Option<Value>>,
+    pub callable: bool,
+    pub constructable: bool,
+}
+
+impl ProxyData {
+    fn parts(&self) -> JsResult<(Value, Value)> {
+        match (self.target.borrow().as_ref(), self.handler.borrow().as_ref()) {
+            (Some(t), Some(h)) => Ok((t.clone(), h.clone())),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "Cannot perform operation on a revoked Proxy"))),
+        }
+    }
+
+    fn trap(&self, name: &str) -> JsResult<(Value, Value, Option<Value>)> {
+        let (target, handler) = self.parts()?;
+        let trap_val = get(&handler, &Value::text_vec(name.encode_utf16().collect()))?;
+        if matches!(trap_val, Value::Undefined | Value::Null) {
+            return Ok((target, handler, None));
+        }
+        if !trap_val.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", format!("Proxy trap {name} is not callable"))));
+        }
+        Ok((target, handler, Some(trap_val)))
+    }
 }
 
 impl Value {
@@ -1044,6 +1158,7 @@ impl Value {
             Self::Text(_) => "string",
             Self::Symbol(_) => "symbol",
             Self::Function(_) => "function",
+            Self::Proxy(p) if p.callable => "function",
             _ => "object",
         };
         Self::text_vec(name.encode_utf16().collect())
@@ -1094,9 +1209,29 @@ impl Value {
         self.call_with_receiver(Self::Undefined, args)
     }
 
+    pub fn is_callable(&self) -> bool {
+        matches!(self, Self::Function(_)) || matches!(self, Self::Proxy(p) if p.callable)
+    }
+
+    pub fn is_constructor(&self) -> bool {
+        matches!(self, Self::Function(f) if f.constructable)
+            || matches!(self, Self::Proxy(p) if p.constructable)
+    }
+
     pub fn call_with_receiver(self, receiver: Self, args: &[Value]) -> JsResult<Value> {
         match self {
             Self::Function(function) => (function.body)(receiver, Self::Undefined, args),
+            Self::Proxy(proxy) => {
+                if !proxy.callable {
+                    return Err(JsError::Thrown(Self::error("TypeError", "Proxy target is not callable")));
+                }
+                let (target, handler, trap) = proxy.trap("apply")?;
+                if let Some(trap) = trap {
+                    trap.call_with_receiver(handler, &[target, receiver, Value::array(args.to_vec())])
+                } else {
+                    target.call_with_receiver(receiver, args)
+                }
+            }
             _ => Err(JsError::Thrown(Self::error("TypeError", "value is not a function"))),
         }
     }
@@ -1107,6 +1242,20 @@ impl Value {
     }
 
     pub fn construct_with_target(self, new_target: &Value, args: &[Value]) -> JsResult<Value> {
+        if let Self::Proxy(proxy) = &self {
+            if !proxy.constructable {
+                return Err(JsError::Thrown(Self::error("TypeError", "Proxy target is not a constructor")));
+            }
+            let (target, handler, trap) = proxy.trap("construct")?;
+            if let Some(trap) = trap {
+                let result = trap.call_with_receiver(handler, &[target, Value::array(args.to_vec()), new_target.clone()])?;
+                if !result.is_object() {
+                    return Err(JsError::Thrown(Self::error("TypeError", "Proxy construct trap must return an object")));
+                }
+                return Ok(result);
+            }
+            return target.construct_with_target(new_target, args);
+        }
         let Self::Function(function) = &self else {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
         };
@@ -1128,7 +1277,36 @@ impl Value {
     fn is_object(&self) -> bool {
         matches!(self, Self::Array(_) | Self::Object(_) | Self::Function(_) |
             Self::Error(_) | Self::Namespace(_) | Self::Promise(_) |
-            Self::ArrayBuffer(_) | Self::TypedArray(_) | Self::DataView(_))
+            Self::ArrayBuffer(_) | Self::TypedArray(_) | Self::DataView(_) | Self::Proxy(_) |
+            Self::Map(_) | Self::Set(_) | Self::WeakMap(_) | Self::WeakSet(_) |
+            Self::WeakRef(_) | Self::FinalizationRegistry(_) | Self::RegExp(_) | Self::Date(_))
+    }
+
+    pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Object(o) | Self::Error(o) => out.push(Rc::as_ptr(o) as usize),
+            Self::Array(a) => out.push(Rc::as_ptr(&a.0) as usize),
+            Self::Proxy(p) => out.push(Rc::as_ptr(p) as usize),
+            Self::Map(m) => out.push(Rc::as_ptr(m) as usize),
+            Self::Set(s) => out.push(Rc::as_ptr(s) as usize),
+            Self::Function(f) => {
+                f.properties.borrow().trace_gc(out);
+                if let Some(parent) = &f.parent {
+                    parent.trace_gc(out);
+                }
+            }
+            Self::ArrayBuffer(b) => b.properties.borrow().trace_gc(out),
+            Self::TypedArray(t) => {
+                out.push(Rc::as_ptr(&t.buffer) as usize);
+                t.properties.borrow().trace_gc(out);
+            }
+            Self::DataView(d) => d.properties.borrow().trace_gc(out),
+            Self::WeakMap(wm) => wm.borrow().properties.borrow().trace_gc(out),
+            Self::WeakSet(ws) => ws.borrow().properties.borrow().trace_gc(out),
+            Self::WeakRef(wr) => wr.properties.borrow().trace_gc(out),
+            Self::FinalizationRegistry(fr) => fr.properties.borrow().trace_gc(out),
+            _ => {}
+        }
     }
 
     #[inline]
@@ -1158,10 +1336,12 @@ impl Value {
     }
 
     pub fn object() -> Self {
-        OBJECT_INTRINSICS.with(|(prototype, _)| Self::Object(Rc::new(RefCell::new(ObjectStorage {
+        let obj = OBJECT_INTRINSICS.with(|(prototype, _)| Rc::new(RefCell::new(ObjectStorage {
             prototype: Some(Value::Object(prototype.clone())),
             ..ObjectStorage::default()
-        }))))
+        })));
+        gc::register_object(&obj);
+        Self::Object(obj)
     }
 
     pub fn truthy(&self) -> bool {
@@ -1257,6 +1437,15 @@ impl Value {
             (Self::ArrayBuffer(a), Self::ArrayBuffer(b)) => Rc::ptr_eq(a, b),
             (Self::TypedArray(a), Self::TypedArray(b)) => Rc::ptr_eq(a, b),
             (Self::DataView(a), Self::DataView(b)) => Rc::ptr_eq(a, b),
+            (Self::Proxy(a), Self::Proxy(b)) => Rc::ptr_eq(a, b),
+            (Self::Map(a), Self::Map(b)) => Rc::ptr_eq(a, b),
+            (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
+            (Self::WeakMap(a), Self::WeakMap(b)) => Rc::ptr_eq(a, b),
+            (Self::WeakSet(a), Self::WeakSet(b)) => Rc::ptr_eq(a, b),
+            (Self::WeakRef(a), Self::WeakRef(b)) => Rc::ptr_eq(a, b),
+            (Self::FinalizationRegistry(a), Self::FinalizationRegistry(b)) => Rc::ptr_eq(a, b),
+            (Self::RegExp(a), Self::RegExp(b)) => Rc::ptr_eq(a, b),
+            (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1289,6 +1478,37 @@ pub fn global_this() -> Value {
                     ("Math", math_object()),
                     ("JSON", json_object()),
                     ("Reflect", reflect_object()),
+                    ("Proxy", proxy_function()),
+                    ("Map", collections::map_function()),
+                    ("Set", collections::set_function()),
+                    ("WeakMap", collections::weakmap_function()),
+                    ("WeakSet", collections::weakset_function()),
+                    ("WeakRef", collections::weakref_function()),
+                    ("FinalizationRegistry", collections::finalization_registry_function()),
+                    ("RegExp", regexp::regexp_function()),
+                    ("Date", date::date_function()),
+                    ("Promise", promise::promise_function()),
+                    ("AggregateError", date::aggregate_error_constructor()),
+                    ("SuppressedError", date::suppressed_error_constructor()),
+                    ("isNaN", Value::function(date::global_is_nan).with_builtin_signature("isNaN", 1)),
+                    ("isFinite", Value::function(date::global_is_finite).with_builtin_signature("isFinite", 1)),
+                    ("parseFloat", Value::function(date::global_parse_float).with_builtin_signature("parseFloat", 1)),
+                    ("encodeURI", Value::function(|args| {
+                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+                        Ok(Value::text_vec(date::encode_uri_impl(&s, false)?.encode_utf16().collect()))
+                    }).with_builtin_signature("encodeURI", 1)),
+                    ("decodeURI", Value::function(|args| {
+                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+                        Ok(Value::text_vec(date::decode_uri_impl(&s)?.encode_utf16().collect()))
+                    }).with_builtin_signature("decodeURI", 1)),
+                    ("encodeURIComponent", Value::function(|args| {
+                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+                        Ok(Value::text_vec(date::encode_uri_impl(&s, true)?.encode_utf16().collect()))
+                    }).with_builtin_signature("encodeURIComponent", 1)),
+                    ("decodeURIComponent", Value::function(|args| {
+                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+                        Ok(Value::text_vec(date::decode_uri_impl(&s)?.encode_utf16().collect()))
+                    }).with_builtin_signature("decodeURIComponent", 1)),
                     ("ArrayBuffer", typed_array::array_buffer_function()),
                     ("SharedArrayBuffer", typed_array::shared_array_buffer_function()),
                     ("DataView", typed_array::data_view_function()),
@@ -1664,7 +1884,7 @@ fn length_key(key: &[u16]) -> bool {
 #[derive(Clone)]
 pub struct ArrayHandle(Rc<ArrayData>);
 
-struct ArrayData {
+pub struct ArrayData {
     elements: RefCell<ArrayStorage>,
     named: RefCell<Option<Box<ObjectStorage>>>,
     indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
@@ -1740,14 +1960,16 @@ fn array_length_number(value: &Value) -> JsResult<usize> {
 
 impl ArrayHandle {
     fn new(storage: ArrayStorage) -> Self {
-        Self(Rc::new(ArrayData {
+        let arr = Rc::new(ArrayData {
             elements: RefCell::new(storage),
             named: RefCell::new(None),
             indexed: RefCell::new(None),
             length_read_only: Cell::new(false),
             non_extensible: Cell::new(false),
             sparse: RefCell::new(None),
-        }))
+        });
+        gc::register_array(&arr);
+        Self(arr)
     }
 
     fn named(&self, key: &[u16]) -> Option<Value> {
@@ -2125,6 +2347,15 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 }
 
 pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = target {
+        let key_owned = property_key(key.clone())?;
+        let key_val = key_owned.into_value();
+        let (inner_target, handler, trap) = proxy.trap("get")?;
+        if let Some(trap) = trap {
+            return trap.call_with_receiver(handler, &[inner_target, key_val, receiver.clone()]);
+        }
+        return get_with_receiver(&inner_target, &key_val, receiver);
+    }
     let key = match key {
         Value::Text(text) => OwnedPropKey::Text(text.clone()),
         Value::Symbol(id) => OwnedPropKey::Symbol(*id),
@@ -2251,7 +2482,11 @@ fn make_function_intrinsics() -> (Value, Value) {
 }
 
 pub fn error_constructor(name: &'static str) -> Value {
-    ERROR_INTRINSICS.with(|intrinsics| intrinsics[name].clone())
+    match name {
+        "AggregateError" => date::aggregate_error_constructor(),
+        "SuppressedError" => date::suppressed_error_constructor(),
+        _ => ERROR_INTRINSICS.with(|intrinsics| intrinsics[name].clone()),
+    }
 }
 
 fn make_error_intrinsics() -> HashMap<&'static str, Value> {
@@ -2444,6 +2679,15 @@ fn object_to_string(value: &Value) -> Value {
         Value::ArrayBuffer(buf) => if buf.shared { "SharedArrayBuffer" } else { "ArrayBuffer" },
         Value::TypedArray(ta) => ta.kind.name(),
         Value::DataView(_) => "DataView",
+        Value::Proxy(p) => if p.callable { "Function" } else { "Object" },
+        Value::Map(_) => "Map",
+        Value::Set(_) => "Set",
+        Value::WeakMap(_) => "WeakMap",
+        Value::WeakSet(_) => "WeakSet",
+        Value::WeakRef(_) => "WeakRef",
+        Value::FinalizationRegistry(_) => "FinalizationRegistry",
+        Value::RegExp(_) => "RegExp",
+        Value::Date(_) => "Date",
         Value::Namespace(_) => "Module",
         Value::Object(object) => match &object.borrow().boxed_primitive {
             Some(Value::Bool(_)) => "Boolean",
@@ -2619,11 +2863,23 @@ fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
         Value::ArrayBuffer(buf) => Some(&buf.properties),
         Value::TypedArray(ta) => Some(&ta.properties),
         Value::DataView(dv) => Some(&dv.properties),
+        Value::RegExp(re) => Some(&re.properties),
+        Value::Date(d) => Some(&d.properties),
+        Value::Map(m) => None, // handled via RefCell borrow below when needed
         _ => None,
     }
 }
 
-fn is_extensible(target: &Value) -> bool {
+pub fn is_extensible(target: &Value) -> bool {
+    if let Value::Proxy(proxy) = target {
+        if let Ok((inner, handler, trap)) = proxy.trap("isExtensible") {
+            if let Some(trap) = trap {
+                return trap.call_with_receiver(handler, &[inner]).is_ok_and(|v| v.truthy());
+            }
+            return is_extensible(&inner);
+        }
+        return false;
+    }
     if let Some(storage) = ordinary_storage(target) {
         return !storage.borrow().non_extensible;
     }
@@ -2635,6 +2891,17 @@ fn is_extensible(target: &Value) -> bool {
 }
 
 fn prevent_extensions(target: Value) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = &target {
+        let (inner, handler, trap) = proxy.trap("preventExtensions")?;
+        if let Some(trap) = trap {
+            if !trap.call_with_receiver(handler, &[inner])?.truthy() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy preventExtensions trap returned falsy")));
+            }
+            return Ok(target);
+        }
+        prevent_extensions(inner)?;
+        return Ok(target);
+    }
     if let Value::Function(function) = &target {
         function.ensure_prototype();
     }
@@ -2776,6 +3043,17 @@ pub fn object_create(prototype: Value) -> JsResult<Value> {
 }
 
 pub fn get_prototype_of(value: Value) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = &value {
+        let (inner, handler, trap) = proxy.trap("getPrototypeOf")?;
+        if let Some(trap) = trap {
+            let proto = trap.call_with_receiver(handler, &[inner])?;
+            if !proto.is_object() && !matches!(proto, Value::Null) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy getPrototypeOf trap must return an object or null")));
+            }
+            return Ok(proto);
+        }
+        return get_prototype_of(inner);
+    }
     match value {
         Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
         Value::Array(_) => Ok(array_prototype()),
@@ -2783,6 +3061,14 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::TypedArray(ta) => Ok(ta.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::DataView(dv) => Ok(dv.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::Map(m) => Ok(m.borrow().properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::Set(s) => Ok(s.borrow().properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::WeakMap(wm) => Ok(wm.borrow().properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::WeakSet(ws) => Ok(ws.borrow().properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::WeakRef(wr) => Ok(wr.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::FinalizationRegistry(fr) => Ok(fr.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::RegExp(re) => Ok(re.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::Date(d) => Ok(d.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Namespace(_) => Ok(Value::Null),
         Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_) => Ok(primitive_prototype(&value).unwrap()),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),
@@ -2791,6 +3077,20 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
 }
 
 pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = &target {
+        if !prototype.is_object() && !matches!(prototype, Value::Null) {
+            return Err(JsError::Thrown(Value::error("TypeError", "prototype must be an object or null")));
+        }
+        let (inner, handler, trap) = proxy.trap("setPrototypeOf")?;
+        if let Some(trap) = trap {
+            if !trap.call_with_receiver(handler, &[inner, prototype])?.truthy() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy setPrototypeOf trap returned falsy")));
+            }
+            return Ok(target);
+        }
+        set_prototype_of(inner, prototype)?;
+        return Ok(target);
+    }
     if matches!(target, Value::Undefined | Value::Null) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot set prototype of null or undefined")));
     }
@@ -2865,6 +3165,7 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::TypedArray(ta) => Ok(ta.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::DataView(dv) => Ok(dv.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::RegExp(re) => Ok(re.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(false),
         },
@@ -2899,6 +3200,7 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             }
             Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().get(key).is_some()),
             Value::DataView(dv) => Ok(dv.properties.borrow().get(key).is_some()),
+            Value::RegExp(re) => Ok(re.properties.borrow().get(key).is_some()),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             Value::Number(_) | Value::Bool(_) | Value::BigInt(_) | Value::Symbol(_) | Value::Promise(_) => Ok(false),
             _ => Err("own property checks for this value are outside the native subset".into()),
@@ -3009,6 +3311,7 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
             Value::ArrayBuffer(buf) => Ok(stored_symbol_property(&buf.properties.borrow(), id)),
             Value::TypedArray(ta) => Ok(stored_symbol_property(&ta.properties.borrow(), id)),
             Value::DataView(dv) => Ok(stored_symbol_property(&dv.properties.borrow(), id)),
+            Value::RegExp(re) => Ok(stored_symbol_property(&re.properties.borrow(), id)),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(None),
         },
@@ -3061,6 +3364,7 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
             }
             Value::ArrayBuffer(buf) => stored_property(&buf.properties.borrow(), key),
             Value::DataView(dv) => stored_property(&dv.properties.borrow(), key),
+            Value::RegExp(re) => stored_property(&re.properties.borrow(), key),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(None),
         },
@@ -3072,6 +3376,18 @@ fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
     }
     let key = property_key(key)?;
+    if let Value::Proxy(proxy) = &target {
+        let key_val = key.clone().into_value();
+        let (inner, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
+        if let Some(trap) = trap {
+            let desc = trap.call_with_receiver(handler, &[inner, key_val])?;
+            if !desc.is_object() && !matches!(desc, Value::Undefined) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy getOwnPropertyDescriptor trap must return an object or undefined")));
+            }
+            return Ok(desc);
+        }
+        return get_own_property_descriptor(inner, key_val);
+    }
     Ok(own_property_key(&target, key.as_ref())?.map_or(Value::Undefined, OwnProperty::into_object))
 }
 
@@ -3238,6 +3554,27 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
 }
 
 fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpdate) -> JsResult<()> {
+    if let Value::Proxy(proxy) = target {
+        let key_val = key.clone().into_value();
+        let (inner, handler, trap) = proxy.trap("defineProperty")?;
+        if let Some(trap) = trap {
+            let desc = OwnProperty {
+                value: update.value.unwrap_or(Value::Undefined),
+                accessor: (update.getter.is_some() || update.setter.is_some()).then(|| Accessor {
+                    getter: update.getter.unwrap_or(Value::Undefined),
+                    setter: update.setter.unwrap_or(Value::Undefined),
+                }),
+                writable: update.writable.unwrap_or(false),
+                enumerable: update.enumerable.unwrap_or(false),
+                configurable: update.configurable.unwrap_or(false),
+            }.into_object();
+            if !trap.call_with_receiver(handler, &[inner, key_val, desc])?.truthy() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy defineProperty trap returned falsy")));
+            }
+            return Ok(());
+        }
+        return apply_property_update(&inner, key, update);
+    }
     if let (Value::Array(array), OwnedPropKey::Text(text)) = (target, &key) && length_key(text) {
         array.define_length(update)?;
         return Ok(());
@@ -3344,6 +3681,14 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
     if !target.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "in requires an object")));
     }
+    if let Value::Proxy(proxy) = &target {
+        let key_val = key.into_value();
+        let (inner, handler, trap) = proxy.trap("has")?;
+        if let Some(trap) = trap {
+            return Ok(Value::Bool(trap.call_with_receiver(handler, &[inner, key_val])?.truthy()));
+        }
+        return has_property(key_val, inner);
+    }
     while !matches!(target, Value::Null) {
         let owns = match (&target, key.as_ref()) {
             (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
@@ -3363,6 +3708,18 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
         return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a property of null or undefined")));
     }
     let key = property_key(key)?;
+    if let Value::Proxy(proxy) = &target {
+        let key_val = key.into_value();
+        let (inner, handler, trap) = proxy.trap("deleteProperty")?;
+        if let Some(trap) = trap {
+            let ok = trap.call_with_receiver(handler, &[inner, key_val])?.truthy();
+            if !ok && strict {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy deleteProperty trap returned falsy")));
+            }
+            return Ok(Value::Bool(ok));
+        }
+        return delete_property(inner, key_val, strict);
+    }
     let deleted = match (&target, key.as_ref()) {
         (Value::Object(object) | Value::Error(object), PropKey::Symbol(id)) => {
             object.borrow_mut().symbols.as_mut().is_none_or(|s| s.delete(id))
@@ -3474,6 +3831,14 @@ fn set_property_with_receiver(target: &Value, key: &Value, value: Value, receive
 }
 
 fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = target {
+        let key_val = key.into_value();
+        let (inner, handler, trap) = proxy.trap("set")?;
+        if let Some(trap) = trap {
+            return Ok(Value::Bool(trap.call_with_receiver(handler, &[inner, key_val, value, receiver.clone()])?.truthy()));
+        }
+        return reflect_set(&inner, property_key(key_val)?, value, receiver);
+    }
     if matches!(target, Value::Namespace(_)) {
         return Ok(Value::Bool(false));
     }
@@ -3519,6 +3884,18 @@ fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value
 }
 
 fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
+    if let Value::Proxy(proxy) = target {
+        let key_val = key.into_value();
+        let (inner, handler, trap) = proxy.trap("set")?;
+        if let Some(trap) = trap {
+            let ok = trap.call_with_receiver(handler, &[inner, key_val, value.clone(), receiver.clone()])?.truthy();
+            if !ok && strict {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy set trap returned falsy")));
+            }
+            return Ok(value);
+        }
+        return set_property_key_with_receiver(&inner, property_key(key_val)?, value, receiver, strict);
+    }
     if matches!(target, Value::Namespace(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
     }
@@ -3609,6 +3986,12 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
         }
         (Value::DataView(dv), OwnedPropKey::Text(key)) => {
             dv.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::RegExp(re), OwnedPropKey::Text(key)) => {
+            re.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::RegExp(re), OwnedPropKey::Symbol(id)) => {
+            re.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
         }
         (Value::TypedArray(ta), OwnedPropKey::Symbol(id)) => {
             ta.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
@@ -4196,12 +4579,22 @@ fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<V
         Value::Object(map) | Value::Error(map) => Ok(map.borrow().keys(include_hidden)),
         Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().keys(include_hidden)),
         Value::DataView(dv) => Ok(dv.properties.borrow().keys(include_hidden)),
+        Value::RegExp(re) => Ok(re.properties.borrow().keys(include_hidden)),
         Value::TypedArray(ta) => {
             let mut keys: Vec<_> = (0..ta.len())
                 .map(|i| Value::text_vec(i.to_string().encode_utf16().collect()))
                 .collect();
             keys.extend(ta.properties.borrow().keys(include_hidden));
             Ok(keys)
+        }
+        Value::Proxy(proxy) => {
+            let (inner, handler, trap) = proxy.trap("ownKeys")?;
+            if let Some(trap) = trap {
+                let list = trap.call_with_receiver(handler, &[inner])?;
+                let keys = create_list_from_array_like(list)?;
+                return Ok(keys.into_iter().filter(|k| matches!(k, Value::Text(_))).collect());
+            }
+            collect_own_property_keys(&inner, include_hidden)
         }
         Value::Function(function) => {
             if include_hidden {
@@ -4249,6 +4642,16 @@ fn collect_own_symbol_keys(target: &Value) -> JsResult<Vec<u64>> {
         Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().symbol_keys(true)),
         Value::TypedArray(ta) => Ok(ta.properties.borrow().symbol_keys(true)),
         Value::DataView(dv) => Ok(dv.properties.borrow().symbol_keys(true)),
+        Value::RegExp(re) => Ok(re.properties.borrow().symbol_keys(true)),
+        Value::Proxy(proxy) => {
+            let (inner, handler, trap) = proxy.trap("ownKeys")?;
+            if let Some(trap) = trap {
+                let list = trap.call_with_receiver(handler, &[inner])?;
+                let keys = create_list_from_array_like(list)?;
+                return Ok(keys.into_iter().filter_map(|k| if let Value::Symbol(id) = k { Some(id) } else { None }).collect());
+            }
+            collect_own_symbol_keys(&inner)
+        }
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
         _ => Ok(Vec::new()),
     }
@@ -5340,13 +5743,13 @@ fn make_reflect_object() -> Value {
             }),
             ("construct", 2, |args| {
                 let target = argument(args, 0);
-                if !matches!(&target, Value::Function(f) if f.constructable) {
+                if !target.is_constructor() {
                     return Err(JsError::Thrown(Value::error("TypeError", "Reflect.construct target is not a constructor")));
                 }
                 let arg_list = create_list_from_array_like(argument(args, 1))?;
                 let new_target = if args.len() >= 3 {
                     let nt = argument(args, 2);
-                    if !matches!(&nt, Value::Function(f) if f.constructable) {
+                    if !nt.is_constructor() {
                         return Err(JsError::Thrown(Value::error("TypeError", "Reflect.construct newTarget is not a constructor")));
                     }
                     nt
@@ -5389,6 +5792,16 @@ fn make_reflect_object() -> Value {
             }),
             ("ownKeys", 1, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.ownKeys")?;
+                if let Value::Proxy(proxy) = &target {
+                    let (inner, handler, trap) = proxy.trap("ownKeys")?;
+                    if let Some(trap) = trap {
+                        let list = trap.call_with_receiver(handler, &[inner])?;
+                        return Ok(Value::array(create_list_from_array_like(list)?));
+                    }
+                    let mut keys = collect_own_property_keys(&inner, true)?;
+                    keys.extend(collect_own_symbol_keys(&inner)?.into_iter().map(Value::Symbol));
+                    return Ok(Value::array(keys));
+                }
                 let mut keys = collect_own_property_keys(&target, true)?;
                 keys.extend(collect_own_symbol_keys(&target)?.into_iter().map(Value::Symbol));
                 Ok(Value::array(keys))
@@ -6218,4 +6631,56 @@ pub fn define_class_field(target: &Value, key: OwnedPropKey, value: Value) -> Js
         getter: None,
         setter: None,
     })
+}
+
+pub fn proxy_function() -> Value {
+    PROXY_CONSTRUCTOR.with(Clone::clone)
+}
+
+fn create_proxy(target: Value, handler: Value) -> JsResult<Rc<ProxyData>> {
+    if !target.is_object() || !handler.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot create proxy with a non-object as target or handler")));
+    }
+    let callable = target.is_callable();
+    let constructable = target.is_constructor();
+    let proxy = Rc::new(ProxyData {
+        target: RefCell::new(Some(target)),
+        handler: RefCell::new(Some(handler)),
+        callable,
+        constructable,
+    });
+    gc::register_proxy(&proxy);
+    Ok(proxy)
+}
+
+fn make_proxy_constructor() -> Value {
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor Proxy requires 'new'")));
+        }
+        Ok(Value::Proxy(create_proxy(argument(args, 0), argument(args, 1))?))
+    }).with_builtin_signature("Proxy", 2);
+    if let Value::Function(function) = &mut ctor {
+        let mut props = function.properties.borrow_mut();
+        props.insert_hidden(
+            JsText::Owned(Rc::new("revocable".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let proxy = create_proxy(argument(args, 0), argument(args, 1))?;
+                let proxy_revoke = proxy.clone();
+                let revoke = Value::compiled_function(false, move |_, _, _| {
+                    *proxy_revoke.target.borrow_mut() = None;
+                    *proxy_revoke.handler.borrow_mut() = None;
+                    Ok(Value::Undefined)
+                }).with_builtin_signature("", 0);
+                let result = Value::object();
+                if let Value::Object(storage) = &result {
+                    let mut storage = storage.borrow_mut();
+                    storage.insert(JsText::Owned(Rc::new("proxy".encode_utf16().collect())), Value::Proxy(proxy));
+                    storage.insert(JsText::Owned(Rc::new("revoke".encode_utf16().collect())), revoke);
+                }
+                Ok(result)
+            }).with_builtin_signature("revocable", 2),
+        );
+    }
+    ctor
 }

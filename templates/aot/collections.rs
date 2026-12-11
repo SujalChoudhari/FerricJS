@@ -1,0 +1,662 @@
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+
+use super::{
+    Accessor, ArrayData, JsError, JsResult, JsText, ObjectHandle, ObjectStorage,
+    PropertyAttributes, ProxyData, SYM_ITERATOR, SYM_TO_STRING_TAG, Value,
+    argument, gc, get_iterator, iter_result, object_prototype, promise,
+    typed_array::ArrayBufferData,
+};
+
+pub struct MapData {
+    pub entries: Vec<(Value, Value)>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+pub struct SetData {
+    pub entries: Vec<Value>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+#[derive(Clone)]
+pub enum WeakTarget {
+    Object(Weak<RefCell<ObjectStorage>>),
+    Array(Weak<ArrayData>),
+    Callable(Weak<super::Callable>),
+    Proxy(Weak<ProxyData>),
+    ArrayBuffer(Weak<ArrayBufferData>),
+    TypedArray(Weak<TypedArrayDataAlias>),
+    DataView(Weak<super::typed_array::DataViewData>),
+    Map(Weak<RefCell<MapData>>),
+    Set(Weak<RefCell<SetData>>),
+}
+
+type TypedArrayDataAlias = super::typed_array::TypedArrayData;
+
+impl WeakTarget {
+    pub fn from_value(value: &Value) -> JsResult<Self> {
+        match value {
+            Value::Object(o) | Value::Error(o) => Ok(Self::Object(Rc::downgrade(o))),
+            Value::Array(a) => Ok(Self::Array(Rc::downgrade(&a.0))),
+            Value::Function(f) => Ok(Self::Callable(Rc::downgrade(f))),
+            Value::Proxy(p) => Ok(Self::Proxy(Rc::downgrade(p))),
+            Value::ArrayBuffer(b) => Ok(Self::ArrayBuffer(Rc::downgrade(b))),
+            Value::TypedArray(t) => Ok(Self::TypedArray(Rc::downgrade(t))),
+            Value::DataView(d) => Ok(Self::DataView(Rc::downgrade(d))),
+            Value::Map(m) => Ok(Self::Map(Rc::downgrade(m))),
+            Value::Set(s) => Ok(Self::Set(Rc::downgrade(s))),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "Invalid value used as weak target"))),
+        }
+    }
+
+    pub fn ptr_id(&self) -> usize {
+        match self {
+            Self::Object(w) => w.as_ptr() as usize,
+            Self::Array(w) => w.as_ptr() as usize,
+            Self::Callable(w) => w.as_ptr() as usize,
+            Self::Proxy(w) => w.as_ptr() as usize,
+            Self::ArrayBuffer(w) => w.as_ptr() as usize,
+            Self::TypedArray(w) => w.as_ptr() as usize,
+            Self::DataView(w) => w.as_ptr() as usize,
+            Self::Map(w) => w.as_ptr() as usize,
+            Self::Set(w) => w.as_ptr() as usize,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::Object(w) => w.strong_count() > 0,
+            Self::Array(w) => w.strong_count() > 0,
+            Self::Callable(w) => w.strong_count() > 0,
+            Self::Proxy(w) => w.strong_count() > 0,
+            Self::ArrayBuffer(w) => w.strong_count() > 0,
+            Self::TypedArray(w) => w.strong_count() > 0,
+            Self::DataView(w) => w.strong_count() > 0,
+            Self::Map(w) => w.strong_count() > 0,
+            Self::Set(w) => w.strong_count() > 0,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Value> {
+        match self {
+            Self::Object(w) => w.upgrade().map(Value::Object),
+            Self::Array(w) => w.upgrade().map(|a| Value::Array(super::ArrayHandle(a))),
+            Self::Callable(w) => w.upgrade().map(Value::Function),
+            Self::Proxy(w) => w.upgrade().map(Value::Proxy),
+            Self::ArrayBuffer(w) => w.upgrade().map(Value::ArrayBuffer),
+            Self::TypedArray(w) => w.upgrade().map(Value::TypedArray),
+            Self::DataView(w) => w.upgrade().map(Value::DataView),
+            Self::Map(w) => w.upgrade().map(Value::Map),
+            Self::Set(w) => w.upgrade().map(Value::Set),
+        }
+    }
+}
+
+pub struct WeakMapData {
+    pub entries: Vec<(WeakTarget, Value)>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+pub struct WeakSetData {
+    pub entries: Vec<WeakTarget>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+pub struct WeakRefData {
+    pub target: WeakTarget,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+struct FinalizerEntry {
+    target: WeakTarget,
+    held_value: Value,
+    unregister_token: Option<usize>,
+}
+
+pub struct FinalizationRegistryData {
+    callback: Value,
+    entries: RefCell<Vec<FinalizerEntry>>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+fn same_value_zero(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
+        _ => a.equals(b),
+    }
+}
+
+fn js_text(s: &str) -> JsText {
+    JsText::Owned(Rc::new(s.encode_utf16().collect()))
+}
+
+thread_local! {
+    static MAP_INTRINSICS: (ObjectHandle, Value) = make_map_intrinsics();
+    static SET_INTRINSICS: (ObjectHandle, Value) = make_set_intrinsics();
+    static WEAKMAP_INTRINSICS: (ObjectHandle, Value) = make_weakmap_intrinsics();
+    static WEAKSET_INTRINSICS: (ObjectHandle, Value) = make_weakset_intrinsics();
+    static WEAKREF_INTRINSICS: (ObjectHandle, Value) = make_weakref_intrinsics();
+    static FINALIZATION_INTRINSICS: (ObjectHandle, Value) = make_finalization_intrinsics();
+}
+
+pub fn map_function() -> Value { MAP_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn map_prototype() -> Value { MAP_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn set_function() -> Value { SET_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn set_prototype() -> Value { SET_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn weakmap_function() -> Value { WEAKMAP_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn weakmap_prototype() -> Value { WEAKMAP_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn weakset_function() -> Value { WEAKSET_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn weakset_prototype() -> Value { WEAKSET_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn weakref_function() -> Value { WEAKREF_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn weakref_prototype() -> Value { WEAKREF_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn finalization_registry_function() -> Value { FINALIZATION_INTRINSICS.with(|(_, c)| c.clone()) }
+pub fn finalization_registry_prototype() -> Value { FINALIZATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+
+fn make_map_iterator(map: Rc<RefCell<MapData>>, kind: u8) -> Value {
+    let idx = Rc::new(std::cell::Cell::new(0usize));
+    let iter = Value::object();
+    let next = Value::compiled_function(false, move |_, _, _| {
+        let i = idx.get();
+        let entries = map.borrow().entries.clone();
+        if i >= entries.len() {
+            return Ok(iter_result(Value::Undefined, true));
+        }
+        idx.set(i + 1);
+        let (k, v) = &entries[i];
+        let out = match kind {
+            0 => k.clone(),
+            1 => v.clone(),
+            _ => Value::array(vec![k.clone(), v.clone()]),
+        };
+        Ok(iter_result(out, false))
+    }).with_builtin_signature("next", 0);
+    if let Value::Object(s) = &iter {
+        let mut s = s.borrow_mut();
+        s.insert_hidden(js_text("next"), next);
+        s.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_ITERATOR,
+            Value::compiled_function(false, |r, _, _| Ok(r)),
+            PropertyAttributes { writable: true, enumerable: false, configurable: true },
+        );
+    }
+    iter
+}
+
+fn make_set_iterator(set: Rc<RefCell<SetData>>, kind: u8) -> Value {
+    let idx = Rc::new(std::cell::Cell::new(0usize));
+    let iter = Value::object();
+    let next = Value::compiled_function(false, move |_, _, _| {
+        let i = idx.get();
+        let entries = set.borrow().entries.clone();
+        if i >= entries.len() {
+            return Ok(iter_result(Value::Undefined, true));
+        }
+        idx.set(i + 1);
+        let v = &entries[i];
+        let out = if kind == 2 { Value::array(vec![v.clone(), v.clone()]) } else { v.clone() };
+        Ok(iter_result(out, false))
+    }).with_builtin_signature("next", 0);
+    if let Value::Object(s) = &iter {
+        let mut s = s.borrow_mut();
+        s.insert_hidden(js_text("next"), next);
+        s.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_ITERATOR,
+            Value::compiled_function(false, |r, _, _| Ok(r)),
+            PropertyAttributes { writable: true, enumerable: false, configurable: true },
+        );
+    }
+    iter
+}
+
+fn make_map_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.define_accessor(
+        js_text("size"),
+        Accessor {
+            getter: Value::compiled_function(false, |r, _, _| {
+                let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "get Map.prototype.size requires a Map"))); };
+                Ok(Value::Number(m.borrow().entries.len() as f64))
+            }),
+            setter: Value::Undefined,
+        },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    proto.insert_hidden(js_text("get"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.get requires a Map"))); };
+        let key = argument(args, 0);
+        Ok(m.borrow().entries.iter().find(|(k, _)| same_value_zero(k, &key)).map_or(Value::Undefined, |(_, v)| v.clone()))
+    }).with_builtin_signature("get", 1));
+    proto.insert_hidden(js_text("set"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.set requires a Map"))); };
+        let mut key = argument(args, 0);
+        if let Value::Number(n) = key && n == 0.0 { key = Value::Number(0.0); }
+        let val = argument(args, 1);
+        let mut map = m.borrow_mut();
+        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+            slot.1 = val;
+        } else {
+            map.entries.push((key, val));
+        }
+        drop(map);
+        Ok(r)
+    }).with_builtin_signature("set", 2));
+    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.has requires a Map"))); };
+        let key = argument(args, 0);
+        Ok(Value::Bool(m.borrow().entries.iter().any(|(k, _)| same_value_zero(k, &key))))
+    }).with_builtin_signature("has", 1));
+    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.delete requires a Map"))); };
+        let key = argument(args, 0);
+        let mut map = m.borrow_mut();
+        if let Some(pos) = map.entries.iter().position(|(k, _)| same_value_zero(k, &key)) {
+            map.entries.remove(pos);
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }).with_builtin_signature("delete", 1));
+    proto.insert_hidden(js_text("clear"), Value::compiled_function(false, |r, _, _| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.clear requires a Map"))); };
+        m.borrow_mut().entries.clear();
+        Ok(Value::Undefined)
+    }).with_builtin_signature("clear", 0));
+    proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.forEach requires a Map"))); };
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "forEach callback is not callable"))); }
+        let this_arg = argument(args, 1);
+        let entries = m.borrow().entries.clone();
+        for (k, v) in entries {
+            cb.clone().call_with_receiver(this_arg.clone(), &[v, k, r.clone()])?;
+        }
+        Ok(Value::Undefined)
+    }).with_builtin_signature("forEach", 1));
+    for (name, kind) in [("keys", 0u8), ("values", 1), ("entries", 2)] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map iterator requires a Map"))); };
+            Ok(make_map_iterator(m, kind))
+        }).with_builtin_signature(name, 0));
+    }
+    let entries_fn = proto.get(&"entries".encode_utf16().collect::<Vec<_>>()).unwrap().clone();
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_ITERATOR, entries_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("Map".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor Map requires 'new'")));
+        }
+        let map = Rc::new(RefCell::new(MapData {
+            entries: Vec::new(),
+            properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+        }));
+        gc::register_map(&map);
+        let map_val = Value::Map(map.clone());
+        let init = argument(args, 0);
+        if !matches!(init, Value::Undefined | Value::Null) {
+            let mut iter = get_iterator(&init)?;
+            while let Some(item) = iter.step()? {
+                if !item.is_object() {
+                    let _ = iter.close();
+                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
+                }
+                let k = super::get(&item, &Value::Number(0.0))?;
+                let v = super::get(&item, &Value::Number(1.0))?;
+                let mut m = map.borrow_mut();
+                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| same_value_zero(ek, &k)) {
+                    slot.1 = v;
+                } else {
+                    m.entries.push((k, v));
+                }
+            }
+        }
+        Ok(map_val)
+    }).with_builtin_signature("Map", 0);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_set_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.define_accessor(
+        js_text("size"),
+        Accessor {
+            getter: Value::compiled_function(false, |r, _, _| {
+                let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "get Set.prototype.size requires a Set"))); };
+                Ok(Value::Number(s.borrow().entries.len() as f64))
+            }),
+            setter: Value::Undefined,
+        },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.add requires a Set"))); };
+        let mut val = argument(args, 0);
+        if let Value::Number(n) = val && n == 0.0 { val = Value::Number(0.0); }
+        let mut set = s.borrow_mut();
+        if !set.entries.iter().any(|v| same_value_zero(v, &val)) {
+            set.entries.push(val);
+        }
+        drop(set);
+        Ok(r)
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.has requires a Set"))); };
+        let val = argument(args, 0);
+        Ok(Value::Bool(s.borrow().entries.iter().any(|v| same_value_zero(v, &val))))
+    }).with_builtin_signature("has", 1));
+    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.delete requires a Set"))); };
+        let val = argument(args, 0);
+        let mut set = s.borrow_mut();
+        if let Some(pos) = set.entries.iter().position(|v| same_value_zero(v, &val)) {
+            set.entries.remove(pos);
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }).with_builtin_signature("delete", 1));
+    proto.insert_hidden(js_text("clear"), Value::compiled_function(false, |r, _, _| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.clear requires a Set"))); };
+        s.borrow_mut().entries.clear();
+        Ok(Value::Undefined)
+    }).with_builtin_signature("clear", 0));
+    proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.forEach requires a Set"))); };
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "forEach callback is not callable"))); }
+        let this_arg = argument(args, 1);
+        let entries = s.borrow().entries.clone();
+        for v in entries {
+            cb.clone().call_with_receiver(this_arg.clone(), &[v.clone(), v, r.clone()])?;
+        }
+        Ok(Value::Undefined)
+    }).with_builtin_signature("forEach", 1));
+    for (name, kind) in [("keys", 0u8), ("values", 1), ("entries", 2)] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set iterator requires a Set"))); };
+            Ok(make_set_iterator(s, kind))
+        }).with_builtin_signature(name, 0));
+    }
+    let values_fn = proto.get(&"values".encode_utf16().collect::<Vec<_>>()).unwrap().clone();
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_ITERATOR, values_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("Set".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor Set requires 'new'")));
+        }
+        let set = Rc::new(RefCell::new(SetData {
+            entries: Vec::new(),
+            properties: RefCell::new(ObjectStorage { prototype: Some(set_prototype()), ..ObjectStorage::default() }),
+        }));
+        gc::register_set(&set);
+        let set_val = Value::Set(set.clone());
+        let init = argument(args, 0);
+        if !matches!(init, Value::Undefined | Value::Null) {
+            let mut iter = get_iterator(&init)?;
+            while let Some(v) = iter.step()? {
+                let mut s = set.borrow_mut();
+                if !s.entries.iter().any(|ev| same_value_zero(ev, &v)) {
+                    s.entries.push(v);
+                }
+            }
+        }
+        Ok(set_val)
+    }).with_builtin_signature("Set", 0);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.insert_hidden(js_text("get"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.get requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Undefined); };
+        let id = target.ptr_id();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        Ok(map.entries.iter().find(|(k, _)| k.ptr_id() == id).map_or(Value::Undefined, |(_, v)| v.clone()))
+    }).with_builtin_signature("get", 1));
+    proto.insert_hidden(js_text("set"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.set requires a WeakMap"))); };
+        let target = WeakTarget::from_value(&argument(args, 0))?;
+        let id = target.ptr_id();
+        let val = argument(args, 1);
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.ptr_id() == id) {
+            slot.1 = val;
+        } else {
+            map.entries.push((target, val));
+        }
+        drop(map);
+        Ok(r)
+    }).with_builtin_signature("set", 2));
+    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.has requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.ptr_id();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        Ok(Value::Bool(map.entries.iter().any(|(k, _)| k.ptr_id() == id)))
+    }).with_builtin_signature("has", 1));
+    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.delete requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.ptr_id();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        if let Some(pos) = map.entries.iter().position(|(k, _)| k.ptr_id() == id) {
+            map.entries.remove(pos);
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }).with_builtin_signature("delete", 1));
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakMap".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakMap requires 'new'")));
+        }
+        let wm = Rc::new(RefCell::new(WeakMapData {
+            entries: Vec::new(),
+            properties: RefCell::new(ObjectStorage { prototype: Some(weakmap_prototype()), ..ObjectStorage::default() }),
+        }));
+        let init = argument(args, 0);
+        if !matches!(init, Value::Undefined | Value::Null) {
+            let mut iter = get_iterator(&init)?;
+            while let Some(item) = iter.step()? {
+                if !item.is_object() {
+                    let _ = iter.close();
+                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
+                }
+                let k = super::get(&item, &Value::Number(0.0))?;
+                let v = super::get(&item, &Value::Number(1.0))?;
+                let target = WeakTarget::from_value(&k)?;
+                let id = target.ptr_id();
+                let mut m = wm.borrow_mut();
+                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| ek.ptr_id() == id) {
+                    slot.1 = v;
+                } else {
+                    m.entries.push((target, v));
+                }
+            }
+        }
+        Ok(Value::WeakMap(wm))
+    }).with_builtin_signature("WeakMap", 0);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakSet(ws) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.add requires a WeakSet"))); };
+        let target = WeakTarget::from_value(&argument(args, 0))?;
+        let id = target.ptr_id();
+        let mut set = ws.borrow_mut();
+        set.entries.retain(WeakTarget::is_alive);
+        if !set.entries.iter().any(|k| k.ptr_id() == id) {
+            set.entries.push(target);
+        }
+        drop(set);
+        Ok(r)
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakSet(ws) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.has requires a WeakSet"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.ptr_id();
+        let mut set = ws.borrow_mut();
+        set.entries.retain(WeakTarget::is_alive);
+        Ok(Value::Bool(set.entries.iter().any(|k| k.ptr_id() == id)))
+    }).with_builtin_signature("has", 1));
+    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakSet(ws) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.delete requires a WeakSet"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.ptr_id();
+        let mut set = ws.borrow_mut();
+        set.entries.retain(WeakTarget::is_alive);
+        if let Some(pos) = set.entries.iter().position(|k| k.ptr_id() == id) {
+            set.entries.remove(pos);
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }).with_builtin_signature("delete", 1));
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakSet".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakSet requires 'new'")));
+        }
+        let ws = Rc::new(RefCell::new(WeakSetData {
+            entries: Vec::new(),
+            properties: RefCell::new(ObjectStorage { prototype: Some(weakset_prototype()), ..ObjectStorage::default() }),
+        }));
+        let init = argument(args, 0);
+        if !matches!(init, Value::Undefined | Value::Null) {
+            let mut iter = get_iterator(&init)?;
+            while let Some(v) = iter.step()? {
+                let target = WeakTarget::from_value(&v)?;
+                let id = target.ptr_id();
+                let mut s = ws.borrow_mut();
+                if !s.entries.iter().any(|k| k.ptr_id() == id) {
+                    s.entries.push(target);
+                }
+            }
+        }
+        Ok(Value::WeakSet(ws))
+    }).with_builtin_signature("WeakSet", 0);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_weakref_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.insert_hidden(js_text("deref"), Value::compiled_function(false, |r, _, _| {
+        let Value::WeakRef(wr) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakRef.prototype.deref requires a WeakRef"))); };
+        Ok(wr.target.upgrade().unwrap_or(Value::Undefined))
+    }).with_builtin_signature("deref", 0));
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakRef".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakRef requires 'new'")));
+        }
+        let target = WeakTarget::from_value(&argument(args, 0))?;
+        Ok(Value::WeakRef(Rc::new(WeakRefData {
+            target,
+            properties: RefCell::new(ObjectStorage { prototype: Some(weakref_prototype()), ..ObjectStorage::default() }),
+        })))
+    }).with_builtin_signature("WeakRef", 1);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_finalization_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.insert_hidden(js_text("register"), Value::compiled_function(false, |r, _, args| {
+        let Value::FinalizationRegistry(reg) = r else { return Err(JsError::Thrown(Value::error("TypeError", "FinalizationRegistry.prototype.register requires a FinalizationRegistry"))); };
+        let target = WeakTarget::from_value(&argument(args, 0))?;
+        let held_value = argument(args, 1);
+        if held_value.equals(&argument(args, 0)) {
+            return Err(JsError::Thrown(Value::error("TypeError", "target and holdings must not be same")));
+        }
+        let token = match args.get(2) {
+            None | Some(Value::Undefined) => None,
+            Some(v) => Some(WeakTarget::from_value(v)?.ptr_id()),
+        };
+        reg.entries.borrow_mut().push(FinalizerEntry { target, held_value, unregister_token: token });
+        Ok(Value::Undefined)
+    }).with_builtin_signature("register", 2));
+    proto.insert_hidden(js_text("unregister"), Value::compiled_function(false, |r, _, args| {
+        let Value::FinalizationRegistry(reg) = r else { return Err(JsError::Thrown(Value::error("TypeError", "FinalizationRegistry.prototype.unregister requires a FinalizationRegistry"))); };
+        let token_id = WeakTarget::from_value(&argument(args, 0))?.ptr_id();
+        let mut entries = reg.entries.borrow_mut();
+        let before = entries.len();
+        entries.retain(|e| e.unregister_token != Some(token_id));
+        Ok(Value::Bool(entries.len() != before))
+    }).with_builtin_signature("unregister", 1));
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("FinalizationRegistry".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor FinalizationRegistry requires 'new'")));
+        }
+        let callback = argument(args, 0);
+        if !callback.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", "FinalizationRegistry cleanup callback must be callable")));
+        }
+        let reg = Rc::new(FinalizationRegistryData {
+            callback,
+            entries: RefCell::new(Vec::new()),
+            properties: RefCell::new(ObjectStorage { prototype: Some(finalization_registry_prototype()), ..ObjectStorage::default() }),
+        });
+        let weak_reg = Rc::downgrade(&reg);
+        gc::register_finalizer(Box::new(move || {
+            let Some(reg) = weak_reg.upgrade() else { return; };
+            let mut entries = reg.entries.borrow_mut();
+            let mut dead = Vec::new();
+            entries.retain(|e| {
+                if e.target.is_alive() {
+                    true
+                } else {
+                    dead.push(e.held_value.clone());
+                    false
+                }
+            });
+            drop(entries);
+            for held in dead {
+                let cb = reg.callback.clone();
+                promise::enqueue(move || {
+                    let _ = cb.call(&[held]);
+                });
+            }
+        }));
+        Ok(Value::FinalizationRegistry(reg))
+    }).with_builtin_signature("FinalizationRegistry", 1);
+    if let Value::Function(f) = &mut ctor {
+        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}

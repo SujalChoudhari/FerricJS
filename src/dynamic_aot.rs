@@ -119,8 +119,8 @@ pub fn lower_module_body_with_vm(
     for item in items {
         match item {
             ModuleStatement::Item(item) => {
-                if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
-                    let value = compiler.closure(parameters, body, &locals, asynchronous, FunctionKind::Ordinary)?;
+                if let Some((symbol, parameters, body, asynchronous, generator)) = general_function(item) {
+                    let value = compiler.closure_gen(parameters, body, &locals, asynchronous, generator, FunctionKind::Ordinary)?;
                     let name = if symbol == Sym::DEFAULT_EXPORT {
                         "Value::static_text(&[100, 101, 102, 97, 117, 108, 116])".into()
                     } else {
@@ -465,16 +465,22 @@ fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
     None
 }
 
-fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterList, &FunctionBody, bool)> {
+fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterList, &FunctionBody, bool, bool)> {
     let StatementListItem::Declaration(declaration) = item else {
         return None;
     };
     match declaration.as_ref() {
         Declaration::FunctionDeclaration(function) => {
-            Some((function.name().sym(), function.parameters(), function.body(), false))
+            Some((function.name().sym(), function.parameters(), function.body(), false, false))
         }
         Declaration::AsyncFunctionDeclaration(function) => {
-            Some((function.name().sym(), function.parameters(), function.body(), true))
+            Some((function.name().sym(), function.parameters(), function.body(), true, false))
+        }
+        Declaration::GeneratorDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), false, true))
+        }
+        Declaration::AsyncGeneratorDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), true, true))
         }
         _ => None,
     }
@@ -517,6 +523,7 @@ struct Compiler<'a> {
     new_target: &'static str,
     home_object: Option<&'static str>,
     super_ctor: Option<&'static str>,
+    pending_label: Option<Sym>,
     private_ids: HashMap<Sym, u64>,
     next_private_id: std::rc::Rc<std::cell::Cell<u64>>,
     test_host: bool,
@@ -529,8 +536,9 @@ struct Compiler<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlTarget {
-    Loop,
+    Loop(Option<Sym>),
     Switch,
+    Label(Sym),
 }
 
 #[derive(Clone, Copy)]
@@ -588,6 +596,7 @@ impl<'a> Compiler<'a> {
             new_target: "Value::Undefined",
             home_object: None,
             super_ctor: None,
+            pending_label: None,
             private_ids: HashMap::new(),
             next_private_id: std::rc::Rc::new(std::cell::Cell::new(1)),
             test_host: false,
@@ -638,11 +647,9 @@ impl<'a> Compiler<'a> {
         // gaps. Treating them as absent would give misleading negative passes.
         self.shared_bindings && !self.reserved(symbol) && self.error_name(symbol).is_none()
             && !matches!(self.name(symbol), Some(
-                "AggregateError" | "AsyncDisposableStack" | "Atomics" |
-                "Date" | "DisposableStack" | "FinalizationRegistry" | "Intl" | "Iterator" |
-                "Map" | "Proxy" | "RegExp" | "Set" | "SuppressedError" |
-                "WeakMap" | "WeakRef" | "WeakSet" | "eval" | "globalThis" |
-                "parseFloat" | "isFinite" | "isNaN" |
+                "AsyncDisposableStack" | "Atomics" |
+                "DisposableStack" | "Intl" | "Iterator" |
+                "eval" | "globalThis" |
                 "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" |
                 "escape" | "unescape" | "$262" | "$DONE" | "print"
             ))
@@ -939,7 +946,7 @@ impl<'a> Compiler<'a> {
         }
         let mut declarations = Locals::new();
         for item in items {
-            if let Some((symbol, _, _, _)) = general_function(item) {
+            if let Some((symbol, _, _, _, _)) = general_function(item) {
                 self.binding(&mut declarations, symbol, true)?;
                 writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
                     .unwrap();
@@ -976,8 +983,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn initialize_functions(&self, items: &[StatementListItem], locals: &Locals, out: &mut String) -> Result<()> {
-        for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
-            let value = self.closure(parameters, body, locals, asynchronous, FunctionKind::Ordinary)?;
+        for (symbol, parameters, body, asynchronous, generator) in items.iter().filter_map(general_function) {
+            let value = self.closure_gen(parameters, body, locals, asynchronous, generator, FunctionKind::Ordinary)?;
             let name = self.text(symbol);
             writeln!(out, "v{}.initialize(({value}).with_function_name({name}));", symbol.get()).unwrap();
         }
@@ -993,7 +1000,7 @@ impl<'a> Compiler<'a> {
         out: &mut String,
     ) -> Result<()> {
         let functions: BTreeSet<_> = items.iter().filter_map(general_function)
-            .map(|(symbol, _, _, _)| symbol).collect();
+            .map(|(symbol, _, _, _, _)| symbol).collect();
         for symbol in names.into_iter().collect::<BTreeSet<_>>() {
             if parameters.contains_key(&symbol) || functions.contains(&symbol) {
                 continue;
@@ -1328,11 +1335,37 @@ impl<'a> Compiler<'a> {
                 }
                 self.for_loop_inner(loop_, locals, in_function, out)?;
             }
-            Statement::Break(brk) if brk.label().is_none() => {
-                out.push_str(&self.transfer(Transfer::Break).ok_or("break needs a target")?);
+            Statement::Break(brk) => {
+                out.push_str(&self.transfer(Transfer::Break, brk.label()).ok_or("break needs a target")?);
             }
-            Statement::Continue(cont) if cont.label().is_none() => {
-                out.push_str(&self.transfer(Transfer::Continue).ok_or("continue needs a loop")?);
+            Statement::Continue(cont) => {
+                out.push_str(&self.transfer(Transfer::Continue, cont.label()).ok_or("continue needs a loop")?);
+            }
+            Statement::Labelled(labelled) => {
+                let label = labelled.label();
+                let is_loop = matches!(
+                    labelled.item(),
+                    boa_ast::statement::LabelledItem::Statement(
+                        Statement::WhileLoop(_) | Statement::DoWhileLoop(_) | Statement::ForLoop(_) | Statement::ForInLoop(_) | Statement::ForOfLoop(_)
+                    )
+                );
+                if is_loop {
+                    let prev = self.pending_label.replace(label);
+                    let boa_ast::statement::LabelledItem::Statement(stmt) = labelled.item() else { unreachable!() };
+                    self.statement(stmt, locals, in_function, out)?;
+                    self.pending_label = prev;
+                } else {
+                    let target_id = self.control_targets.len();
+                    writeln!(out, "'js_target{target_id}: {{").unwrap();
+                    self.control_targets.push(ControlTarget::Label(label));
+                    let res = match labelled.item() {
+                        boa_ast::statement::LabelledItem::Statement(stmt) => self.statement(stmt, locals, in_function, out),
+                        boa_ast::statement::LabelledItem::FunctionDeclaration(_) => Err("labelled function declaration is outside the native subset".into()),
+                    };
+                    self.control_targets.pop();
+                    res?;
+                    out.push_str("}\n");
+                }
             }
             Statement::Switch(switch) if self.shared_bindings => {
                 self.switch_statement(switch, locals, in_function, out)?;
@@ -1341,11 +1374,11 @@ impl<'a> Compiler<'a> {
                 self.try_statement(try_, locals, in_function, out)?;
             }
             Statement::Block(block) => {
-                if self.shared_bindings && block.statement_list().statements().iter().any(|item| general_function(item).is_some()) {
-                    return Err("block-level function declarations are outside the native subset".into());
-                }
                 out.push_str("{\n");
                 let mut scope = locals.clone();
+                if self.shared_bindings {
+                    self.declare_shared_scope(block.statement_list().statements(), &mut scope, out)?;
+                }
                 self.statement_list(block.statement_list().statements(), &mut scope, in_function, out)?;
                 out.push_str("}\n");
             }
@@ -1469,15 +1502,22 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
-        self.control_targets.push(ControlTarget::Loop);
+        let label = self.pending_label.take();
+        self.control_targets.push(ControlTarget::Loop(label));
         let result = self.statement(body, locals, in_function, out);
         self.control_targets.pop();
         result
     }
 
-    fn transfer(&self, transfer: Transfer) -> Option<String> {
+    fn transfer(&self, transfer: Transfer, label: Option<Sym>) -> Option<String> {
         let (index, _) = self.control_targets.iter().enumerate().rev().find(|(_, target)| {
-            matches!(transfer, Transfer::Break) || **target == ControlTarget::Loop
+            match (transfer, label, target) {
+                (_, Some(l), ControlTarget::Loop(Some(tl))) => l == *tl,
+                (Transfer::Break, Some(l), ControlTarget::Label(tl)) => l == *tl,
+                (Transfer::Break, None, ControlTarget::Loop(_) | ControlTarget::Switch) => true,
+                (Transfer::Continue, None, ControlTarget::Loop(_)) => true,
+                _ => false,
+            }
         })?;
         let (variant, keyword) = match transfer {
             Transfer::Break => ("Break", "break"),
@@ -1618,7 +1658,7 @@ impl<'a> Compiler<'a> {
         };
         writeln!(out, "runtime::Completion::Return(value) => {return_code},").unwrap();
         for (variant, transfer) in [("Break", Transfer::Break), ("Continue", Transfer::Continue)] {
-            let transfer_code = self.transfer(transfer).unwrap_or_else(|| "unreachable!();".into());
+            let transfer_code = self.transfer(transfer, None).unwrap_or_else(|| "unreachable!();".into());
             writeln!(out, "runtime::Completion::{variant} => {{ {transfer_code} }},").unwrap();
         }
         out.push_str("}\n}\n");
@@ -3392,6 +3432,21 @@ impl<'a> Compiler<'a> {
                         Some("JSON") => "runtime::json_object()".into(),
                         Some("Symbol") => "runtime::symbol_function()".into(),
                         Some("Reflect") => "runtime::reflect_object()".into(),
+                        Some("Proxy") => "runtime::proxy_function()".into(),
+                        Some("Map") => "runtime::collections::map_function()".into(),
+                        Some("Set") => "runtime::collections::set_function()".into(),
+                        Some("WeakMap") => "runtime::collections::weakmap_function()".into(),
+                        Some("WeakSet") => "runtime::collections::weakset_function()".into(),
+                        Some("WeakRef") => "runtime::collections::weakref_function()".into(),
+                        Some("FinalizationRegistry") => "runtime::collections::finalization_registry_function()".into(),
+                        Some("RegExp") => "runtime::regexp::regexp_function()".into(),
+                        Some("Date") => "runtime::date::date_function()".into(),
+                        Some("Promise") => "runtime::promise::promise_function()".into(),
+                        Some("AggregateError") => "runtime::date::aggregate_error_constructor()".into(),
+                        Some("SuppressedError") => "runtime::date::suppressed_error_constructor()".into(),
+                        Some("isNaN") => "Value::function(runtime::date::global_is_nan)".into(),
+                        Some("isFinite") => "Value::function(runtime::date::global_is_finite)".into(),
+                        Some("parseFloat") => "Value::function(runtime::date::global_parse_float)".into(),
                         Some("ArrayBuffer") => "runtime::typed_array::array_buffer_function()".into(),
                         Some("SharedArrayBuffer") => "runtime::typed_array::shared_array_buffer_function()".into(),
                         Some("DataView") => "runtime::typed_array::data_view_function()".into(),
@@ -3468,6 +3523,23 @@ impl<'a> Compiler<'a> {
                     locals,
                     "ferric_vm::FunctionKind::AsyncGenerator",
                 )?
+            }
+            Expression::GeneratorExpression(function) => {
+                self.closure_gen(function.parameters(), function.body(), locals, false, true, FunctionKind::Ordinary)?
+            }
+            Expression::AsyncGeneratorExpression(function) => {
+                self.closure_gen(function.parameters(), function.body(), locals, true, true, FunctionKind::Ordinary)?
+            }
+            Expression::Yield(yield_expr) => {
+                let target = yield_expr.target()
+                    .map(|e| self.expression(e, locals))
+                    .transpose()?
+                    .unwrap_or_else(|| "Value::Undefined".into());
+                if yield_expr.delegate() {
+                    format!("{{ let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
+                } else {
+                    format!("runtime::generator::yield_value(__gen_ch_body.clone(), {target}).await?")
+                }
             }
             Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
                 let referrer = self.module_referrer.ok_or_else(unsupported)?;
@@ -3584,6 +3656,11 @@ impl<'a> Compiler<'a> {
                 }
                 code.push_str("object }");
                 code
+            }
+            Expression::RegExpLiteral(re) => {
+                let pat = self.name(re.pattern()).unwrap_or("");
+                let flags = self.name(re.flags()).unwrap_or("");
+                format!("runtime::regexp::make_regexp({pat:?}, {flags:?})?")
             }
             Expression::ClassExpression(class) => {
                 self.compile_class(
@@ -4321,6 +4398,9 @@ impl<'a> Compiler<'a> {
                             (Some("parseInt"), [arg, radix]) => {
                                 format!("Value::Number(runtime::parse_int({arg}, Some({radix}))?)")
                             }
+                            (Some("isNaN"), _) => format!("runtime::date::global_is_nan(&[{}])?", args.join(", ")),
+                            (Some("isFinite"), _) => format!("runtime::date::global_is_finite(&[{}])?", args.join(", ")),
+                            (Some("parseFloat"), _) => format!("runtime::date::global_parse_float(&[{}])?", args.join(", ")),
                             (Some("Array"), _) => {
                                 format!("runtime::array_new(vec![{}])?", args.join(", "))
                             }
@@ -4385,7 +4465,8 @@ impl<'a> Compiler<'a> {
                         {
                             "runtime::monotonic_millis()".into()
                         } else if matches!(target_name, Some(
-                            "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect"
+                            "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy"
+                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date"
                             | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
                             | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
                             | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
@@ -4406,11 +4487,11 @@ impl<'a> Compiler<'a> {
                                 args[0]
                             )
                         } else if target_name == Some("Promise")
-                            && matches!(method, "resolve" | "reject")
+                            && matches!(method, "resolve" | "reject" | "all" | "race" | "allSettled" | "any" | "withResolvers" | "try")
                         {
-                            let helper = if method == "resolve" { "resolved" } else { "rejected" };
+                            let receiver = self.expression(property.target(), locals)?;
                             format!(
-                                "runtime::promise::{helper}([{}].first().cloned().unwrap_or(Value::Undefined))",
+                                "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
                         } else if target_name == Some("Math") {
@@ -5060,6 +5141,7 @@ impl<'a> Compiler<'a> {
             new_target: self.new_target,
             home_object,
             super_ctor,
+            pending_label: None,
             private_ids: self.private_ids.clone(),
             next_private_id: self.next_private_id.clone(),
             test_host: self.test_host,
@@ -5079,6 +5161,19 @@ impl<'a> Compiler<'a> {
         asynchronous: bool,
         kind: FunctionKind,
     ) -> Result<String> {
+        self.closure_gen(parameters, body, captures, asynchronous, false, kind)
+    }
+
+    fn closure_gen(
+        &self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        captures: &Locals,
+        asynchronous: bool,
+        generator: bool,
+        kind: FunctionKind,
+    ) -> Result<String> {
+        let async_body = asynchronous || generator;
         let mut compiler = Self {
             interner: self.interner,
             intrinsics: self.intrinsics,
@@ -5096,12 +5191,13 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
-            asynchronous,
+            asynchronous: async_body,
             strict: self.strict || body.strict(),
             receiver: "js_this.clone()",
             new_target: "js_new_target.clone()",
             home_object: self.home_object,
             super_ctor: None,
+            pending_label: None,
             private_ids: self.private_ids.clone(),
             next_private_id: self.next_private_id.clone(),
             test_host: self.test_host,
@@ -5159,7 +5255,7 @@ impl<'a> Compiler<'a> {
         if arrow && names.new_target {
             writeln!(expression, "let lexical_new_target = {};", self.new_target).unwrap();
         }
-        let constructable = kind == FunctionKind::Ordinary && !asynchronous;
+        let constructable = kind == FunctionKind::Ordinary && !asynchronous && !generator;
         writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
         if names.receiver {
             let receiver = if arrow {
@@ -5175,7 +5271,7 @@ impl<'a> Compiler<'a> {
             let target = if arrow { "lexical_new_target.clone()" } else { "new_target" };
             writeln!(expression, "let js_new_target = {target};").unwrap();
         }
-        if asynchronous {
+        if async_body {
             for id in &captured {
                 writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
             }
@@ -5210,7 +5306,15 @@ impl<'a> Compiler<'a> {
             )
             .unwrap();
         }
-        if asynchronous {
+        if generator {
+            expression.push_str("let __gen_ch = std::rc::Rc::new(runtime::generator::GeneratorChannel::default());\n");
+            expression.push_str("let __gen_ch_body = __gen_ch.clone();\n");
+            let spawn_fn = if asynchronous { "spawn_async_generator" } else { "spawn_generator" };
+            writeln!(expression, "Ok(runtime::generator::{spawn_fn}(__gen_ch, async move {{").unwrap();
+            if needs_arguments && let Some(sym) = arguments_sym {
+                writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+        } else if asynchronous {
             expression.push_str("Ok(runtime::promise::spawn(async move {\n");
             if needs_arguments && let Some(sym) = arguments_sym {
                 writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
@@ -5247,7 +5351,7 @@ impl<'a> Compiler<'a> {
         )?;
         compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
         expression.push_str("Ok(Value::Undefined)\n");
-        if asynchronous {
+        if async_body {
             expression.push_str("}))\n");
         }
         expression.push_str("})\n}");
