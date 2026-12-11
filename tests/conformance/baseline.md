@@ -259,3 +259,15 @@ native global identifier resolution. The remaining two variants call
 `eval` to test whitespace around the operator. The native fixture matched
 Node in both modes for unbound reads, implicit globals, strict writes,
 `typeof`, and deletion.
+
+## Native JSON parsing and serialization
+
+The 18-variant JSON number grammar, duplicate prototype key, and function
+descriptor selection passed. A separate 12-variant selection covering
+boxed string and number coercion, replacer behavior, duplicate prototype
+keys, and function reflection also passed. The broader raw JSON selection
+passed six of 32 variants. Two cases reached missing
+`Object.getOwnPropertySymbols`, and 24 stopped during lowering.
+The native JSON fixture matched Node in both modes for grammar, UTF-16,
+reviver source text, raw JSON, replacers, and pretty printing. A FerricVM
+fixture also matched Node for parsing.

@@ -87,6 +87,7 @@ const setter = function (v) { this.own = v; };
 console.log(eval("var proto = {}; Object.defineProperty(proto, 'x', { get: getter, set: setter }); var holder = {__proto__: proto, own: 3}; holder.x = 8; holder.x"));
 console.log(eval("[] == ''"));
 console.log(eval("0 != null"));
+console.log(eval("JSON.parse('[2,3]')[1]"));
 JS
 if "$shipment" build "$scratch/vm.js" --aot-only -o "$scratch/vm-aot-only" 2>"$scratch/vm-aot-error"; then
     echo 'AOT-only build unexpectedly accepted eval/Function' >&2

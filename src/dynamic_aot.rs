@@ -4166,7 +4166,7 @@ impl<'a> Compiler<'a> {
                             && args.is_empty()
                         {
                             "runtime::monotonic_millis()".into()
-                        } else if matches!(target_name, Some("Object" | "Number")) {
+                        } else if matches!(target_name, Some("Object" | "Number" | "JSON")) {
                             let receiver = self.expression(property.target(), locals)?;
                             format!(
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
