@@ -146,6 +146,38 @@ inventory 11,238 Annex B, Intl, staging, and harness variants. These are
 selection counts from the pinned metadata. An execution report for the revised
 profile is pending.
 
+## Full native-harness baseline
+
+The historical compiler snapshot completed all 103,454 scheduled variants
+using the pinned Test262 revision and the native harness. It used the
+profile before the constructor reflection audit above.
+
+| Result | Variants |
+| --- | ---: |
+| Passed expected parse rejection | 8,672 |
+| Passed expected resolution rejection | 23 |
+| Passed by running a native executable | 5,037 |
+| Unsupported lowering | 73,367 |
+| Unsupported standalone module loader contract | 30 |
+| Failed | 4,449 |
+| Skipped | 11,840 |
+| Runtime timeout | 2 |
+| Build infrastructure error | 34 |
+
+The historical profile passed **13,732 of 91,614 variants (14.989%)**.
+The 4,449 failures include 4,055 unexpected process failures, 371 unexpected
+parse diagnostics, 13 async failure signals, and 10 unexpected resolution
+diagnostics. Both timeouts were variants of
+`built-ins/Array/S15.4_A1.1_T10.js`, which writes power-of-two indices up to
+the array-index limit. The infrastructure errors were in large Unicode
+identifier cases. Diagnostics report 32 Cargo failures with an LLVM DWARF
+stack overflow and two stack overflows in the shipment process.
+
+Use the command in [the implementation plan](../../docs/issue-26-plan.md)
+with the branch compiler to measure the revised profile. The compiler
+SHA-256 for this historical run was
+`d25c595bc09a28aa2497d44561fc71f89d26a3c25cbbe1a4ebd3f469a0525bb8`.
+
 ## Native delete
 
 The first native-harness run of `language/expressions/delete/*` passed 43 of
@@ -288,3 +320,12 @@ enumeration, shrinkage, and callbacks that add properties during iteration.
 A standalone maximum-length check also verified inherited elements,
 forEach, map, slice, indexOf, and includes in both native modes. Each local
 run finished in under 0.02 seconds with approximately 3 MiB peak RSS.
+
+## Bulk object operations
+
+The 52-variant selection covering object enumeration, assignment, and
+descriptor operations passed 20 native executions. The other 32 variants
+stopped during lowering. The fixture matched Node in both native modes,
+including when a getter deletes or hides a later property, an existing
+setter receives a value on a non-extensible target, and an invalid
+descriptor prevents applying earlier descriptors.
