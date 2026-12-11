@@ -169,6 +169,7 @@ const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
 const MESSAGE_KEY: &[u16] = &[109, 101, 115, 115, 97, 103, 101];
 const CAUSE_KEY: &[u16] = &[99, 97, 117, 115, 101];
 const TOSTRING_KEY: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
+const VALUE_OF_KEY: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
 const NAME_KEY: &[u16] = &[110, 97, 109, 101];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
@@ -949,6 +950,28 @@ impl ArrayHandle {
         self.0.named.borrow_mut().get_or_insert_with(Default::default).insert(key, value);
     }
 
+    fn set_length(&self, value: &Value) -> JsResult<()> {
+        // ArraySetLength converts twice. User conversion functions can mutate
+        // the target, so neither conversion may run while its storage is borrowed.
+        let length = to_u32(array_length_number(value)?);
+        if f64::from(length) != array_length_number(value)? {
+            return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
+        }
+        let length = length as usize;
+        let mut storage = self.0.elements.borrow_mut();
+        if length <= storage.len() {
+            match &mut *storage {
+                ArrayStorage::Packed(values) => values.truncate(length),
+                ArrayStorage::General(values) => values.truncate(length),
+            }
+        } else {
+            let values = storage.generalize();
+            values.try_reserve(length - values.len()).map_err(|error| error.to_string())?;
+            values.resize(length, Value::Hole);
+        }
+        Ok(())
+    }
+
     fn named_or_inherited(&self, key: &[u16]) -> Option<Value> {
         self.named(key).or_else(|| ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, key)))
     }
@@ -980,18 +1003,7 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_number_int(&self, index: i64) -> JsResult<Option<f64>> {
-        if !(0..i64::from(u32::MAX)).contains(&index) {
-            return self.get_number(index as f64);
-        }
-        let idx = index as usize;
-        match &*self.0.elements.borrow() {
-            ArrayStorage::Packed(values) => Ok(values.get(idx).copied()),
-            ArrayStorage::General(values) => match values.get(idx) {
-                None | Some(Value::Undefined | Value::Hole) => Ok(None),
-                Some(Value::Number(number)) => Ok(Some(*number)),
-                Some(_) => Err("expected numeric array element".into()),
-            },
-        }
+        Self::number_element(self.get_numeric_int(index))
     }
 
     #[inline(always)]
@@ -1055,21 +1067,7 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_number(&self, key: f64) -> JsResult<Option<f64>> {
-        let Some(index) = numeric_index(key) else {
-            return match self.get_numeric(key) {
-                Value::Undefined => Ok(None),
-                Value::Number(number) => Ok(Some(number)),
-                _ => Err("expected numeric array element".into()),
-            };
-        };
-        match &*self.0.elements.borrow() {
-            ArrayStorage::Packed(values) => Ok(values.get(index).copied()),
-            ArrayStorage::General(values) => match values.get(index) {
-                None | Some(Value::Undefined | Value::Hole) => Ok(None),
-                Some(Value::Number(number)) => Ok(Some(*number)),
-                Some(_) => Err("expected numeric array element".into()),
-            },
-        }
+        Self::number_element(self.get_numeric(key))
     }
 
     #[inline(always)]
@@ -1162,13 +1160,32 @@ impl ArrayHandle {
         inner.set_number_opt(col, value)
     }
 
+    fn number_element(value: Value) -> JsResult<Option<f64>> {
+        match value {
+            Value::Undefined => Ok(None),
+            Value::Number(number) => Ok(Some(number)),
+            _ => Err("expected numeric array element".into()),
+        }
+    }
+
     fn at(&self, index: usize) -> Value {
-        match &*self.0.elements.borrow() {
+        let own = match &*self.0.elements.borrow() {
             ArrayStorage::Packed(values) => values.get(index).copied().map(Value::Number),
             ArrayStorage::General(values) => values.get(index).cloned(),
+        };
+        match own {
+            Some(value) if !matches!(value, Value::Hole) => value,
+            _ => {
+                let mut buffer = ryu_js::Buffer::new();
+                let digits = buffer.format(index as f64);
+                let mut key = [0; 10];
+                for (unit, byte) in key.iter_mut().zip(digits.bytes()) {
+                    *unit = u16::from(byte);
+                }
+                ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key[..digits.len()]))
+                    .unwrap_or(Value::Undefined)
+            }
         }
-        .unwrap_or(Value::Undefined)
-        .materialize()
     }
 
     #[inline(always)]
@@ -1692,11 +1709,8 @@ pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
     let key = key.primitive_text()?;
     let found = match target {
         Value::Object(object) | Value::Error(object) => object_lookup(&object, &key).is_some(),
-        Value::Array(ref array) => if index(&key).is_some() || length_key(&key) {
-            owns_key(&target, &key)?
-        } else {
-            array.named_or_inherited(&key).is_some()
-        },
+        Value::Array(_) => owns_key(&target, &key)?
+            || ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).is_some(),
         Value::Function(ref function) => {
             if owns_key(&target, &key)? {
                 true
@@ -1768,9 +1782,10 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 return values.set(index, value);
             }
             if length_key(&key) {
-                return Err("array length assignment is outside the native subset".into());
+                values.set_length(&value)?;
+            } else {
+                values.set_named(key, value.clone());
             }
-            values.set_named(key, value.clone());
         }
         Value::Function(function) => {
             let key = key.clone().key_rc()?;
@@ -2275,6 +2290,28 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
     }
 }
 
+fn array_length_number(value: &Value) -> JsResult<f64> {
+    if !value.is_object()
+        || matches!(value, Value::Object(object) if object.borrow().boxed_primitive.is_some())
+    {
+        return value.number();
+    }
+    ordinary_to_primitive(value, [VALUE_OF_KEY, TOSTRING_KEY])?.number()
+}
+
+fn ordinary_to_primitive(value: &Value, methods: [&'static [u16]; 2]) -> JsResult<Value> {
+    for key in methods {
+        let method = get(value, &Value::static_text(key))?;
+        if matches!(method, Value::Function(_)) {
+            let result = method.call_with_receiver(value.clone(), &[])?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "cannot convert object to a primitive")))
+}
+
 pub fn to_string(value: Value) -> JsResult<Value> {
     if let Value::Object(object) = &value
         && let Some(primitive) = &object.borrow().boxed_primitive
@@ -2282,17 +2319,9 @@ pub fn to_string(value: Value) -> JsResult<Value> {
         return Ok(Value::text_vec(primitive.primitive_text()?));
     }
     if matches!(value, Value::Object(_) | Value::Error(_)) {
-        const VALUE_OF: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
-        for key in [TOSTRING_KEY, VALUE_OF] {
-            let method = get(&value, &Value::static_text(key))?;
-            if matches!(method, Value::Function(_)) {
-                let primitive = method.call_with_receiver(value.clone(), &[])?;
-                if !primitive.is_object() {
-                    return Ok(Value::text_vec(primitive.primitive_text()?));
-                }
-            }
-        }
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot convert object to a primitive")));
+        return Ok(Value::text_vec(
+            ordinary_to_primitive(&value, [TOSTRING_KEY, VALUE_OF_KEY])?.primitive_text()?,
+        ));
     }
     Ok(Value::text_vec(value.primitive_text()?))
 }

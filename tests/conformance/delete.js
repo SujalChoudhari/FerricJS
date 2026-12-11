@@ -78,3 +78,22 @@ try {
     console.log(error.name);
 }
 console.log(calls);
+
+let conversions = 0;
+const extent = {
+    valueOf: function () {
+        conversions += 1;
+        packed.length = 1;
+        return 3;
+    }
+};
+console.log((packed.length = extent) === extent);
+console.log(conversions);
+console.log(packed.length);
+console.log(1 in packed);
+try {
+    packed.length = 1.5;
+} catch (error) {
+    console.log(error.name);
+}
+console.log(packed.length);

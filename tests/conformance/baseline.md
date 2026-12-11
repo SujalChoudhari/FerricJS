@@ -158,3 +158,12 @@ All five named-array variants passed a targeted native rerun after adding
 named property storage to arrays. The specialized and general direct compiler
 outputs also matched Node for named property lookup, deletion, enumeration,
 numeric-looking names, and a locally overridden `push`.
+
+## Array length writes
+
+The native harness passed 8 of 12 variants selected by
+`built-ins/Array/length/S15.4.5.1_*`, with 4 unsupported and no runtime
+failures. The unsupported variants use Number constructor properties or
+boxed Boolean and Number values. Node comparisons in specialized and
+general modes cover shrinking, hole creation, inherited elements, and
+object coercion that mutates the target during assignment.
