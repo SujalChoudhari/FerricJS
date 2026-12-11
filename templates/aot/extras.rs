@@ -537,3 +537,100 @@ fn make_disposable_stack_intrinsics(async_mode: bool) -> (ObjectHandle, Value) {
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
 }
+
+pub struct UsingScope {
+    items: Vec<(Value, Value, bool)>,
+    disposed: bool,
+}
+
+impl UsingScope {
+    pub fn new() -> Self {
+        Self { items: Vec::new(), disposed: false }
+    }
+
+    pub fn push(&mut self, val: Value, is_async: bool) -> JsResult<Value> {
+        if !matches!(val, Value::Undefined | Value::Null) {
+            let method = if is_async {
+                let m = get(&val, &Value::Symbol(SYM_ASYNC_DISPOSE))?;
+                if matches!(m, Value::Undefined | Value::Null) {
+                    get(&val, &Value::Symbol(SYM_DISPOSE))?
+                } else {
+                    m
+                }
+            } else {
+                get(&val, &Value::Symbol(SYM_DISPOSE))?
+            };
+            if !method.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Resource is not disposable")));
+            }
+            self.items.push((val.clone(), method, is_async));
+        }
+        Ok(val)
+    }
+
+    pub fn dispose(&mut self) -> JsResult<()> {
+        if self.disposed {
+            return Ok(());
+        }
+        self.disposed = true;
+        let mut pending_err: Option<JsError> = None;
+        for (recv, method, _) in self.items.drain(..).rev() {
+            let res = method.call_with_receiver(recv, &[]).map(|_| ());
+            if let Err(err) = res {
+                pending_err = Some(match pending_err {
+                    None => err,
+                    Some(prev) => {
+                        let e_val = match err { JsError::Thrown(v) => v, JsError::Runtime(s) => Value::error("Error", s) };
+                        let p_val = match prev { JsError::Thrown(v) => v, JsError::Runtime(s) => Value::error("Error", s) };
+                        let sup = super::date::suppressed_error_constructor().construct(&[e_val, p_val, Value::text_vec("An error was suppressed during disposal".encode_utf16().collect())])?;
+                        JsError::Thrown(sup)
+                    }
+                });
+            }
+        }
+        match pending_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn dispose_async(&mut self) -> JsResult<()> {
+        if self.disposed {
+            return Ok(());
+        }
+        self.disposed = true;
+        let mut pending_err: Option<JsError> = None;
+        let items: Vec<_> = self.items.drain(..).rev().collect();
+        for (recv, method, is_async) in items {
+            let res = method.call_with_receiver(recv, &[]);
+            let res = match res {
+                Ok(v) if is_async && matches!(v, Value::Promise(_)) => super::promise::await_value(v).await.map(|_| ()),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(err) = res {
+                pending_err = Some(match pending_err {
+                    None => err,
+                    Some(prev) => {
+                        let e_val = match err { JsError::Thrown(v) => v, JsError::Runtime(s) => Value::error("Error", s) };
+                        let p_val = match prev { JsError::Thrown(v) => v, JsError::Runtime(s) => Value::error("Error", s) };
+                        let sup = super::date::suppressed_error_constructor().construct(&[e_val, p_val, Value::text_vec("An error was suppressed during disposal".encode_utf16().collect())])?;
+                        JsError::Thrown(sup)
+                    }
+                });
+            }
+        }
+        match pending_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for UsingScope {
+    fn drop(&mut self) {
+        if !self.disposed {
+            let _ = self.dispose();
+        }
+    }
+}

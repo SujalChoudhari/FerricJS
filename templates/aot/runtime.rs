@@ -5966,6 +5966,29 @@ impl IteratorRecord {
         }
         Ok(())
     }
+
+    pub async fn step_async(&mut self) -> JsResult<Option<Value>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut result = self.next_method.clone().call_with_receiver(self.iterator.clone(), &[])?;
+        if matches!(result, Value::Promise(_)) {
+            result = promise::await_value(result).await?;
+        }
+        if !result.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
+        }
+        let done = get(&result, &Value::text(&[100, 111, 110, 101]))?.truthy();
+        if done {
+            self.done = true;
+            return Ok(None);
+        }
+        let mut value = get(&result, &Value::text(&[118, 97, 108, 117, 101]))?;
+        if matches!(value, Value::Promise(_)) {
+            value = promise::await_value(value).await?;
+        }
+        Ok(Some(value))
+    }
 }
 
 pub fn get_iterator(target: &Value) -> JsResult<IteratorRecord> {
@@ -5976,6 +5999,22 @@ pub fn get_iterator(target: &Value) -> JsResult<IteratorRecord> {
     let iterator = method.call_with_receiver(target.clone(), &[])?;
     if !iterator.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
+    }
+    let next_method = get(&iterator, &Value::text(&[110, 101, 120, 116]))?;
+    Ok(IteratorRecord { iterator, next_method, done: false })
+}
+
+pub fn get_async_iterator(target: &Value) -> JsResult<IteratorRecord> {
+    let method = get(target, &Value::Symbol(SYM_ASYNC_ITERATOR))?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return get_iterator(target);
+    }
+    if !method.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "value is not async iterable")));
+    }
+    let iterator = method.call_with_receiver(target.clone(), &[])?;
+    if !iterator.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.asyncIterator must return an object")));
     }
     let next_method = get(&iterator, &Value::text(&[110, 101, 120, 116]))?;
     Ok(IteratorRecord { iterator, next_method, done: false })
