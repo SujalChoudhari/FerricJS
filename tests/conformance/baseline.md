@@ -154,3 +154,7 @@ variants and six failures. Five failures occurred during named array
 property assignment before the delete expression. The other was the strict
 deletion of the global `NaN` property. That case passed on a targeted rerun
 after representing the three constant properties on the global object.
+All five named-array variants passed a targeted native rerun after adding
+named property storage to arrays. The specialized and general direct compiler
+outputs also matched Node for named property lookup, deletion, enumeration,
+numeric-looking names, and a locally overridden `push`.

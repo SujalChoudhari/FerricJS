@@ -882,7 +882,12 @@ fn length_key(key: &[u16]) -> bool {
 }
 
 #[derive(Clone)]
-pub struct ArrayHandle(Rc<RefCell<ArrayStorage>>);
+pub struct ArrayHandle(Rc<ArrayData>);
+
+struct ArrayData {
+    elements: RefCell<ArrayStorage>,
+    named: RefCell<Option<Box<ObjectStorage>>>,
+}
 
 impl ArrayHandle {
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -930,7 +935,33 @@ fn numeric_index(number: f64) -> Option<usize> {
 
 impl ArrayHandle {
     fn new(storage: ArrayStorage) -> Self {
-        Self(Rc::new(RefCell::new(storage)))
+        Self(Rc::new(ArrayData {
+            elements: RefCell::new(storage),
+            named: RefCell::new(None),
+        }))
+    }
+
+    fn named(&self, key: &[u16]) -> Option<Value> {
+        self.0.named.borrow().as_ref()?.get(key).cloned()
+    }
+
+    fn set_named(&self, key: JsText, value: Value) {
+        self.0.named.borrow_mut().get_or_insert_with(Default::default).insert(key, value);
+    }
+
+    fn named_or_inherited(&self, key: &[u16]) -> Option<Value> {
+        self.named(key).or_else(|| ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, key)))
+    }
+
+    fn named_method(&self, name: &str) -> Option<Value> {
+        let named = self.0.named.borrow();
+        let named = named.as_ref()?;
+        let key: Vec<_> = name.encode_utf16().collect();
+        named.get(&key).cloned()
+    }
+
+    pub fn own_push(&self) -> Option<Value> {
+        self.named(&[112, 117, 115, 104])
     }
 
     pub fn packed(values: Vec<f64>) -> Self {
@@ -939,21 +970,21 @@ impl ArrayHandle {
 
     #[inline]
     pub fn len(&self) -> f64 {
-        self.0.borrow().len() as f64
+        self.0.elements.borrow().len() as f64
     }
 
     #[inline(always)]
     pub fn len_int(&self) -> i64 {
-        self.0.borrow().len() as i64
+        self.0.elements.borrow().len() as i64
     }
 
     #[inline(always)]
     pub fn get_number_int(&self, index: i64) -> JsResult<Option<f64>> {
-        if index < 0 {
-            return Ok(None);
+        if !(0..i64::from(u32::MAX)).contains(&index) {
+            return self.get_number(index as f64);
         }
         let idx = index as usize;
-        match &*self.0.borrow() {
+        match &*self.0.elements.borrow() {
             ArrayStorage::Packed(values) => Ok(values.get(idx).copied()),
             ArrayStorage::General(values) => match values.get(idx) {
                 None | Some(Value::Undefined | Value::Hole) => Ok(None),
@@ -966,10 +997,10 @@ impl ArrayHandle {
     #[inline(always)]
     pub fn set_number_int(&self, index: i64, value: f64) -> JsResult<f64> {
         if index < 0 || index >= i64::from(u32::MAX) {
-            return Err("array assignment requires an index".into());
+            return self.set_number(index as f64, value);
         }
         let idx = index as usize;
-        let mut storage = self.0.borrow_mut();
+        let mut storage = self.0.elements.borrow_mut();
         if let ArrayStorage::Packed(values) = &mut *storage
             && idx <= values.len()
         {
@@ -997,7 +1028,7 @@ impl ArrayHandle {
         if row < 0 {
             return Err("cannot read properties of undefined".into());
         }
-        let storage = self.0.borrow();
+        let storage = self.0.elements.borrow();
         let ArrayStorage::General(rows) = &*storage else {
             return Err("cannot read properties of undefined".into());
         };
@@ -1012,7 +1043,7 @@ impl ArrayHandle {
         if row < 0 {
             return Err("cannot set properties of undefined".into());
         }
-        let storage = self.0.borrow();
+        let storage = self.0.elements.borrow();
         let ArrayStorage::General(rows) = &*storage else {
             return Err("cannot set properties of undefined".into());
         };
@@ -1025,9 +1056,13 @@ impl ArrayHandle {
     #[inline(always)]
     pub fn get_number(&self, key: f64) -> JsResult<Option<f64>> {
         let Some(index) = numeric_index(key) else {
-            return Ok(None);
+            return match self.get_numeric(key) {
+                Value::Undefined => Ok(None),
+                Value::Number(number) => Ok(Some(number)),
+                _ => Err("expected numeric array element".into()),
+            };
         };
-        match &*self.0.borrow() {
+        match &*self.0.elements.borrow() {
             ArrayStorage::Packed(values) => Ok(values.get(index).copied()),
             ArrayStorage::General(values) => match values.get(index) {
                 None | Some(Value::Undefined | Value::Hole) => Ok(None),
@@ -1039,8 +1074,11 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn set_number(&self, key: f64, value: f64) -> JsResult<f64> {
-        let index = numeric_index(key).ok_or("array assignment requires an index")?;
-        let mut storage = self.0.borrow_mut();
+        let Some(index) = numeric_index(key) else {
+            self.set_numeric(key, Value::Number(value))?;
+            return Ok(value);
+        };
+        let mut storage = self.0.elements.borrow_mut();
         if let ArrayStorage::Packed(values) = &mut *storage
             && index <= values.len()
         {
@@ -1068,10 +1106,7 @@ impl ArrayHandle {
         match value {
             Some(number) => self.set_number(key, number).map(Some),
             None => {
-                self.set(
-                    numeric_index(key).ok_or("array assignment requires an index")?,
-                    Value::Undefined,
-                )?;
+                self.set_numeric(key, Value::Undefined)?;
                 Ok(None)
             }
         }
@@ -1082,7 +1117,7 @@ impl ArrayHandle {
         let Some(r) = numeric_index(row) else {
             return Err("cannot read properties of undefined".into());
         };
-        let storage = self.0.borrow();
+        let storage = self.0.elements.borrow();
         let ArrayStorage::General(rows) = &*storage else {
             return Err("cannot read properties of undefined".into());
         };
@@ -1097,7 +1132,7 @@ impl ArrayHandle {
         let Some(r) = numeric_index(row) else {
             return Err("cannot set properties of undefined".into());
         };
-        let storage = self.0.borrow();
+        let storage = self.0.elements.borrow();
         let ArrayStorage::General(rows) = &*storage else {
             return Err("cannot set properties of undefined".into());
         };
@@ -1117,7 +1152,7 @@ impl ArrayHandle {
         let Some(r) = numeric_index(row) else {
             return Err("cannot set properties of undefined".into());
         };
-        let storage = self.0.borrow();
+        let storage = self.0.elements.borrow();
         let ArrayStorage::General(rows) = &*storage else {
             return Err("cannot set properties of undefined".into());
         };
@@ -1128,7 +1163,7 @@ impl ArrayHandle {
     }
 
     fn at(&self, index: usize) -> Value {
-        match &*self.0.borrow() {
+        match &*self.0.elements.borrow() {
             ArrayStorage::Packed(values) => values.get(index).copied().map(Value::Number),
             ArrayStorage::General(values) => values.get(index).cloned(),
         }
@@ -1138,27 +1173,32 @@ impl ArrayHandle {
 
     #[inline(always)]
     pub fn get_numeric(&self, key: f64) -> Value {
-        numeric_index(key).map_or(Value::Undefined, |index| self.at(index))
+        if let Some(index) = numeric_index(key) {
+            return self.at(index);
+        }
+        let key = Value::Number(key).key_rc().unwrap_or_else(|_| unreachable!("Number is a property key"));
+        self.named_or_inherited(&key).unwrap_or(Value::Undefined)
     }
 
     #[inline(always)]
     pub fn get_numeric_int(&self, index: i64) -> Value {
-        if index >= 0 {
+        if (0..i64::from(u32::MAX)).contains(&index) {
             self.at(index as usize)
         } else {
-            Value::Undefined
+            self.get_numeric(index as f64)
         }
     }
 
     pub fn set_numeric(&self, key: f64, value: Value) -> JsResult<Value> {
-        self.set(
-            numeric_index(key).ok_or("array assignment requires an index")?,
-            value,
-        )
+        if let Some(index) = numeric_index(key) {
+            return self.set(index, value);
+        }
+        self.set_named(Value::Number(key).key_rc()?, value.clone());
+        Ok(value)
     }
 
     fn set(&self, index: usize, value: Value) -> JsResult<Value> {
-        let mut storage = self.0.borrow_mut();
+        let mut storage = self.0.elements.borrow_mut();
         if let ArrayStorage::Packed(values) = &mut *storage
             && let Value::Number(number) = value
             && index <= values.len()
@@ -1184,7 +1224,7 @@ impl ArrayHandle {
 
     #[inline]
     pub fn push_number(&self, number: f64) -> Value {
-        let mut storage = self.0.borrow_mut();
+        let mut storage = self.0.elements.borrow_mut();
         match &mut *storage {
             ArrayStorage::Packed(values) => values.push(number),
             ArrayStorage::General(values) => values.push(Value::Number(number)),
@@ -1193,7 +1233,7 @@ impl ArrayHandle {
     }
 
     fn push(&self, args: &[Value]) -> Value {
-        let mut storage = self.0.borrow_mut();
+        let mut storage = self.0.elements.borrow_mut();
         if let ArrayStorage::Packed(values) = &mut *storage
             && args.iter().all(|arg| matches!(arg, Value::Number(_)))
         {
@@ -1213,7 +1253,7 @@ impl ArrayHandle {
     }
 
     fn pop(&self) -> Value {
-        match &mut *self.0.borrow_mut() {
+        match &mut *self.0.elements.borrow_mut() {
             ArrayStorage::Packed(values) => values.pop().map(Value::Number),
             ArrayStorage::General(values) => values.pop(),
         }
@@ -1247,7 +1287,7 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             if let Some(index) = index(&key) {
                 return Ok(values.at(index));
             }
-            Ok(ARRAY_PROTOTYPE.with(|prototype| object_lookup(prototype, &key)).unwrap_or(Value::Undefined))
+            Ok(values.named_or_inherited(&key).unwrap_or(Value::Undefined))
         }
         Value::Text(text) => {
             if length_key(&key) {
@@ -1624,10 +1664,13 @@ fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
             if length_key(key) {
                 return Ok(true);
             }
-            let present = index(key).is_some_and(|index| match &*array.0.borrow() {
+            let Some(index) = index(key) else {
+                return Ok(array.named(key).is_some());
+            };
+            let present = match &*array.0.elements.borrow() {
                 ArrayStorage::Packed(values) => index < values.len(),
                 ArrayStorage::General(values) => matches!(values.get(index), Some(value) if !matches!(value, Value::Hole)),
-            });
+            };
             Ok(present)
         }
         Value::Text(text) => Ok(length_key(key) || index(key).is_some_and(|index| index < text.len())),
@@ -1649,7 +1692,11 @@ pub fn has_property(key: Value, target: Value) -> JsResult<Value> {
     let key = key.primitive_text()?;
     let found = match target {
         Value::Object(object) | Value::Error(object) => object_lookup(&object, &key).is_some(),
-        Value::Array(_) => owns_key(&target, &key)?,
+        Value::Array(ref array) => if index(&key).is_some() || length_key(&key) {
+            owns_key(&target, &key)?
+        } else {
+            array.named_or_inherited(&key).is_some()
+        },
         Value::Function(ref function) => {
             if owns_key(&target, &key)? {
                 true
@@ -1679,14 +1726,17 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
             !(function.constructable && key == PROTOTYPE_KEY)
                 && function.properties.borrow_mut().delete(key)
         }
+        Value::Array(_) if length_key(key) => false,
         Value::Array(array) => {
             if let Some(index) = index(key) {
-                let mut storage = array.0.borrow_mut();
+                let mut storage = array.0.elements.borrow_mut();
                 if index < storage.len() {
                     storage.generalize()[index] = Value::Hole;
                 }
+                true
+            } else {
+                array.0.named.borrow_mut().as_mut().is_none_or(|named| named.delete(key))
             }
-            !length_key(key)
         }
         Value::Text(text) => !length_key(key) && !index(key).is_some_and(|index| index < text.len()),
         Value::Namespace(exports) => !exports.iter().any(|(name, _)| name.as_ref() == key),
@@ -1713,9 +1763,14 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
             if let Value::Number(key) = key {
                 return values.set_numeric(*key, value);
             }
-            let index =
-                index(&key.primitive_text()?).ok_or("array assignment requires an index")?;
-            return values.set(index, value);
+            let key = key.clone().key_rc()?;
+            if let Some(index) = index(&key) {
+                return values.set(index, value);
+            }
+            if length_key(&key) {
+                return Err("array length assignment is outside the native subset".into());
+            }
+            values.set_named(key, value.clone());
         }
         Value::Function(function) => {
             let key = key.clone().key_rc()?;
@@ -1778,6 +1833,11 @@ impl MethodCall {
 }
 
 pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCall> {
+    if let Value::Array(array) = &receiver
+        && let Some(callee) = array.named_method(name)
+    {
+        return Ok(MethodCall::Property { receiver, callee });
+    }
     if matches!(receiver, Value::Array(_) | Value::Text(_) | Value::Promise(_)) {
         Ok(MethodCall::Intrinsic { receiver, name })
     } else {
@@ -1961,7 +2021,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
         }
         (Value::Array(values), "fill", args) => {
             let val = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut storage = values.0.borrow_mut();
+            let mut storage = values.0.elements.borrow_mut();
             if let ArrayStorage::Packed(nums) = &mut *storage
                 && let Value::Number(n) = val
             {
@@ -1972,7 +2032,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             Ok(Value::Array(values.clone()))
         }
         (Value::Array(values), "slice", args) => {
-            let storage = values.0.borrow();
+            let storage = values.0.elements.borrow();
             let len = storage.len() as isize;
             let norm = |v: &Value| -> JsResult<isize> {
                 let t = v.number()?.trunc() as isize;
@@ -2006,7 +2066,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 None | Some(Value::Undefined) => vec![u16::from(b',')],
                 Some(v) => v.primitive_text()?,
             };
-            let storage = values.0.borrow();
+            let storage = values.0.elements.borrow();
             let mut out = Vec::new();
             let len = storage.len();
             for i in 0..len {
@@ -2028,7 +2088,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
         }
         (Value::Array(values), "indexOf", args) => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
-            let storage = values.0.borrow();
+            let storage = values.0.elements.borrow();
             let found = match &*storage {
                 ArrayStorage::Packed(nums) => match target {
                     Value::Number(n) => nums.iter().position(|x| *x == n),
@@ -2040,7 +2100,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
         }
         (Value::Array(values), "includes", args) => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
-            let storage = values.0.borrow();
+            let storage = values.0.elements.borrow();
             let found = match &*storage {
                 ArrayStorage::Packed(nums) => match target {
                     Value::Number(n) => nums.iter().any(|x| *x == n || (x.is_nan() && n.is_nan())),
@@ -2055,7 +2115,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             Ok(Value::Bool(found))
         }
         (Value::Array(values), "reverse", []) => {
-            let mut storage = values.0.borrow_mut();
+            let mut storage = values.0.elements.borrow_mut();
             match &mut *storage {
                 ArrayStorage::Packed(nums) => nums.reverse(),
                 ArrayStorage::General(vals) => vals.reverse(),
@@ -2063,7 +2123,7 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             Ok(Value::Array(values.clone()))
         }
         (Value::Array(values), "shift", []) => {
-            let mut storage = values.0.borrow_mut();
+            let mut storage = values.0.elements.borrow_mut();
             let first = match &mut *storage {
                 ArrayStorage::Packed(nums) => {
                     if nums.is_empty() {
@@ -2201,11 +2261,14 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
         Value::Object(map) | Value::Error(map) => Ok(Value::array(map.borrow().keys())),
         Value::Function(function) => Ok(Value::array(function.properties.borrow().keys())),
         Value::Array(arr) => {
-            let storage = arr.0.borrow();
-            let keys = (0..storage.len())
+            let storage = arr.0.elements.borrow();
+            let mut keys: Vec<_> = (0..storage.len())
                 .filter(|index| !matches!(&*storage, ArrayStorage::General(values) if matches!(values[*index], Value::Hole)))
                 .map(|i| Value::text(&i.to_string().encode_utf16().collect::<Vec<_>>()))
                 .collect();
+            if let Some(named) = arr.0.named.borrow().as_ref() {
+                keys.extend(named.keys());
+            }
             Ok(Value::array(keys))
         }
         _ => Err("Object.keys requires an object or array".into()),
