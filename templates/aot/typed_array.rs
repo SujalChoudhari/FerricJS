@@ -1,0 +1,677 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use super::{
+    Accessor, ArrayBufferHandle, JsError, JsResult, JsText, ObjectHandle,
+    ObjectStorage, PropertyAttributes, SYM_TO_STRING_TAG, Value,
+    argument, get, get_iterator, object_prototype, to_number,
+    to_u32, to_i32,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    pub fn element_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    pub fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+}
+
+pub struct ArrayBufferData {
+    pub bytes: RefCell<Vec<u8>>,
+    pub detached: Cell<bool>,
+    pub max_byte_length: Option<usize>,
+    pub shared: bool,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+impl ArrayBufferData {
+    pub fn byte_len(&self) -> usize {
+        if self.detached.get() {
+            0
+        } else {
+            self.bytes.borrow().len()
+        }
+    }
+}
+
+pub struct TypedArrayData {
+    pub kind: TypedArrayKind,
+    pub buffer: ArrayBufferHandle,
+    pub byte_offset: usize,
+    pub length: Option<usize>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+impl TypedArrayData {
+    pub fn len(&self) -> usize {
+        if self.buffer.detached.get() {
+            return 0;
+        }
+        let buf_len = self.buffer.bytes.borrow().len();
+        if self.byte_offset > buf_len {
+            return 0;
+        }
+        match self.length {
+            Some(len) => len,
+            None => (buf_len - self.byte_offset) / self.kind.element_size(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.len() * self.kind.element_size()
+    }
+
+    pub fn read_element(&self, index: usize) -> Option<Value> {
+        if index >= self.len() || self.buffer.detached.get() {
+            return None;
+        }
+        let offset = self.byte_offset + index * self.kind.element_size();
+        let bytes = self.buffer.bytes.borrow();
+        if offset + self.kind.element_size() > bytes.len() {
+            return None;
+        }
+        let slice = &bytes[offset..offset + self.kind.element_size()];
+        Some(match self.kind {
+            TypedArrayKind::Int8 => Value::Number(f64::from(slice[0] as i8)),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Value::Number(f64::from(slice[0])),
+            TypedArrayKind::Int16 => Value::Number(f64::from(i16::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Uint16 => Value::Number(f64::from(u16::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Int32 => Value::Number(f64::from(i32::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Uint32 => Value::Number(f64::from(u32::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Float16 => Value::Number(f16_bits_to_f64(u16::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Float32 => Value::Number(f64::from(f32::from_le_bytes(slice.try_into().unwrap()))),
+            TypedArrayKind::Float64 => Value::Number(f64::from_le_bytes(slice.try_into().unwrap())),
+            TypedArrayKind::BigInt64 => Value::BigInt(Rc::new(num_bigint::BigInt::from(i64::from_le_bytes(slice.try_into().unwrap())))),
+            TypedArrayKind::BigUint64 => Value::BigInt(Rc::new(num_bigint::BigInt::from(u64::from_le_bytes(slice.try_into().unwrap())))),
+        })
+    }
+
+    pub fn write_element(&self, index: usize, value: &Value) -> JsResult<()> {
+        if self.kind.is_bigint() {
+            let bi = super::to_bigint(value.clone())?;
+            if index >= self.len() || self.buffer.detached.get() {
+                return Ok(());
+            }
+            let offset = self.byte_offset + index * 8;
+            let mut bytes = self.buffer.bytes.borrow_mut();
+            if offset + 8 > bytes.len() {
+                return Ok(());
+            }
+            let modulus = num_bigint::BigInt::from(1u128 << 64);
+            let wrapped = ((&bi % &modulus) + &modulus) % &modulus;
+            let val_u64: u64 = wrapped.try_into().unwrap_or(0);
+            bytes[offset..offset + 8].copy_from_slice(&val_u64.to_le_bytes());
+            return Ok(());
+        }
+        let n = to_number(value)?;
+        if index >= self.len() || self.buffer.detached.get() {
+            return Ok(());
+        }
+        let offset = self.byte_offset + index * self.kind.element_size();
+        let mut bytes = self.buffer.bytes.borrow_mut();
+        if offset + self.kind.element_size() > bytes.len() {
+            return Ok(());
+        }
+        match self.kind {
+            TypedArrayKind::Int8 => bytes[offset] = to_i32(n) as i8 as u8,
+            TypedArrayKind::Uint8 => bytes[offset] = to_u32(n) as u8,
+            TypedArrayKind::Uint8Clamped => bytes[offset] = clamp_u8(n),
+            TypedArrayKind::Int16 => bytes[offset..offset + 2].copy_from_slice(&(to_i32(n) as i16).to_le_bytes()),
+            TypedArrayKind::Uint16 => bytes[offset..offset + 2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
+            TypedArrayKind::Int32 => bytes[offset..offset + 4].copy_from_slice(&to_i32(n).to_le_bytes()),
+            TypedArrayKind::Uint32 => bytes[offset..offset + 4].copy_from_slice(&to_u32(n).to_le_bytes()),
+            TypedArrayKind::Float16 => bytes[offset..offset + 2].copy_from_slice(&f64_to_f16_bits(n).to_le_bytes()),
+            TypedArrayKind::Float32 => bytes[offset..offset + 4].copy_from_slice(&(n as f32).to_le_bytes()),
+            TypedArrayKind::Float64 => bytes[offset..offset + 8].copy_from_slice(&n.to_le_bytes()),
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+pub struct DataViewData {
+    pub buffer: ArrayBufferHandle,
+    pub byte_offset: usize,
+    pub byte_length: Option<usize>,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+impl DataViewData {
+    pub fn byte_len(&self) -> usize {
+        if self.buffer.detached.get() {
+            return 0;
+        }
+        let buf_len = self.buffer.bytes.borrow().len();
+        if self.byte_offset > buf_len {
+            return 0;
+        }
+        self.byte_length.unwrap_or(buf_len - self.byte_offset)
+    }
+}
+
+fn clamp_u8(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= 255.0 {
+        255
+    } else {
+        let f = n.floor();
+        let diff = n - f;
+        if diff > 0.5 {
+            (f + 1.0) as u8
+        } else if diff < 0.5 {
+            f as u8
+        } else if (f as u32) % 2 == 1 {
+            (f + 1.0) as u8
+        } else {
+            f as u8
+        }
+    }
+}
+
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+    let exp = (bits >> 10) & 0x1f;
+    let frac = bits & 0x03ff;
+    if exp == 0 {
+        if frac == 0 { sign * 0.0 } else { sign * f64::from(frac) * 2.0f64.powi(-24) }
+    } else if exp == 0x1f {
+        if frac == 0 { sign * f64::INFINITY } else { f64::NAN }
+    } else {
+        sign * (1.0 + f64::from(frac) / 1024.0) * 2.0f64.powi(i32::from(exp) - 15)
+    }
+}
+
+fn f64_to_f16_bits(v: f64) -> u16 {
+    if v.is_nan() { return 0x7e00; }
+    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let abs = v.abs();
+    if abs >= 65520.0 { return sign | 0x7c00; }
+    if abs == 0.0 { return sign; }
+    let f = abs as f32;
+    let bits = f.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7fffff;
+    if exp <= 0 {
+        if exp < -10 { return sign; }
+        let m = (mant | 0x800000) >> (14 - exp);
+        sign | (m as u16)
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+fn js_text(s: &str) -> JsText {
+    JsText::Owned(Rc::new(s.encode_utf16().collect()))
+}
+
+fn install_getter(storage: &mut ObjectStorage, name: &str, f: fn(Value) -> JsResult<Value>) {
+    let getter = Value::compiled_function(false, move |receiver, _, _| f(receiver))
+        .with_builtin_signature(name, 0);
+    storage.define_accessor(
+        js_text(name),
+        Accessor { getter, setter: Value::Undefined },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+}
+
+thread_local! {
+    static ARRAY_BUFFER_INTRINSICS: (ObjectHandle, Value) = make_array_buffer_intrinsics(false);
+    static SHARED_ARRAY_BUFFER_INTRINSICS: (ObjectHandle, Value) = make_array_buffer_intrinsics(true);
+    static TYPED_ARRAY_BASE: (ObjectHandle, Value) = make_typed_array_base();
+    static DATA_VIEW_INTRINSICS: (ObjectHandle, Value) = make_data_view_intrinsics();
+    static INT8_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Int8);
+    static UINT8_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Uint8);
+    static UINT8_CLAMPED_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Uint8Clamped);
+    static INT16_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Int16);
+    static UINT16_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Uint16);
+    static INT32_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Int32);
+    static UINT32_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Uint32);
+    static FLOAT16_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Float16);
+    static FLOAT32_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Float32);
+    static FLOAT64_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::Float64);
+    static BIGINT64_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::BigInt64);
+    static BIGUINT64_INTRINSICS: (ObjectHandle, Value) = make_typed_array_ctor(TypedArrayKind::BigUint64);
+}
+
+pub fn array_buffer_function() -> Value {
+    ARRAY_BUFFER_INTRINSICS.with(|(_, c)| c.clone())
+}
+
+pub fn array_buffer_prototype() -> Value {
+    ARRAY_BUFFER_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))
+}
+
+pub fn shared_array_buffer_function() -> Value {
+    SHARED_ARRAY_BUFFER_INTRINSICS.with(|(_, c)| c.clone())
+}
+
+pub fn shared_array_buffer_prototype() -> Value {
+    SHARED_ARRAY_BUFFER_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))
+}
+
+pub fn data_view_function() -> Value {
+    DATA_VIEW_INTRINSICS.with(|(_, c)| c.clone())
+}
+
+pub fn data_view_prototype() -> Value {
+    DATA_VIEW_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))
+}
+
+pub fn typed_array_function(kind: TypedArrayKind) -> Value {
+    match kind {
+        TypedArrayKind::Int8 => INT8_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Uint8 => UINT8_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Uint8Clamped => UINT8_CLAMPED_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Int16 => INT16_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Uint16 => UINT16_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Int32 => INT32_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Uint32 => UINT32_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Float16 => FLOAT16_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Float32 => FLOAT32_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::Float64 => FLOAT64_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::BigInt64 => BIGINT64_INTRINSICS.with(|(_, c)| c.clone()),
+        TypedArrayKind::BigUint64 => BIGUINT64_INTRINSICS.with(|(_, c)| c.clone()),
+    }
+}
+
+pub fn typed_array_prototype(kind: TypedArrayKind) -> Value {
+    match kind {
+        TypedArrayKind::Int8 => INT8_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Uint8 => UINT8_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Uint8Clamped => UINT8_CLAMPED_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Int16 => INT16_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Uint16 => UINT16_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Int32 => INT32_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Uint32 => UINT32_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Float16 => FLOAT16_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Float32 => FLOAT32_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::Float64 => FLOAT64_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::BigInt64 => BIGINT64_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+        TypedArrayKind::BigUint64 => BIGUINT64_INTRINSICS.with(|(p, _)| Value::Object(p.clone())),
+    }
+}
+
+fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
+    let name = if shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
+    let mut proto = ObjectStorage {
+        prototype: Some(object_prototype()),
+        ..ObjectStorage::default()
+    };
+    install_getter(&mut proto, "byteLength", |receiver| {
+        let Value::ArrayBuffer(buf) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.byteLength requires an ArrayBuffer")));
+        };
+        Ok(Value::Number(buf.byte_len() as f64))
+    });
+    proto.insert_hidden(
+        js_text("slice"),
+        Value::compiled_function(false, |receiver, _, args| {
+            let Value::ArrayBuffer(buf) = receiver else {
+                return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.slice requires an ArrayBuffer")));
+            };
+            if buf.detached.get() {
+                return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+            }
+            let len = buf.bytes.borrow().len() as i64;
+            let rel_start = to_number(&argument(args, 0))?.trunc() as i64;
+            let start = if rel_start < 0 { (len + rel_start).max(0) } else { rel_start.min(len) } as usize;
+            let rel_end = match args.get(1) {
+                None | Some(Value::Undefined) => len,
+                Some(v) => to_number(v)?.trunc() as i64,
+            };
+            let end = if rel_end < 0 { (len + rel_end).max(0) } else { rel_end.min(len) } as usize;
+            let slice = if end > start { buf.bytes.borrow()[start..end].to_vec() } else { Vec::new() };
+            let proto_val = if buf.shared { shared_array_buffer_prototype() } else { array_buffer_prototype() };
+            Ok(Value::ArrayBuffer(Rc::new(ArrayBufferData {
+                bytes: RefCell::new(slice),
+                detached: Cell::new(false),
+                max_byte_length: None,
+                shared: buf.shared,
+                properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+            })))
+        }).with_builtin_signature("slice", 2),
+    );
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG,
+        Value::text_vec(name.encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let proto_handle = Rc::new(RefCell::new(proto));
+
+    let mut ctor = Value::compiled_function(true, move |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {name} requires 'new'"))));
+        }
+        let byte_len = super::to_index(&argument(args, 0))? as usize;
+        let proto_val = if shared { shared_array_buffer_prototype() } else { array_buffer_prototype() };
+        Ok(Value::ArrayBuffer(Rc::new(ArrayBufferData {
+            bytes: RefCell::new(vec![0u8; byte_len]),
+            detached: Cell::new(false),
+            max_byte_length: None,
+            shared,
+            properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+        })))
+    }).with_builtin_signature(name, 1);
+
+    if let Value::Function(function) = &mut ctor {
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
+            JsText::Static(super::PROTOTYPE_KEY),
+            Value::Object(proto_handle.clone()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+        if !shared {
+            props.insert_hidden(
+                js_text("isView"),
+                Value::compiled_function(false, |_, _, args| {
+                    Ok(Value::Bool(matches!(args.first(), Some(Value::TypedArray(_) | Value::DataView(_)))))
+                }).with_builtin_signature("isView", 1),
+            );
+        }
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_typed_array_base() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage {
+        prototype: Some(object_prototype()),
+        ..ObjectStorage::default()
+    };
+    install_getter(&mut proto, "byteLength", |receiver| {
+        let Value::TypedArray(ta) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get TypedArray.prototype.byteLength requires a TypedArray")));
+        };
+        Ok(Value::Number(ta.byte_len() as f64))
+    });
+    install_getter(&mut proto, "byteOffset", |receiver| {
+        let Value::TypedArray(ta) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get TypedArray.prototype.byteOffset requires a TypedArray")));
+        };
+        Ok(Value::Number(if ta.buffer.detached.get() { 0.0 } else { ta.byte_offset as f64 }))
+    });
+    install_getter(&mut proto, "length", |receiver| {
+        let Value::TypedArray(ta) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get TypedArray.prototype.length requires a TypedArray")));
+        };
+        Ok(Value::Number(ta.len() as f64))
+    });
+    install_getter(&mut proto, "buffer", |receiver| {
+        let Value::TypedArray(ta) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get TypedArray.prototype.buffer requires a TypedArray")));
+        };
+        Ok(Value::ArrayBuffer(ta.buffer.clone()))
+    });
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Abstract class TypedArray not directly constructable")))
+    }).with_builtin_signature("TypedArray", 0);
+    if let Value::Function(function) = &mut ctor {
+        function.properties.borrow_mut().define_data(
+            JsText::Static(super::PROTOTYPE_KEY),
+            Value::Object(proto_handle.clone()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
+    let (base_proto, base_ctor) = TYPED_ARRAY_BASE.with(|(p, c)| (Value::Object(p.clone()), c.clone()));
+    let mut proto = ObjectStorage {
+        prototype: Some(base_proto),
+        ..ObjectStorage::default()
+    };
+    proto.define_data(
+        js_text("BYTES_PER_ELEMENT"),
+        Value::Number(kind.element_size() as f64),
+        PropertyAttributes { writable: false, enumerable: false, configurable: false },
+    );
+    let proto_handle = Rc::new(RefCell::new(proto));
+
+    let mut ctor = Value::Function(Rc::new(super::Callable {
+        body: Box::new(move |_, new_target, args| {
+            if matches!(new_target, Value::Undefined) {
+                return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {} requires 'new'", kind.name()))));
+            }
+            let first = argument(args, 0);
+            let proto_val = typed_array_prototype(kind);
+            match first {
+                Value::ArrayBuffer(buf) => {
+                    if buf.detached.get() {
+                        return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+                    }
+                    let offset = if args.len() >= 2 && !matches!(args[1], Value::Undefined) {
+                        super::to_index(&args[1])? as usize
+                    } else { 0 };
+                    let elem = kind.element_size();
+                    if offset % elem != 0 || offset > buf.bytes.borrow().len() {
+                        return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array offset")));
+                    }
+                    let length = if args.len() >= 3 && !matches!(args[2], Value::Undefined) {
+                        let l = super::to_index(&args[2])? as usize;
+                        if offset + l * elem > buf.bytes.borrow().len() {
+                            return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array length")));
+                        }
+                        Some(l)
+                    } else {
+                        if (buf.bytes.borrow().len() - offset) % elem != 0 {
+                            return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array length")));
+                        }
+                        None
+                    };
+                    Ok(Value::TypedArray(Rc::new(TypedArrayData {
+                        kind,
+                        buffer: buf,
+                        byte_offset: offset,
+                        length,
+                        properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+                    })))
+                }
+                Value::TypedArray(src) => {
+                    let len = src.len();
+                    let buf = Rc::new(ArrayBufferData {
+                        bytes: RefCell::new(vec![0u8; len * kind.element_size()]),
+                        detached: Cell::new(false),
+                        max_byte_length: None,
+                        shared: false,
+                        properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
+                    });
+                    let ta = Rc::new(TypedArrayData {
+                        kind,
+                        buffer: buf,
+                        byte_offset: 0,
+                        length: Some(len),
+                        properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+                    });
+                    for i in 0..len {
+                        if let Some(v) = src.read_element(i) {
+                            ta.write_element(i, &v)?;
+                        }
+                    }
+                    Ok(Value::TypedArray(ta))
+                }
+                other if other.is_object() => {
+                    let mut items = Vec::new();
+                    if matches!(get(&other, &Value::Symbol(super::SYM_ITERATOR))?, Value::Function(_)) {
+                        let mut iter = get_iterator(&other)?;
+                        while let Some(v) = iter.step()? { items.push(v); }
+                    } else {
+                        let len = super::to_length(&get(&other, &Value::static_text(super::LENGTH_KEY))?)?;
+                        for i in 0..len {
+                            items.push(get(&other, &Value::Number(i as f64))?);
+                        }
+                    }
+                    let buf = Rc::new(ArrayBufferData {
+                        bytes: RefCell::new(vec![0u8; items.len() * kind.element_size()]),
+                        detached: Cell::new(false),
+                        max_byte_length: None,
+                        shared: false,
+                        properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
+                    });
+                    let ta = Rc::new(TypedArrayData {
+                        kind,
+                        buffer: buf,
+                        byte_offset: 0,
+                        length: Some(items.len()),
+                        properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+                    });
+                    for (i, v) in items.iter().enumerate() {
+                        ta.write_element(i, v)?;
+                    }
+                    Ok(Value::TypedArray(ta))
+                }
+                other => {
+                    let len = super::to_index(&other)? as usize;
+                    let buf = Rc::new(ArrayBufferData {
+                        bytes: RefCell::new(vec![0u8; len * kind.element_size()]),
+                        detached: Cell::new(false),
+                        max_byte_length: None,
+                        shared: false,
+                        properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
+                    });
+                    Ok(Value::TypedArray(Rc::new(TypedArrayData {
+                        kind,
+                        buffer: buf,
+                        byte_offset: 0,
+                        length: Some(len),
+                        properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
+                    })))
+                }
+            }
+        }),
+        properties: RefCell::default(),
+        constructable: true,
+        parent: Some(base_ctor),
+        fixed_prototype: true,
+    })).with_builtin_signature(kind.name(), 3);
+
+    if let Value::Function(function) = &mut ctor {
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
+            JsText::Static(super::PROTOTYPE_KEY),
+            Value::Object(proto_handle.clone()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+        props.define_data(
+            js_text("BYTES_PER_ELEMENT"),
+            Value::Number(kind.element_size() as f64),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage {
+        prototype: Some(object_prototype()),
+        ..ObjectStorage::default()
+    };
+    install_getter(&mut proto, "byteLength", |receiver| {
+        let Value::DataView(dv) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get DataView.prototype.byteLength requires a DataView")));
+        };
+        Ok(Value::Number(dv.byte_len() as f64))
+    });
+    install_getter(&mut proto, "byteOffset", |receiver| {
+        let Value::DataView(dv) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get DataView.prototype.byteOffset requires a DataView")));
+        };
+        Ok(Value::Number(dv.byte_offset as f64))
+    });
+    install_getter(&mut proto, "buffer", |receiver| {
+        let Value::DataView(dv) = receiver else {
+            return Err(JsError::Thrown(Value::error("TypeError", "get DataView.prototype.buffer requires a DataView")));
+        };
+        Ok(Value::ArrayBuffer(dv.buffer.clone()))
+    });
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG,
+        Value::text_vec("DataView".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Constructor DataView requires 'new'")));
+        }
+        let Value::ArrayBuffer(buf) = argument(args, 0) else {
+            return Err(JsError::Thrown(Value::error("TypeError", "First argument to DataView constructor must be an ArrayBuffer")));
+        };
+        let offset = if args.len() >= 2 && !matches!(args[1], Value::Undefined) {
+            super::to_index(&args[1])? as usize
+        } else { 0 };
+        if offset > buf.bytes.borrow().len() {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid DataView offset")));
+        }
+        let byte_length = if args.len() >= 3 && !matches!(args[2], Value::Undefined) {
+            let l = super::to_index(&args[2])? as usize;
+            if offset + l > buf.bytes.borrow().len() {
+                return Err(JsError::Thrown(Value::error("RangeError", "Invalid DataView byteLength")));
+            }
+            Some(l)
+        } else { None };
+        Ok(Value::DataView(Rc::new(DataViewData {
+            buffer: buf,
+            byte_offset: offset,
+            byte_length,
+            properties: RefCell::new(ObjectStorage { prototype: Some(data_view_prototype()), ..ObjectStorage::default() }),
+        })))
+    }).with_builtin_signature("DataView", 1);
+    if let Value::Function(function) = &mut ctor {
+        function.properties.borrow_mut().define_data(
+            JsText::Static(super::PROTOTYPE_KEY),
+            Value::Object(proto_handle.clone()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}

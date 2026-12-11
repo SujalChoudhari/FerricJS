@@ -181,8 +181,12 @@ def build_case(case, source_path, args, env):
         # Parse negatives need no harness evaluation. emit-rust exercises the
         # same direct frontend as build without invoking Cargo if parsing succeeds.
         frontend_only = case.phase in {"parse", "resolution"}
-        command = "emit-rust" if frontend_only else "build"
-        argv = [args.shipment, command, entry, "-o", output]
+        runtime_cache = getattr(args, "runtime_cache", None)
+        use_fast_compile = not frontend_only and runtime_cache is not None
+        emit_dir = cwd / "project"
+        command = "emit-rust" if (frontend_only or use_fast_compile) else "build"
+        emit_output = emit_dir if use_fast_compile else output
+        argv = [args.shipment, command, entry, "-o", emit_output]
         if not frontend_only:
             argv.append("--aot-only")
             if case.variant in {"sloppy", "strict", "module"} and args.native_harness:
@@ -221,7 +225,35 @@ def build_case(case, source_path, args, env):
         if build.returncode:
             return Result(case, "infrastructure_error", "build failed",
                           build.stderr.strip()[-1500:])
-        if f"({DIRECT})" not in build.stdout or not output.exists():
+        if use_fast_compile:
+            if f"({DIRECT})" not in build.stdout:
+                return Result(case, "infrastructure_error", "missing direct build artifact",
+                              build.stdout.strip()[-1500:])
+            main_rs = emit_dir / "src" / "main.rs"
+            main_rs.write_text(
+                main_rs.read_text(encoding="utf-8").replace(
+                    "mod runtime;\n", "use ferric_aot_rt::runtime;\n", 1
+                ),
+                encoding="utf-8",
+            )
+            rustc = invoke(
+                [
+                    "rustc", "--edition", "2024", str(main_rs),
+                    "--crate-name", "ferricjs_program",
+                    "-L", f"dependency={runtime_cache['deps']}",
+                    "--extern", f"ferric_aot_rt={runtime_cache['rlib']}",
+                    "--extern", f"ryu_js={runtime_cache['ryu_rlib']}",
+                    "-C", "debuginfo=0",
+                    "-o", str(output),
+                ],
+                cwd=cwd,
+                timeout=args.build_timeout,
+                env=build_env,
+            )
+            if rustc.returncode or not output.exists():
+                return Result(case, "infrastructure_error", "build failed",
+                              rustc.stderr.strip()[-1500:])
+        elif f"({DIRECT})" not in build.stdout or not output.exists():
             return Result(case, "infrastructure_error", "missing direct build artifact",
                           build.stdout.strip()[-1500:])
         if frontend_only:
@@ -333,6 +365,35 @@ def incomplete_profile(results):
     )
 
 
+def prepare_runtime_cache(snapshot_dir, env):
+    templates = Path(__file__).resolve().parents[2] / "templates" / "aot"
+    rt_dir = snapshot_dir / "ferric_aot_rt"
+    src_dir = rt_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    cargo_toml = (templates / "Cargo.toml").read_text(encoding="utf-8")
+    cargo_toml += '\n[lib]\nname = "ferric_aot_rt"\npath = "src/lib.rs"\n'
+    (rt_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+    (rt_dir / "Cargo.lock").write_text((templates / "Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
+    (src_dir / "lib.rs").write_text(
+        "#![allow(unused_parens, unused_variables, unused_mut, unused_labels, unreachable_code, dead_code)]\n"
+        "pub mod runtime;\n",
+        encoding="utf-8",
+    )
+    for name in ("runtime.rs", "promise.rs", "modules.rs", "typed_array.rs"):
+        (src_dir / name).write_text((templates / name).read_text(encoding="utf-8"), encoding="utf-8")
+    build_env = dict(env)
+    build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    build_env.setdefault("CARGO_INCREMENTAL", "0")
+    subprocess.run(["cargo", "build", "--locked"], cwd=rt_dir, check=True, env=build_env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deps = rt_dir / "target" / "debug" / "deps"
+    return {
+        "rlib": str(rt_dir / "target" / "debug" / "libferric_aot_rt.rlib"),
+        "deps": str(deps),
+        "ryu_rlib": str(next(deps.glob("libryu_js-*.rlib"))),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help=f"clean Test262 checkout at {REVISION}")
@@ -398,6 +459,7 @@ def main():
             for chunk in iter(lambda: executable.read(1024 * 1024), b""):
                 digest.update(chunk)
         args.shipment = compiler
+        args.runtime_cache = prepare_runtime_cache(Path(snapshot), env)
         with ThreadPoolExecutor(max_workers=args.jobs) as workers:
             results = []
             for result in workers.map(lambda case: run_case(case, root, args, env), selected):

@@ -15,6 +15,12 @@ use std::{
 pub mod promise;
 #[path = "modules.rs"]
 pub mod modules;
+#[path = "typed_array.rs"]
+pub mod typed_array;
+
+pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
+pub type TypedArrayHandle = Rc<typed_array::TypedArrayData>;
+pub type DataViewHandle = Rc<typed_array::DataViewData>;
 
 pub type JsResult<T> = Result<T, JsError>;
 
@@ -175,6 +181,125 @@ const NAME_KEY: &[u16] = &[110, 97, 109, 101];
 const LENGTH_KEY: &[u16] = &[108, 101, 110, 103, 116, 104];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
+pub const SYM_ITERATOR: u64 = 1;
+pub const SYM_ASYNC_ITERATOR: u64 = 2;
+pub const SYM_HAS_INSTANCE: u64 = 3;
+pub const SYM_IS_CONCAT_SPREADABLE: u64 = 4;
+pub const SYM_MATCH: u64 = 5;
+pub const SYM_MATCH_ALL: u64 = 6;
+pub const SYM_REPLACE: u64 = 7;
+pub const SYM_SEARCH: u64 = 8;
+pub const SYM_SPECIES: u64 = 9;
+pub const SYM_SPLIT: u64 = 10;
+pub const SYM_TO_PRIMITIVE: u64 = 11;
+pub const SYM_TO_STRING_TAG: u64 = 12;
+pub const SYM_UNSCOPABLES: u64 = 13;
+pub const SYM_DISPOSE: u64 = 14;
+pub const SYM_ASYNC_DISPOSE: u64 = 15;
+const FIRST_DYNAMIC_SYMBOL: u64 = 16;
+
+#[derive(Clone, Copy)]
+enum PropKey<'a> {
+    Text(&'a [u16]),
+    Symbol(u64),
+}
+
+#[derive(Clone)]
+pub enum OwnedPropKey {
+    Text(JsText),
+    Symbol(u64),
+}
+
+impl OwnedPropKey {
+    fn as_ref(&self) -> PropKey<'_> {
+        match self {
+            Self::Text(text) => PropKey::Text(text.as_ref()),
+            Self::Symbol(id) => PropKey::Symbol(*id),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Text(text) => Value::Text(text),
+            Self::Symbol(id) => Value::Symbol(id),
+        }
+    }
+}
+
+struct SymbolRegistry {
+    descriptions: HashMap<u64, JsText, FxBuildHasher>,
+    global_for: HashMap<JsText, u64, FxBuildHasher>,
+    global_key: HashMap<u64, JsText, FxBuildHasher>,
+    next_id: u64,
+}
+
+impl Default for SymbolRegistry {
+    fn default() -> Self {
+        let mut descriptions = HashMap::default();
+        for (id, name) in [
+            (SYM_ITERATOR, "Symbol.iterator"),
+            (SYM_ASYNC_ITERATOR, "Symbol.asyncIterator"),
+            (SYM_HAS_INSTANCE, "Symbol.hasInstance"),
+            (SYM_IS_CONCAT_SPREADABLE, "Symbol.isConcatSpreadable"),
+            (SYM_MATCH, "Symbol.match"),
+            (SYM_MATCH_ALL, "Symbol.matchAll"),
+            (SYM_REPLACE, "Symbol.replace"),
+            (SYM_SEARCH, "Symbol.search"),
+            (SYM_SPECIES, "Symbol.species"),
+            (SYM_SPLIT, "Symbol.split"),
+            (SYM_TO_PRIMITIVE, "Symbol.toPrimitive"),
+            (SYM_TO_STRING_TAG, "Symbol.toStringTag"),
+            (SYM_UNSCOPABLES, "Symbol.unscopables"),
+            (SYM_DISPOSE, "Symbol.dispose"),
+            (SYM_ASYNC_DISPOSE, "Symbol.asyncDispose"),
+        ] {
+            descriptions.insert(id, JsText::Owned(Rc::new(name.encode_utf16().collect())));
+        }
+        Self {
+            descriptions,
+            global_for: HashMap::default(),
+            global_key: HashMap::default(),
+            next_id: FIRST_DYNAMIC_SYMBOL,
+        }
+    }
+}
+
+fn new_symbol(description: Option<JsText>) -> u64 {
+    SYMBOL_REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let id = registry.next_id;
+        registry.next_id += 1;
+        if let Some(description) = description {
+            registry.descriptions.insert(id, description);
+        }
+        id
+    })
+}
+
+fn symbol_description(id: u64) -> Option<JsText> {
+    SYMBOL_REGISTRY.with(|registry| registry.borrow().descriptions.get(&id).cloned())
+}
+
+fn symbol_descriptive_string(id: u64) -> Vec<u16> {
+    let mut out: Vec<u16> = "Symbol(".encode_utf16().collect();
+    if let Some(desc) = symbol_description(id) {
+        out.extend_from_slice(&desc);
+    }
+    out.push(b')' as u16);
+    out
+}
+
+fn this_symbol_value(value: &Value) -> JsResult<u64> {
+    match value {
+        Value::Symbol(id) => Ok(*id),
+        Value::Object(object) => match object.borrow().boxed_primitive {
+            Some(Value::Symbol(id)) => Ok(id),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "Symbol.prototype method requires a Symbol"))),
+        },
+        _ => Err(JsError::Thrown(Value::error("TypeError", "Symbol.prototype method requires a Symbol"))),
+    }
+}
+
 impl Callable {
     fn ensure_prototype(self: &Rc<Self>) {
         if self.constructable && self.properties.borrow().get(PROTOTYPE_KEY).is_none() {
@@ -214,16 +339,85 @@ impl Default for PropertyAttributes {
 }
 
 #[derive(Default)]
+struct SymbolStorage {
+    values: HashMap<u64, Value, FxBuildHasher>,
+    insertion_order: Vec<u64>,
+    attributes: HashMap<u64, PropertyAttributes, FxBuildHasher>,
+    accessors: HashMap<u64, Accessor, FxBuildHasher>,
+}
+
+impl SymbolStorage {
+    fn get(&self, key: u64) -> Option<&Value> {
+        self.values.get(&key)
+    }
+
+    fn insert(&mut self, key: u64, value: Value) {
+        match self.values.entry(key) {
+            Entry::Occupied(mut slot) => {
+                slot.insert(value);
+            }
+            Entry::Vacant(slot) => {
+                self.insertion_order.push(key);
+                slot.insert(value);
+            }
+        }
+    }
+
+    fn attributes(&self, key: u64) -> PropertyAttributes {
+        self.attributes.get(&key).copied().unwrap_or_default()
+    }
+
+    fn set_attributes(&mut self, key: u64, attributes: PropertyAttributes) {
+        if attributes == PropertyAttributes::default() {
+            self.attributes.remove(&key);
+        } else {
+            self.attributes.insert(key, attributes);
+        }
+    }
+
+    fn define_data(&mut self, key: u64, value: Value, attributes: PropertyAttributes) {
+        self.accessors.remove(&key);
+        self.set_attributes(key, attributes);
+        self.insert(key, value);
+    }
+
+    fn define_accessor(&mut self, key: u64, accessor: Accessor, attributes: PropertyAttributes) {
+        self.accessors.insert(key, accessor);
+        self.set_attributes(key, attributes);
+        self.insert(key, Value::Undefined);
+    }
+
+    fn accessor(&self, key: u64) -> Option<&Accessor> {
+        self.accessors.get(&key)
+    }
+
+    fn delete(&mut self, key: u64) -> bool {
+        if !self.attributes(key).configurable {
+            return false;
+        }
+        if self.values.remove(&key).is_some() {
+            self.accessors.remove(&key);
+            self.attributes.remove(&key);
+            self.insertion_order.retain(|existing| *existing != key);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
 pub struct ObjectStorage {
     values: HashMap<JsText, Value, FxBuildHasher>,
     insertion_order: Vec<JsText>,
     attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
     accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
+    symbols: Option<Box<SymbolStorage>>,
+    private_fields: Option<Box<HashMap<u64, Value, FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
     raw_json: Option<Box<JsText>>,
     non_extensible: bool,
+    is_arguments: bool,
 }
 
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
@@ -248,8 +442,8 @@ thread_local! {
         );
         storage.insert_hidden(JsText::Owned(Rc::new("propertyIsEnumerable".encode_utf16().collect())),
             Value::compiled_function(false, |receiver, _, args| {
-                let key = to_string(argument(args, 0))?.primitive_text()?;
-                Ok(Value::Bool(own_property(&receiver, &key)?.is_some_and(|property| property.enumerable)))
+                let key = property_key(argument(args, 0))?;
+                Ok(Value::Bool(own_property_key(&receiver, key.as_ref())?.is_some_and(|property| property.enumerable)))
             }).with_builtin_signature("propertyIsEnumerable", 1));
         storage.define_accessor(
             JsText::Owned(Rc::new("__proto__".encode_utf16().collect())),
@@ -299,6 +493,8 @@ thread_local! {
         (prototype, constructor)
     };
     static ERROR_INTRINSICS: HashMap<&'static str, Value> = make_error_intrinsics();
+    static ARRAY_CONSTRUCTOR: Value = make_array_constructor();
+    static MATH_OBJECT: Value = make_math_object();
     static ARRAY_PROTOTYPE: ObjectHandle = {
         let Value::Object(object) = Value::object() else { unreachable!() };
         object.borrow_mut().insert_hidden(JsText::Static(&[109, 97, 112]),
@@ -328,6 +524,14 @@ thread_local! {
         object.borrow_mut().insert_hidden(JsText::Static(JOIN_KEY),
             Value::compiled_function(false, |receiver, _, args| array_join(receiver, argument(args, 0)))
                 .with_builtin_signature("join", 1));
+        for (name, len) in [("push", 1u8), ("pop", 0), ("slice", 2), ("indexOf", 1), ("includes", 1), ("reverse", 0)] {
+            object.borrow_mut().insert_hidden(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |receiver, _, args| {
+                    prepare_method(receiver, name)?.invoke(args.to_vec())
+                }).with_builtin_signature(name, len),
+            );
+        }
         object.borrow_mut().insert_hidden(JsText::Static(TOSTRING_KEY),
             Value::compiled_function(false, |receiver, _, _| {
                 let receiver = object_receiver(receiver)?;
@@ -338,6 +542,14 @@ thread_local! {
                     Ok(object_to_string(&receiver))
                 }
             }).with_builtin_signature("toString", 0));
+        object.borrow_mut().symbols.get_or_insert_with(Default::default).define_data(
+            SYM_ITERATOR,
+            Value::compiled_function(false, |receiver, _, _| {
+                let receiver = object_receiver(receiver)?;
+                Ok(make_array_iterator(receiver))
+            }).with_builtin_signature("values", 0),
+            PropertyAttributes { writable: true, enumerable: false, configurable: true },
+        );
         object
     };
     static ARRAYS_JOINING: RefCell<Vec<ArrayHandle>> = const { RefCell::new(Vec::new()) };
@@ -353,7 +565,15 @@ thread_local! {
     }).with_builtin_signature("then", 2);
     static NUMBER_FUNCTION: Value = {
         let constructor = primitive_constructor("Number", Value::Number(0.0), |value| {
-            Ok(Value::Number(to_number(value)?))
+            let prim = to_primitive(value.clone(), Some("number"))?;
+            if let Value::BigInt(n) = &prim {
+                use num_bigint::Sign;
+                let s = n.to_string();
+                return Ok(Value::Number(s.parse::<f64>().unwrap_or_else(|_| {
+                    if n.sign() == Sign::Minus { f64::NEG_INFINITY } else { f64::INFINITY }
+                })));
+            }
+            Ok(Value::Number(prim.number()?))
         });
         let Value::Function(function) = &constructor else { unreachable!() };
         let mut properties = function.properties.borrow_mut();
@@ -392,6 +612,9 @@ thread_local! {
     static STRING_FUNCTION: Value = {
         let mut constructor = Value::compiled_function(true, |receiver, new_target, args| {
             let value = match args.first() {
+                Some(Value::Symbol(id)) if matches!(new_target, Value::Undefined) => {
+                    return Ok(Value::text_vec(symbol_descriptive_string(*id)));
+                }
                 Some(value) => to_string(value.clone())?,
                 None => Value::static_text(&[]),
             };
@@ -410,6 +633,14 @@ thread_local! {
                 let default = Value::static_text(&[]);
                 install_primitive_methods(&mut prototype, &default);
                 prototype.boxed_primitive = Some(default);
+                prototype.symbols.get_or_insert_with(Default::default).define_data(
+                    SYM_ITERATOR,
+                    Value::compiled_function(false, |receiver, _, _| {
+                        let s = to_string(require_object_coercible(receiver)?)?;
+                        Ok(make_string_iterator(s))
+                    }).with_builtin_signature("[Symbol.iterator]", 0),
+                    PropertyAttributes { writable: true, enumerable: false, configurable: true },
+                );
             }
         }
         constructor
@@ -431,6 +662,128 @@ thread_local! {
         }
         object
     };
+    static SYMBOL_REGISTRY: RefCell<SymbolRegistry> = RefCell::new(SymbolRegistry::default());
+    static BIGINT_INTRINSICS: (ObjectHandle, Value) = make_bigint_intrinsics();
+    static SYMBOL_INTRINSICS: (ObjectHandle, Value) = {
+        let mut prototype_storage = ObjectStorage {
+            prototype: Some(object_prototype()),
+            ..ObjectStorage::default()
+        };
+        prototype_storage.insert_hidden(
+            JsText::Static(TOSTRING_KEY),
+            Value::compiled_function(false, |receiver, _, _| {
+                let id = this_symbol_value(&receiver)?;
+                Ok(Value::text_vec(symbol_descriptive_string(id)))
+            }).with_builtin_signature("toString", 0),
+        );
+        prototype_storage.insert_hidden(
+            JsText::Static(VALUE_OF_KEY),
+            Value::compiled_function(false, |receiver, _, _| {
+                Ok(Value::Symbol(this_symbol_value(&receiver)?))
+            }).with_builtin_signature("valueOf", 0),
+        );
+        prototype_storage.define_accessor(
+            JsText::Owned(Rc::new("description".encode_utf16().collect())),
+            Accessor {
+                getter: Value::compiled_function(false, |receiver, _, _| {
+                    let id = this_symbol_value(&receiver)?;
+                    Ok(symbol_description(id).map_or(Value::Undefined, Value::Text))
+                }).with_builtin_signature("get description", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        let to_prim_fn = Value::compiled_function(false, |receiver, _, _| {
+            Ok(Value::Symbol(this_symbol_value(&receiver)?))
+        }).with_builtin_signature("[Symbol.toPrimitive]", 1);
+        prototype_storage.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_PRIMITIVE,
+            to_prim_fn,
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        prototype_storage.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG,
+            Value::text_vec("Symbol".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        let prototype = Rc::new(RefCell::new(prototype_storage));
+
+        let mut constructor = Value::compiled_function(true, |_, new_target, args| {
+            if !matches!(new_target, Value::Undefined) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Symbol is not a constructor")));
+            }
+            let desc = match args.first() {
+                None | Some(Value::Undefined) => None,
+                Some(value) => Some(to_string(value.clone())?.key_rc()?),
+            };
+            Ok(Value::Symbol(new_symbol(desc)))
+        }).with_builtin_signature("Symbol", 0);
+        if let Value::Function(function) = &mut constructor {
+            let mut props = function.properties.borrow_mut();
+            props.define_data(
+                JsText::Static(PROTOTYPE_KEY),
+                Value::Object(prototype.clone()),
+                PropertyAttributes { writable: false, enumerable: false, configurable: false },
+            );
+            props.insert_hidden(
+                JsText::Owned(Rc::new("for".encode_utf16().collect())),
+                Value::compiled_function(false, |_, _, args| {
+                    let key = to_string(argument(args, 0))?.key_rc()?;
+                    let id = SYMBOL_REGISTRY.with(|registry| {
+                        let mut registry = registry.borrow_mut();
+                        if let Some(&id) = registry.global_for.get(&key) {
+                            return id;
+                        }
+                        let id = registry.next_id;
+                        registry.next_id += 1;
+                        registry.descriptions.insert(id, key.clone());
+                        registry.global_for.insert(key.clone(), id);
+                        registry.global_key.insert(id, key);
+                        id
+                    });
+                    Ok(Value::Symbol(id))
+                }).with_builtin_signature("for", 1),
+            );
+            props.insert_hidden(
+                JsText::Owned(Rc::new("keyFor".encode_utf16().collect())),
+                Value::compiled_function(false, |_, _, args| {
+                    let Value::Symbol(id) = argument(args, 0) else {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.keyFor requires a symbol")));
+                    };
+                    Ok(SYMBOL_REGISTRY.with(|registry| {
+                        registry.borrow().global_key.get(&id).cloned().map_or(Value::Undefined, Value::Text)
+                    }))
+                }).with_builtin_signature("keyFor", 1),
+            );
+            for (name, id) in [
+                ("iterator", SYM_ITERATOR),
+                ("asyncIterator", SYM_ASYNC_ITERATOR),
+                ("hasInstance", SYM_HAS_INSTANCE),
+                ("isConcatSpreadable", SYM_IS_CONCAT_SPREADABLE),
+                ("match", SYM_MATCH),
+                ("matchAll", SYM_MATCH_ALL),
+                ("replace", SYM_REPLACE),
+                ("search", SYM_SEARCH),
+                ("species", SYM_SPECIES),
+                ("split", SYM_SPLIT),
+                ("toPrimitive", SYM_TO_PRIMITIVE),
+                ("toStringTag", SYM_TO_STRING_TAG),
+                ("unscopables", SYM_UNSCOPABLES),
+                ("dispose", SYM_DISPOSE),
+                ("asyncDispose", SYM_ASYNC_DISPOSE),
+            ] {
+                props.define_data(
+                    JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                    Value::Symbol(id),
+                    PropertyAttributes { writable: false, enumerable: false, configurable: false },
+                );
+            }
+        }
+        prototype.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), constructor.clone());
+        (prototype, constructor)
+    };
+    static REFLECT_OBJECT: Value = make_reflect_object();
+    static GLOBAL_BUILTINS_INIT: Cell<bool> = const { Cell::new(false) };
     static GLOBAL_THIS: Value = {
         let global = Value::object();
         if let Value::Object(object) = &global {
@@ -562,6 +915,15 @@ impl ObjectStorage {
             .chain(names)
             .collect()
     }
+
+    fn symbol_keys(&self, include_hidden: bool) -> Vec<u64> {
+        let Some(symbols) = &self.symbols else {
+            return Vec::new();
+        };
+        symbols.insertion_order.iter().copied()
+            .filter(|id| include_hidden || symbols.attributes(*id).enumerable)
+            .collect()
+    }
 }
 
 pub struct FxHasher(u64);
@@ -658,13 +1020,18 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(Rc<num_bigint::BigInt>),
     Text(JsText),
+    Symbol(u64),
     Array(ArrayHandle),
     Object(ObjectHandle),
     Function(Rc<Callable>),
     Error(ObjectHandle),
     Namespace(Rc<Vec<(JsText, Binding)>>),
     Promise(promise::PromiseHandle),
+    ArrayBuffer(ArrayBufferHandle),
+    TypedArray(TypedArrayHandle),
+    DataView(DataViewHandle),
 }
 
 impl Value {
@@ -673,7 +1040,9 @@ impl Value {
             Self::Undefined | Self::Hole => "undefined",
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
+            Self::BigInt(_) => "bigint",
             Self::Text(_) => "string",
+            Self::Symbol(_) => "symbol",
             Self::Function(_) => "function",
             _ => "object",
         };
@@ -733,13 +1102,18 @@ impl Value {
     }
 
     pub fn construct(self, args: &[Value]) -> JsResult<Value> {
+        let new_target = self.clone();
+        self.construct_with_target(&new_target, args)
+    }
+
+    pub fn construct_with_target(self, new_target: &Value, args: &[Value]) -> JsResult<Value> {
         let Self::Function(function) = &self else {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
         };
         if !function.constructable {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
         }
-        let prototype = get(&self, &Self::static_text(PROTOTYPE_KEY))?;
+        let prototype = get(new_target, &Self::static_text(PROTOTYPE_KEY))?;
         let receiver = match prototype {
             Self::Object(_) | Self::Function(_) | Self::Error(_) => object_create(prototype)?,
             other if other.is_object() => {
@@ -747,13 +1121,14 @@ impl Value {
             }
             _ => Self::object(),
         };
-        let result = (function.body)(receiver.clone(), self.clone(), args)?;
+        let result = (function.body)(receiver.clone(), new_target.clone(), args)?;
         Ok(if result.is_object() { result } else { receiver })
     }
 
     fn is_object(&self) -> bool {
         matches!(self, Self::Array(_) | Self::Object(_) | Self::Function(_) |
-            Self::Error(_) | Self::Namespace(_) | Self::Promise(_))
+            Self::Error(_) | Self::Namespace(_) | Self::Promise(_) |
+            Self::ArrayBuffer(_) | Self::TypedArray(_) | Self::DataView(_))
     }
 
     #[inline]
@@ -794,6 +1169,7 @@ impl Value {
             Self::Undefined | Self::Hole | Self::Null => false,
             Self::Bool(value) => *value,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
+            Self::BigInt(value) => !num_bigint::BigInt::eq(value, &num_bigint::BigInt::from(0)),
             Self::Text(value) => !value.is_empty(),
             _ => true,
         }
@@ -822,7 +1198,9 @@ impl Value {
                 let mut buf = ryu_js::Buffer::new();
                 out.extend(buf.format(v).bytes().map(u16::from));
             }
+            Self::BigInt(value) => out.extend(value.to_string().encode_utf16()),
             Self::Text(value) => out.extend_from_slice(value),
+            Self::Symbol(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert a Symbol value to a string"))),
             Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
                 object.borrow().boxed_primitive.as_ref().unwrap().primitive_text_into(out)?,
             _ => return Err("object-to-primitive conversion is outside the native subset".into()),
@@ -854,6 +1232,8 @@ impl Value {
             Self::Bool(value) => u8::from(*value).into(),
             Self::Text(value) => parse_utf16_int_fast(value)
                 .unwrap_or_else(|| parse_number(&String::from_utf16_lossy(value))),
+            Self::BigInt(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert a BigInt value to a number"))),
+            Self::Symbol(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert a Symbol value to a number"))),
             Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
                 object.borrow().boxed_primitive.as_ref().unwrap().number()?,
             _ => return Err("object-to-number conversion is outside the native subset".into()),
@@ -865,13 +1245,18 @@ impl Value {
             (Self::Undefined, Self::Undefined) | (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::BigInt(a), Self::BigInt(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Symbol(a), Self::Symbol(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(&a.0, &b.0),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             (Self::Namespace(a), Self::Namespace(b)) => Rc::ptr_eq(a, b),
             (Self::Promise(a), Self::Promise(b)) => a.same(b),
+            (Self::ArrayBuffer(a), Self::ArrayBuffer(b)) => Rc::ptr_eq(a, b),
+            (Self::TypedArray(a), Self::TypedArray(b)) => Rc::ptr_eq(a, b),
+            (Self::DataView(a), Self::DataView(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -886,7 +1271,47 @@ impl Value {
 }
 
 pub fn global_this() -> Value {
-    GLOBAL_THIS.with(Clone::clone)
+    let global = GLOBAL_THIS.with(Clone::clone);
+    GLOBAL_BUILTINS_INIT.with(|init| {
+        if !init.get() {
+            init.set(true);
+            if let Value::Object(object) = &global {
+                let mut storage = object.borrow_mut();
+                let builtins = [
+                    ("Object", object_function()),
+                    ("Function", function_constructor()),
+                    ("Array", array_function()),
+                    ("Boolean", boolean_function()),
+                    ("Number", number_function()),
+                    ("BigInt", bigint_function()),
+                    ("String", string_function()),
+                    ("Symbol", symbol_function()),
+                    ("Math", math_object()),
+                    ("JSON", json_object()),
+                    ("Reflect", reflect_object()),
+                    ("ArrayBuffer", typed_array::array_buffer_function()),
+                    ("SharedArrayBuffer", typed_array::shared_array_buffer_function()),
+                    ("DataView", typed_array::data_view_function()),
+                    ("Int8Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Int8)),
+                    ("Uint8Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Uint8)),
+                    ("Uint8ClampedArray", typed_array::typed_array_function(typed_array::TypedArrayKind::Uint8Clamped)),
+                    ("Int16Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Int16)),
+                    ("Uint16Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Uint16)),
+                    ("Int32Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Int32)),
+                    ("Uint32Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Uint32)),
+                    ("Float16Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Float16)),
+                    ("Float32Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Float32)),
+                    ("Float64Array", typed_array::typed_array_function(typed_array::TypedArrayKind::Float64)),
+                    ("BigInt64Array", typed_array::typed_array_function(typed_array::TypedArrayKind::BigInt64)),
+                    ("BigUint64Array", typed_array::typed_array_function(typed_array::TypedArrayKind::BigUint64)),
+                ];
+                for (name, value) in builtins {
+                    storage.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())), value);
+                }
+            }
+        }
+    });
+    global
 }
 
 pub fn read_global(key: Value, allow_missing: bool) -> JsResult<Value> {
@@ -926,6 +1351,7 @@ pub fn expose_global_binding(name: Value, binding: Binding) -> JsResult<()> {
     Ok(())
 }
 
+
 fn object_receiver(value: Value) -> JsResult<Value> {
     if matches!(value, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot convert null or undefined to an object")));
@@ -936,7 +1362,7 @@ fn object_receiver(value: Value) -> JsResult<Value> {
 pub fn sloppy_receiver(value: Value) -> Value {
     match value {
         Value::Undefined | Value::Null => global_this(),
-        Value::Bool(_) | Value::Number(_) | Value::Text(_) => {
+        Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_) => {
             let prototype = primitive_prototype(&value);
             Value::Object(Rc::new(RefCell::new(ObjectStorage {
                 prototype,
@@ -1023,13 +1449,111 @@ fn parse_number(input: &str) -> f64 {
 
 #[inline]
 pub fn add(left: Value, right: Value) -> JsResult<Value> {
+    let left = to_primitive(left, None)?;
+    let right = to_primitive(right, None)?;
     if matches!(left, Value::Text(_)) || matches!(right, Value::Text(_)) {
         let mut text = Vec::with_capacity(24);
         left.primitive_text_into(&mut text)?;
         right.primitive_text_into(&mut text)?;
         return Ok(Value::text(&text));
     }
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        return Ok(Value::BigInt(Rc::new(&**a + &**b)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types, use explicit conversions")));
+    }
     Ok(Value::Number(left.number()? + right.number()?))
+}
+
+#[inline]
+pub fn sub(left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        return Ok(Value::Number(a - b));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        return Ok(Value::BigInt(Rc::new(&**a - &**b)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    Ok(Value::Number(left.number()? - right.number()?))
+}
+
+#[inline]
+pub fn mul(left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        return Ok(Value::Number(a * b));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        return Ok(Value::BigInt(Rc::new(&**a * &**b)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    Ok(Value::Number(left.number()? * right.number()?))
+}
+
+#[inline]
+pub fn div(left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        return Ok(Value::Number(a / b));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        if **b == num_bigint::BigInt::from(0) {
+            return Err(JsError::Thrown(Value::error("RangeError", "Division by zero")));
+        }
+        return Ok(Value::BigInt(Rc::new(&**a / &**b)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    Ok(Value::Number(left.number()? / right.number()?))
+}
+
+#[inline]
+pub fn rem(left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        return Ok(Value::Number(a % b));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        if **b == num_bigint::BigInt::from(0) {
+            return Err(JsError::Thrown(Value::error("RangeError", "Division by zero")));
+        }
+        return Ok(Value::BigInt(Rc::new(&**a % &**b)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    Ok(Value::Number(left.number()? % right.number()?))
+}
+
+#[inline]
+pub fn exp(left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        return Ok(Value::Number(a.powf(*b)));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        if **b < num_bigint::BigInt::from(0) {
+            return Err(JsError::Thrown(Value::error("RangeError", "Exponent must be positive")));
+        }
+        let exp_u32: u32 = (&**b).try_into().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt maximum size exceeded")))?;
+        return Ok(Value::BigInt(Rc::new(a.pow(exp_u32))));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    Ok(Value::Number(left.number()?.powf(right.number()?)))
 }
 
 #[inline(always)]
@@ -1059,6 +1583,7 @@ pub fn text_append_parts(target: &mut Value, parts: &[Value]) -> JsResult<()> {
     Ok(())
 }
 
+
 #[inline]
 pub fn compare(
     left: &Value,
@@ -1068,9 +1593,54 @@ pub fn compare(
     let ordering = match (left, right) {
         (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
         (Value::Text(left), Value::Text(right)) => Some(left.cmp(right)),
-        _ => left.number()?.partial_cmp(&right.number()?),
+        (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+        (Value::BigInt(a), Value::Number(b)) => compare_bigint_f64(a, *b),
+        (Value::Number(a), Value::BigInt(b)) => compare_bigint_f64(b, *a).map(|o| o.reverse()),
+        _ => {
+            let l = to_primitive(left.clone(), Some("number"))?;
+            let r = to_primitive(right.clone(), Some("number"))?;
+            match (&l, &r) {
+                (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+                (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+                (Value::BigInt(a), _) => compare_bigint_f64(a, r.number()?),
+                (_, Value::BigInt(b)) => compare_bigint_f64(b, l.number()?).map(|o| o.reverse()),
+                _ => l.number()?.partial_cmp(&r.number()?),
+            }
+        }
     };
     Ok(Value::Bool(ordering.is_some_and(predicate)))
+}
+
+fn compare_bigint_f64(a: &num_bigint::BigInt, b: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if b.is_nan() {
+        return None;
+    }
+    if b == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if b == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    let truncated = b.trunc();
+    let b_int = num_bigint::BigInt::from(truncated as i128);
+    // For very large finite f64 beyond i128::MAX/MIN:
+    let cmp_int = if truncated.abs() >= 1.7e38 {
+        if truncated.is_sign_positive() { Ordering::Less } else { Ordering::Greater }
+    } else {
+        a.cmp(&b_int)
+    };
+    if cmp_int != Ordering::Equal {
+        return Some(cmp_int);
+    }
+    let frac = b - truncated;
+    if frac > 0.0 {
+        Some(Ordering::Less)
+    } else if frac < 0.0 {
+        Some(Ordering::Greater)
+    } else {
+        Some(Ordering::Equal)
+    }
 }
 
 fn index(key: &[u16]) -> Option<usize> {
@@ -1551,33 +2121,42 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
             return Ok(value.clone());
         }
     }
+    get_with_receiver(target, key, target)
+}
+
+pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsResult<Value> {
     let key = match key {
-        Value::Text(text) => text.clone(),
+        Value::Text(text) => OwnedPropKey::Text(text.clone()),
+        Value::Symbol(id) => OwnedPropKey::Symbol(*id),
         _ => property_key(key.clone())?,
     };
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
-    if matches!(target, Value::Promise(_)) && key.as_ref() == [116, 104, 101, 110] {
+    if matches!(target, Value::Promise(_)) && matches!(key.as_ref(), PropKey::Text(t) if t == [116, 104, 101, 110]) {
         return Ok(PROMISE_THEN.with(Clone::clone));
     }
-    let Some(property) = lookup_property(target, &key)? else {
+    let Some(property) = lookup_property_key(target, key.as_ref())? else {
         return Ok(Value::Undefined);
     };
     match property.accessor {
         Some(accessor) if matches!(accessor.getter, Value::Undefined) => Ok(Value::Undefined),
-        Some(accessor) => accessor.getter.call_with_receiver(target.clone(), &[]),
+        Some(accessor) => accessor.getter.call_with_receiver(receiver.clone(), &[]),
         None => Ok(property.value),
     }
 }
 
 fn lookup_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
-    if let Some(property) = own_property(target, key)? {
+    lookup_property_key(target, PropKey::Text(key))
+}
+
+fn lookup_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProperty>> {
+    if let Some(property) = own_property_key(target, key)? {
         return Ok(Some(property));
     }
     let mut parent = lookup_prototype(target)?;
     while !matches!(parent, Value::Null) {
-        if let Some(property) = own_property(&parent, key)? {
+        if let Some(property) = own_property_key(&parent, key)? {
             return Ok(Some(property));
         }
         parent = lookup_prototype(&parent)?;
@@ -1647,6 +2226,26 @@ fn make_function_intrinsics() -> (Value, Value) {
             receiver.call_with_receiver(this, &values)
         }).with_builtin_signature("apply", 2);
         properties.insert_hidden(JsText::Static(&[97, 112, 112, 108, 121]), apply);
+        let bind = Value::compiled_function(false, |receiver, _, args| {
+            let Value::Function(target) = &receiver else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Bind must be called on a function")));
+            };
+            let bound_this = args.first().cloned().unwrap_or(Value::Undefined);
+            let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
+            let target_val = receiver.clone();
+            let constructable = target.constructable;
+            Ok(Value::compiled_function(constructable, move |_, new_target, call_args| {
+                let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
+                combined.extend_from_slice(&bound_args);
+                combined.extend_from_slice(call_args);
+                if matches!(new_target, Value::Undefined) {
+                    target_val.clone().call_with_receiver(bound_this.clone(), &combined)
+                } else {
+                    target_val.clone().construct(&combined)
+                }
+            }))
+        }).with_builtin_signature("bind", 1);
+        properties.insert_hidden(JsText::Owned(Rc::new("bind".encode_utf16().collect())), bind);
     }
     (constructor, prototype)
 }
@@ -1836,15 +2435,23 @@ fn object_to_string(value: &Value) -> Value {
         Value::Bool(_) => "Boolean",
         Value::Number(_) => "Number",
         Value::Text(_) => "String",
+        Value::BigInt(_) => "BigInt",
+        Value::Symbol(_) => "Symbol",
         Value::Array(_) => "Array",
         Value::Function(_) => "Function",
         Value::Error(_) => "Error",
         Value::Promise(_) => "Promise",
+        Value::ArrayBuffer(buf) => if buf.shared { "SharedArrayBuffer" } else { "ArrayBuffer" },
+        Value::TypedArray(ta) => ta.kind.name(),
+        Value::DataView(_) => "DataView",
         Value::Namespace(_) => "Module",
         Value::Object(object) => match &object.borrow().boxed_primitive {
             Some(Value::Bool(_)) => "Boolean",
             Some(Value::Number(_)) => "Number",
+            Some(Value::BigInt(_)) => "BigInt",
             Some(Value::Text(_)) => "String",
+            Some(Value::Symbol(_)) => "Symbol",
+            _ if object.borrow().is_arguments => "Arguments",
             _ => "Object",
         },
     };
@@ -1963,7 +2570,7 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 19] = [
+    let methods: [(&str, u8, ObjectMethod); 21] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
         ("values", 1, |args| object_enumerate(argument(args, 0), false)),
         ("entries", 1, |args| object_enumerate(argument(args, 0), true)),
@@ -1973,9 +2580,11 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
         ("getOwnPropertyDescriptor", 2, |args| get_own_property_descriptor(argument(args, 0), argument(args, 1))),
         ("getOwnPropertyDescriptors", 1, |args| get_own_property_descriptors(argument(args, 0))),
         ("getOwnPropertyNames", 1, |args| own_property_keys(argument(args, 0), true)),
+        ("getOwnPropertySymbols", 1, |args| own_symbol_keys(argument(args, 0))),
         ("getPrototypeOf", 1, |args| get_prototype_of(argument(args, 0))),
         ("setPrototypeOf", 2, |args| set_prototype_of(argument(args, 0), argument(args, 1))),
         ("hasOwn", 2, |args| has_own(argument(args, 0), argument(args, 1))),
+        ("is", 2, |args| Ok(Value::Bool(same_value(&argument(args, 0), &argument(args, 1))))),
         ("preventExtensions", 1, |args| prevent_extensions(argument(args, 0))),
         ("isExtensible", 1, |args| Ok(Value::Bool(is_extensible(&argument(args, 0))))),
         ("seal", 1, |args| set_integrity_level(argument(args, 0), false)),
@@ -2007,6 +2616,9 @@ fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
     match target {
         Value::Object(object) | Value::Error(object) => Some(object),
         Value::Function(function) => Some(&function.properties),
+        Value::ArrayBuffer(buf) => Some(&buf.properties),
+        Value::TypedArray(ta) => Some(&ta.properties),
+        Value::DataView(dv) => Some(&dv.properties),
         _ => None,
     }
 }
@@ -2045,6 +2657,14 @@ fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
             attributes.configurable = false;
             attributes.writable &= !frozen;
             storage.set_attributes(key, attributes);
+        }
+        if let Some(symbols) = &mut storage.symbols {
+            for key in symbols.insertion_order.clone() {
+                let mut attributes = symbols.attributes(key);
+                attributes.configurable = false;
+                attributes.writable &= !frozen;
+                symbols.set_attributes(key, attributes);
+            }
         }
     } else if let Value::Array(array) = &target {
         let Value::Array(keys) = own_property_keys(target.clone(), true)? else { unreachable!() };
@@ -2092,9 +2712,19 @@ fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
         return Ok(true);
     }
     if let Some(storage) = ordinary_storage(&target) {
-        let keys = storage.borrow().insertion_order.clone();
+        let (keys, sym_keys) = {
+            let borrowed = storage.borrow();
+            (borrowed.insertion_order.clone(), borrowed.symbol_keys(true))
+        };
         for key in keys {
             if let Some(property) = own_property(&target, &key)?
+                && (property.configurable || frozen && property.writable)
+            {
+                return Ok(false);
+            }
+        }
+        for key in sym_keys {
+            if let Some(property) = own_property_key(&target, PropKey::Symbol(key))?
                 && (property.configurable || frozen && property.writable)
             {
                 return Ok(false);
@@ -2105,11 +2735,25 @@ fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
     Ok(!frozen || !matches!(target, Value::Namespace(exports) if !exports.is_empty()))
 }
 
+pub fn bigint_function() -> Value {
+    BIGINT_INTRINSICS.with(|(_, constructor)| constructor.clone())
+}
+
+pub fn symbol_function() -> Value {
+    SYMBOL_INTRINSICS.with(|(_, constructor)| constructor.clone())
+}
+
+pub fn reflect_object() -> Value {
+    REFLECT_OBJECT.with(Clone::clone)
+}
+
 fn primitive_prototype(value: &Value) -> Option<Value> {
     let constructor = match value {
         Value::Bool(_) => boolean_function(),
         Value::Number(_) => number_function(),
+        Value::BigInt(_) => return Some(BIGINT_INTRINSICS.with(|(prototype, _)| Value::Object(prototype.clone()))),
         Value::Text(_) => string_function(),
+        Value::Symbol(_) => return Some(SYMBOL_INTRINSICS.with(|(prototype, _)| Value::Object(prototype.clone()))),
         _ => return None,
     };
     let Value::Function(function) = constructor else { unreachable!() };
@@ -2136,8 +2780,11 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
         Value::Array(_) => Ok(array_prototype()),
         Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::TypedArray(ta) => Ok(ta.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::DataView(dv) => Ok(dv.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Namespace(_) => Ok(Value::Null),
-        Value::Bool(_) | Value::Number(_) | Value::Text(_) => Ok(primitive_prototype(&value).unwrap()),
+        Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_) => Ok(primitive_prototype(&value).unwrap()),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),
         _ => Err("prototype lookup for this value is outside the native subset".into()),
     }
@@ -2200,32 +2847,62 @@ pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
 }
 
 fn owns_key(target: &Value, key: &[u16]) -> JsResult<bool> {
-    match target {
-        Value::Object(object) | Value::Error(object) => {
-            let object = object.borrow();
-            Ok(object.global_bindings.contains_key(key) || object.get(key).is_some() || object.boxed_string_key(key))
-        }
-        Value::Function(function) => {
-            Ok((function.constructable && key == PROTOTYPE_KEY)
-                || function.properties.borrow().get(key).is_some())
-        }
-        Value::Array(array) => {
-            if length_key(key) {
-                return Ok(true);
+    owns_prop_key(target, PropKey::Text(key))
+}
+
+fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
+    match key {
+        PropKey::Symbol(id) => match target {
+            Value::Object(object) | Value::Error(object) => {
+                Ok(object.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some()))
             }
-            let Some(index) = index(key) else {
-                return Ok(array.named(key).is_some());
-            };
-            Ok(array.own_element(index).is_some())
-        }
-        Value::Text(text) => Ok(length_key(key) || index(key).is_some_and(|index| index < text.len())),
-        Value::Namespace(exports) => match exports.iter().find(|(name, _)| name.as_ref() == key) {
-            Some((_, binding)) => binding.get().map(|_| true),
-            None => Ok(false),
+            Value::Function(function) => {
+                Ok(function.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some()))
+            }
+            Value::Array(array) => {
+                Ok(array.0.named.borrow().as_ref().and_then(|n| n.symbols.as_ref()).is_some_and(|s| s.get(id).is_some()))
+            }
+            Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::TypedArray(ta) => Ok(ta.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::DataView(dv) => Ok(dv.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+            _ => Ok(false),
         },
-        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
-        Value::Number(_) | Value::Bool(_) => Ok(false),
-        _ => Err("own property checks for this value are outside the native subset".into()),
+        PropKey::Text(key) => match target {
+            Value::Object(object) | Value::Error(object) => {
+                let object = object.borrow();
+                Ok(object.global_bindings.contains_key(key) || object.get(key).is_some() || object.boxed_string_key(key))
+            }
+            Value::Function(function) => {
+                Ok((function.constructable && key == PROTOTYPE_KEY)
+                    || function.properties.borrow().get(key).is_some())
+            }
+            Value::Array(array) => {
+                if length_key(key) {
+                    return Ok(true);
+                }
+                let Some(index) = index(key) else {
+                    return Ok(array.named(key).is_some());
+                };
+                Ok(array.own_element(index).is_some())
+            }
+            Value::Text(text) => Ok(length_key(key) || index(key).is_some_and(|index| index < text.len())),
+            Value::Namespace(exports) => match exports.iter().find(|(name, _)| name.as_ref() == key) {
+                Some((_, binding)) => binding.get().map(|_| true),
+                None => Ok(false),
+            },
+            Value::TypedArray(ta) => {
+                if let Some(idx) = index(key) {
+                    return Ok(idx < ta.len());
+                }
+                Ok(ta.properties.borrow().get(key).is_some())
+            }
+            Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().get(key).is_some()),
+            Value::DataView(dv) => Ok(dv.properties.borrow().get(key).is_some()),
+            Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+            Value::Number(_) | Value::Bool(_) | Value::BigInt(_) | Value::Symbol(_) | Value::Promise(_) => Ok(false),
+            _ => Err("own property checks for this value are outside the native subset".into()),
+        },
     }
 }
 
@@ -2302,50 +2979,91 @@ fn string_data_property(text: &JsText, key: &[u16]) -> Option<OwnProperty> {
         .map(|unit| OwnProperty::new(Value::text(&[*unit]), false, true, false))
 }
 
+fn stored_symbol_property(storage: &ObjectStorage, id: u64) -> Option<OwnProperty> {
+    let symbols = storage.symbols.as_ref()?;
+    if let Some(accessor) = symbols.accessor(id) {
+        let attributes = symbols.attributes(id);
+        return Some(OwnProperty {
+            value: Value::Undefined,
+            accessor: Some(accessor.clone()),
+            writable: false,
+            enumerable: attributes.enumerable,
+            configurable: attributes.configurable,
+        });
+    }
+    let value = symbols.get(id)?.clone();
+    let attributes = symbols.attributes(id);
+    Some(OwnProperty::new(value, attributes.writable, attributes.enumerable, attributes.configurable))
+}
+
 fn own_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
-    match target {
-        Value::Object(object) | Value::Error(object) => stored_property(&object.borrow(), key),
-        Value::Function(function) => {
-            let prototype = function.constructable && key == PROTOTYPE_KEY;
-            if prototype {
-                function.ensure_prototype();
-            }
-            let mut property = stored_property(&function.properties.borrow(), key)?;
-            if prototype && let Some(descriptor) = &mut property {
-                descriptor.writable &= !function.fixed_prototype;
-                descriptor.configurable = false;
-            }
-            Ok(property)
-        }
-        Value::Array(array) => {
-            if length_key(key) {
-                return Ok(Some(OwnProperty::new(Value::Number(array.len()), !array.0.length_read_only.get(), false, false)));
-            }
-            if let Some(index) = index(key) {
-                if let Some(indexed) = array.0.indexed.borrow().as_ref()
-                    && let Some(metadata) = indexed.get(&index)
-                {
-                    return Ok(Some(OwnProperty {
-                        value: array.own_element(index).unwrap_or(Value::Undefined),
-                        accessor: metadata.accessor.clone(),
-                        writable: metadata.attributes.writable,
-                        enumerable: metadata.attributes.enumerable,
-                        configurable: metadata.attributes.configurable,
-                    }));
+    own_property_key(target, PropKey::Text(key))
+}
+
+fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProperty>> {
+    match key {
+        PropKey::Symbol(id) => match target {
+            Value::Object(object) | Value::Error(object) => Ok(stored_symbol_property(&object.borrow(), id)),
+            Value::Function(function) => Ok(stored_symbol_property(&function.properties.borrow(), id)),
+            Value::Array(array) => Ok(array.0.named.borrow().as_ref().and_then(|s| stored_symbol_property(s, id))),
+            Value::ArrayBuffer(buf) => Ok(stored_symbol_property(&buf.properties.borrow(), id)),
+            Value::TypedArray(ta) => Ok(stored_symbol_property(&ta.properties.borrow(), id)),
+            Value::DataView(dv) => Ok(stored_symbol_property(&dv.properties.borrow(), id)),
+            Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+            _ => Ok(None),
+        },
+        PropKey::Text(key) => match target {
+            Value::Object(object) | Value::Error(object) => stored_property(&object.borrow(), key),
+            Value::Function(function) => {
+                let prototype = function.constructable && key == PROTOTYPE_KEY;
+                if prototype {
+                    function.ensure_prototype();
                 }
-                return Ok(array.own_element(index).map(|value| OwnProperty::new(value, true, true, true)));
+                let mut property = stored_property(&function.properties.borrow(), key)?;
+                if prototype && let Some(descriptor) = &mut property {
+                    descriptor.writable &= !function.fixed_prototype;
+                    descriptor.configurable = false;
+                }
+                Ok(property)
             }
-            match array.0.named.borrow().as_ref() {
-                Some(storage) => stored_property(storage, key),
-                None => Ok(None),
+            Value::Array(array) => {
+                if length_key(key) {
+                    return Ok(Some(OwnProperty::new(Value::Number(array.len()), !array.0.length_read_only.get(), false, false)));
+                }
+                if let Some(index) = index(key) {
+                    if let Some(indexed) = array.0.indexed.borrow().as_ref()
+                        && let Some(metadata) = indexed.get(&index)
+                    {
+                        return Ok(Some(OwnProperty {
+                            value: array.own_element(index).unwrap_or(Value::Undefined),
+                            accessor: metadata.accessor.clone(),
+                            writable: metadata.attributes.writable,
+                            enumerable: metadata.attributes.enumerable,
+                            configurable: metadata.attributes.configurable,
+                        }));
+                    }
+                    return Ok(array.own_element(index).map(|value| OwnProperty::new(value, true, true, true)));
+                }
+                match array.0.named.borrow().as_ref() {
+                    Some(storage) => stored_property(storage, key),
+                    None => Ok(None),
+                }
             }
-        }
-        Value::Text(text) => Ok(string_data_property(text, key)),
-        Value::Namespace(exports) => exports.iter().find(|(name, _)| name.as_ref() == key)
-            .map(|(_, binding)| binding.get().map(|value| OwnProperty::new(value, true, true, false)))
-            .transpose(),
-        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
-        _ => Ok(None),
+            Value::Text(text) => Ok(string_data_property(text, key)),
+            Value::Namespace(exports) => exports.iter().find(|(name, _)| name.as_ref() == key)
+                .map(|(_, binding)| binding.get().map(|value| OwnProperty::new(value, true, true, false)))
+                .transpose(),
+            Value::TypedArray(ta) => {
+                if let Some(idx) = index(key) {
+                    return Ok(ta.read_element(idx).map(|value| OwnProperty::new(value, true, true, true)));
+                }
+                stored_property(&ta.properties.borrow(), key)
+            }
+            Value::ArrayBuffer(buf) => stored_property(&buf.properties.borrow(), key),
+            Value::DataView(dv) => stored_property(&dv.properties.borrow(), key),
+            Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
+            _ => Ok(None),
+        },
     }
 }
 
@@ -2353,8 +3071,8 @@ fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
     if matches!(target, Value::Undefined | Value::Null) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
     }
-    let key = to_string(key)?.primitive_text()?;
-    Ok(own_property(&target, &key)?.map_or(Value::Undefined, OwnProperty::into_object))
+    let key = property_key(key)?;
+    Ok(own_property_key(&target, key.as_ref())?.map_or(Value::Undefined, OwnProperty::into_object))
 }
 
 #[derive(Default)]
@@ -2437,12 +3155,18 @@ pub fn loose_equal(left: &Value, right: &Value) -> JsResult<bool> {
         | (Value::Null, Value::Undefined | Value::Hole) => Ok(true),
         (Value::Number(number), text @ Value::Text(_))
         | (text @ Value::Text(_), Value::Number(number)) => Ok(*number == text.number()?),
+        (Value::BigInt(a), Value::Number(b)) | (Value::Number(b), Value::BigInt(a)) => {
+            Ok(compare_bigint_f64(a, *b) == Some(std::cmp::Ordering::Equal))
+        }
+        (Value::BigInt(a), Value::Text(t)) | (Value::Text(t), Value::BigInt(a)) => {
+            Ok(parse_bigint_str(&String::from_utf16_lossy(t)).is_some_and(|b| **a == b))
+        }
         (Value::Bool(value), right) => loose_equal(&Value::Number(f64::from(u8::from(*value))), right),
         (left, Value::Bool(value)) => loose_equal(left, &Value::Number(f64::from(u8::from(*value)))),
-        (object, primitive @ (Value::Number(_) | Value::Text(_))) if object.is_object() =>
-            loose_equal(&ordinary_to_primitive(object, [VALUE_OF_KEY, TOSTRING_KEY])?, primitive),
-        (primitive @ (Value::Number(_) | Value::Text(_)), object) if object.is_object() =>
-            loose_equal(primitive, &ordinary_to_primitive(object, [VALUE_OF_KEY, TOSTRING_KEY])?),
+        (object, primitive @ (Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_))) if object.is_object() =>
+            loose_equal(&to_primitive(object.clone(), None)?, primitive),
+        (primitive @ (Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_)), object) if object.is_object() =>
+            loose_equal(primitive, &to_primitive(object.clone(), None)?),
         _ => Ok(false),
     }
 }
@@ -2513,12 +3237,12 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     Ok(target)
 }
 
-fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) -> JsResult<()> {
-    if let Value::Array(array) = target && length_key(&key) {
+fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpdate) -> JsResult<()> {
+    if let (Value::Array(array), OwnedPropKey::Text(text)) = (target, &key) && length_key(text) {
         array.define_length(update)?;
         return Ok(());
     }
-    let current = own_property(target, &key)?;
+    let current = own_property_key(target, key.as_ref())?;
     if current.is_none() && !is_extensible(target) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
     }
@@ -2537,8 +3261,37 @@ fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) ->
     let attributes = PropertyAttributes {
         writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
     };
-    match target {
-        Value::Object(object) | Value::Error(object) => {
+    match (target, key) {
+        (Value::Object(object) | Value::Error(object), OwnedPropKey::Symbol(id)) => {
+            let mut storage = object.borrow_mut();
+            let symbols = storage.symbols.get_or_insert_with(Default::default);
+            if let Some(accessor) = next.accessor {
+                symbols.define_accessor(id, accessor, attributes);
+            } else {
+                symbols.define_data(id, next.value, attributes);
+            }
+        }
+        (Value::Function(function), OwnedPropKey::Symbol(id)) => {
+            function.ensure_prototype();
+            let mut storage = function.properties.borrow_mut();
+            let symbols = storage.symbols.get_or_insert_with(Default::default);
+            if let Some(accessor) = next.accessor {
+                symbols.define_accessor(id, accessor, attributes);
+            } else {
+                symbols.define_data(id, next.value, attributes);
+            }
+        }
+        (Value::Array(array), OwnedPropKey::Symbol(id)) => {
+            let mut named = array.0.named.borrow_mut();
+            let storage = named.get_or_insert_with(Default::default);
+            let symbols = storage.symbols.get_or_insert_with(Default::default);
+            if let Some(accessor) = next.accessor {
+                symbols.define_accessor(id, accessor, attributes);
+            } else {
+                symbols.define_data(id, next.value, attributes);
+            }
+        }
+        (Value::Object(object) | Value::Error(object), OwnedPropKey::Text(key)) => {
             let mut storage = object.borrow_mut();
             if !storage.boxed_string_key(&key) {
                 if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
@@ -2553,7 +3306,7 @@ fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) ->
                 }
             }
         }
-        Value::Function(function) => {
+        (Value::Function(function), OwnedPropKey::Text(key)) => {
             function.ensure_prototype();
             let mut storage = function.properties.borrow_mut();
             if let Some(accessor) = next.accessor {
@@ -2562,7 +3315,7 @@ fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) ->
                 storage.define_data(key, next.value, attributes);
             }
         }
-        Value::Array(array) if !length_key(&key) => {
+        (Value::Array(array), OwnedPropKey::Text(key)) if !length_key(&key) => {
             if let Some(index) = index(&key) {
                 array.define_index(index, next, attributes)?;
             } else {
@@ -2580,8 +3333,10 @@ fn apply_property_update(target: &Value, key: JsText, update: PropertyUpdate) ->
     Ok(())
 }
 
+
 pub fn has_own(target: Value, key: Value) -> JsResult<Value> {
-    Ok(Value::Bool(owns_key(&target, &key.primitive_text()?)?))
+    let key = property_key(key)?;
+    Ok(Value::Bool(owns_prop_key(&target, key.as_ref())?))
 }
 
 pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
@@ -2590,10 +3345,10 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
         return Err(JsError::Thrown(Value::error("TypeError", "in requires an object")));
     }
     while !matches!(target, Value::Null) {
-        let owns = match &target {
-            Value::Namespace(exports) => exports.iter().any(|(name, _)| name.as_ref() == key.as_ref()),
-            Value::Promise(_) => key.as_ref() == [116, 104, 101, 110],
-            _ => owns_key(&target, &key)?,
+        let owns = match (&target, key.as_ref()) {
+            (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
+            (Value::Promise(_), PropKey::Text(text)) => text == [116, 104, 101, 110],
+            _ => owns_prop_key(&target, key.as_ref())?,
         };
         if owns {
             return Ok(Value::Bool(true));
@@ -2607,27 +3362,33 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a property of null or undefined")));
     }
-    let key = to_string(key)?;
-    let Value::Text(key) = key else { unreachable!() };
-    let key = key.as_ref();
-    let deleted = match target {
-        Value::Object(object) | Value::Error(object) => object.borrow_mut().delete(key),
-        Value::Function(function) => {
-            // Constructable functions have a non-configurable prototype even
-            // before its value has been materialized.
+    let key = property_key(key)?;
+    let deleted = match (&target, key.as_ref()) {
+        (Value::Object(object) | Value::Error(object), PropKey::Symbol(id)) => {
+            object.borrow_mut().symbols.as_mut().is_none_or(|s| s.delete(id))
+        }
+        (Value::Function(function), PropKey::Symbol(id)) => {
+            function.properties.borrow_mut().symbols.as_mut().is_none_or(|s| s.delete(id))
+        }
+        (Value::Array(array), PropKey::Symbol(id)) => {
+            array.0.named.borrow_mut().as_mut().and_then(|n| n.symbols.as_mut()).is_none_or(|s| s.delete(id))
+        }
+        (_, PropKey::Symbol(_)) => true,
+        (Value::Object(object) | Value::Error(object), PropKey::Text(key)) => object.borrow_mut().delete(key),
+        (Value::Function(function), PropKey::Text(key)) => {
             !(function.constructable && key == PROTOTYPE_KEY)
                 && function.properties.borrow_mut().delete(key)
         }
-        Value::Array(_) if length_key(key) => false,
-        Value::Array(array) => {
+        (Value::Array(_), PropKey::Text(key)) if length_key(key) => false,
+        (Value::Array(array), PropKey::Text(key)) => {
             if let Some(index) = index(key) {
                 array.delete_index(index)
             } else {
                 array.0.named.borrow_mut().as_mut().is_none_or(|named| named.delete(key))
             }
         }
-        Value::Text(text) => !length_key(key) && !index(key).is_some_and(|index| index < text.len()),
-        Value::Namespace(exports) => !exports.iter().any(|(name, _)| name.as_ref() == key),
+        (Value::Text(text), PropKey::Text(key)) => !length_key(key) && !index(key).is_some_and(|index| index < text.len()),
+        (Value::Namespace(exports), PropKey::Text(key)) => !exports.iter().any(|(name, _)| name.as_ref() == key),
         _ => true,
     };
     if !deleted && strict {
@@ -2641,58 +3402,175 @@ pub fn set(target: &Value, key: &Value, value: Value) -> JsResult<Value> {
     set_property(target, key, value, false)
 }
 
-pub fn property_key(key: Value) -> JsResult<JsText> {
-    if key.is_object() { to_string(key)?.key_rc() } else { key.key_rc() }
+pub fn property_key(key: Value) -> JsResult<OwnedPropKey> {
+    match key {
+        Value::Symbol(id) => Ok(OwnedPropKey::Symbol(id)),
+        Value::Text(text) => Ok(OwnedPropKey::Text(text)),
+        _ if key.is_object() => {
+            let primitive = to_primitive(key, Some("string"))?;
+            match primitive {
+                Value::Symbol(id) => Ok(OwnedPropKey::Symbol(id)),
+                _ => Ok(OwnedPropKey::Text(primitive.key_rc()?)),
+            }
+        }
+        _ => Ok(OwnedPropKey::Text(key.key_rc()?)),
+    }
 }
 
-pub fn define_literal_property(target: &Value, key: JsText, value: Value, prototype_setter: bool) -> JsResult<()> {
-    if prototype_setter && key.iter().copied().eq("__proto__".encode_utf16()) {
+pub fn define_literal_property(target: &Value, key: OwnedPropKey, value: Value, prototype_setter: bool) -> JsResult<()> {
+    if prototype_setter && let OwnedPropKey::Text(text) = &key && text.iter().copied().eq("__proto__".encode_utf16()) {
         if value.is_object() || matches!(value, Value::Null) {
             set_prototype_of(target.clone(), value)?;
         }
         return Ok(());
     }
     let Value::Object(object) = target else { unreachable!("object literal target") };
-    object.borrow_mut().define_data(key, value, PropertyAttributes::default());
+    match key {
+        OwnedPropKey::Text(key) => object.borrow_mut().define_data(key, value, PropertyAttributes::default()),
+        OwnedPropKey::Symbol(id) => object.borrow_mut().symbols.get_or_insert_with(Default::default)
+            .define_data(id, value, PropertyAttributes::default()),
+    }
     Ok(())
 }
 
-pub fn define_literal_accessor(target: &Value, key: JsText, method: Value, getter: bool) {
+
+pub fn define_literal_accessor(target: &Value, key: OwnedPropKey, method: Value, getter: bool) {
     let Value::Object(object) = target else { unreachable!("object literal target") };
     let mut storage = object.borrow_mut();
-    let mut accessor = storage.accessor(&key).cloned().unwrap_or(Accessor {
-        getter: Value::Undefined, setter: Value::Undefined,
-    });
-    if getter {
-        accessor.getter = method;
-    } else {
-        accessor.setter = method;
+    match key {
+        OwnedPropKey::Text(key) => {
+            let mut accessor = storage.accessor(&key).cloned().unwrap_or(Accessor {
+                getter: Value::Undefined, setter: Value::Undefined,
+            });
+            if getter {
+                accessor.getter = method;
+            } else {
+                accessor.setter = method;
+            }
+            storage.define_accessor(key, accessor, PropertyAttributes { writable: false, ..PropertyAttributes::default() });
+        }
+        OwnedPropKey::Symbol(id) => {
+            let symbols = storage.symbols.get_or_insert_with(Default::default);
+            let mut accessor = symbols.accessor(id).cloned().unwrap_or(Accessor {
+                getter: Value::Undefined, setter: Value::Undefined,
+            });
+            if getter {
+                accessor.getter = method;
+            } else {
+                accessor.setter = method;
+            }
+            symbols.define_accessor(id, accessor, PropertyAttributes { writable: false, ..PropertyAttributes::default() });
+        }
     }
-    storage.define_accessor(key, accessor, PropertyAttributes { writable: false, ..PropertyAttributes::default() });
 }
 
 pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> JsResult<Value> {
+    set_property_with_receiver(target, key, value, target, strict)
+}
+
+fn set_property_with_receiver(target: &Value, key: &Value, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
     let key = property_key(key.clone())?;
+    set_property_key_with_receiver(target, key, value, receiver, strict)
+}
+
+fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value) -> JsResult<Value> {
+    if matches!(target, Value::Namespace(_)) {
+        return Ok(Value::Bool(false));
+    }
+    if let Some(property) = lookup_property_key(target, key.as_ref())? {
+        if let Some(accessor) = property.accessor {
+            if matches!(accessor.setter, Value::Undefined) {
+                return Ok(Value::Bool(false));
+            }
+            accessor.setter.call_with_receiver(receiver.clone(), &[value])?;
+            return Ok(Value::Bool(true));
+        }
+        if !property.writable {
+            return Ok(Value::Bool(false));
+        }
+    }
+    if !receiver.is_object() {
+        return Ok(Value::Bool(false));
+    }
+    if let Some(existing) = own_property_key(receiver, key.as_ref())? {
+        if existing.accessor.is_some() || !existing.writable {
+            return Ok(Value::Bool(false));
+        }
+        return Ok(Value::Bool(apply_property_update(receiver, key, PropertyUpdate {
+            value: Some(value),
+            writable: None,
+            enumerable: None,
+            configurable: None,
+            getter: None,
+            setter: None,
+        }).is_ok()));
+    }
+    if !is_extensible(receiver) {
+        return Ok(Value::Bool(false));
+    }
+    Ok(Value::Bool(apply_property_update(receiver, key, PropertyUpdate {
+        value: Some(value),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        getter: None,
+        setter: None,
+    }).is_ok()))
+}
+
+fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
     if matches!(target, Value::Namespace(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
     }
-    if let Some(property) = lookup_property(target, &key)? {
+    if let Some(property) = lookup_property_key(target, key.as_ref())? {
         if let Some(accessor) = property.accessor {
             if matches!(accessor.setter, Value::Undefined) {
                 return reject_property_write(value, strict);
             }
-            accessor.setter.call_with_receiver(target.clone(), &[value.clone()])?;
+            accessor.setter.call_with_receiver(receiver.clone(), &[value.clone()])?;
             return Ok(value);
         }
         if !property.writable {
             return reject_property_write(value, strict);
         }
     }
-    if !is_extensible(target) && !owns_key(target, &key)? {
+    if !is_extensible(receiver) && !owns_prop_key(receiver, key.as_ref())? {
         return reject_property_addition(value, strict);
     }
-    match target {
-        Value::Array(array) => {
+    if !receiver.equals(target) {
+        if !receiver.is_object() {
+            return reject_property_write(value, strict);
+        }
+        let existing = own_property_key(receiver, key.as_ref())?;
+        if let Some(ref existing) = existing {
+            if existing.accessor.is_some() || !existing.writable {
+                return reject_property_write(value, strict);
+            }
+        }
+        let is_new = existing.is_none();
+        apply_property_update(receiver, key, PropertyUpdate {
+            value: Some(value.clone()),
+            writable: is_new.then_some(true),
+            enumerable: is_new.then_some(true),
+            configurable: is_new.then_some(true),
+            getter: None,
+            setter: None,
+        })?;
+        return Ok(value);
+    }
+    match (target, key) {
+        (Value::Object(object) | Value::Error(object), OwnedPropKey::Symbol(id)) => {
+            object.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
+        (Value::Function(function), OwnedPropKey::Symbol(id)) => {
+            function.ensure_prototype();
+            function.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
+        (Value::Array(array), OwnedPropKey::Symbol(id)) => {
+            array.0.named.borrow_mut().get_or_insert_with(Default::default)
+                .symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
+        (Value::Array(array), OwnedPropKey::Text(key)) => {
             if let Some(index) = index(&key) {
                 if !array.can_write_index(index) {
                     return reject_property_write(value, strict);
@@ -2707,7 +3585,7 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 array.set_named(key, value.clone());
             }
         }
-        Value::Object(object) | Value::Error(object) => {
+        (Value::Object(object) | Value::Error(object), OwnedPropKey::Text(key)) => {
             let mut storage = object.borrow_mut();
             if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
                 binding.set(value.clone(), true)?;
@@ -2715,9 +3593,31 @@ pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> 
                 storage.insert(key, value.clone());
             }
         }
-        Value::Function(function) => {
+        (Value::Function(function), OwnedPropKey::Text(key)) => {
             function.ensure_prototype();
             function.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::TypedArray(ta), OwnedPropKey::Text(key)) => {
+            if let Some(idx) = index(&key) {
+                ta.write_element(idx, &value)?;
+            } else {
+                ta.properties.borrow_mut().insert(key, value.clone());
+            }
+        }
+        (Value::ArrayBuffer(buf), OwnedPropKey::Text(key)) => {
+            buf.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::DataView(dv), OwnedPropKey::Text(key)) => {
+            dv.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::TypedArray(ta), OwnedPropKey::Symbol(id)) => {
+            ta.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
+        (Value::ArrayBuffer(buf), OwnedPropKey::Symbol(id)) => {
+            buf.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
+        (Value::DataView(dv), OwnedPropKey::Symbol(id)) => {
+            dv.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
         }
         _ => return reject_property_write(value, strict),
     }
@@ -3294,6 +4194,15 @@ fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<V
             Ok(Value::Text(name.clone()))
         }).collect(),
         Value::Object(map) | Value::Error(map) => Ok(map.borrow().keys(include_hidden)),
+        Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().keys(include_hidden)),
+        Value::DataView(dv) => Ok(dv.properties.borrow().keys(include_hidden)),
+        Value::TypedArray(ta) => {
+            let mut keys: Vec<_> = (0..ta.len())
+                .map(|i| Value::text_vec(i.to_string().encode_utf16().collect()))
+                .collect();
+            keys.extend(ta.properties.borrow().keys(include_hidden));
+            Ok(keys)
+        }
         Value::Function(function) => {
             if include_hidden {
                 function.ensure_prototype();
@@ -3327,9 +4236,28 @@ fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<V
             .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
             .chain(include_hidden.then(|| Value::static_text(LENGTH_KEY)))
             .collect()),
-        Value::Bool(_) | Value::Number(_) | Value::Promise(_) => Ok(Vec::new()),
+        Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Symbol(_) | Value::Promise(_) => Ok(Vec::new()),
         _ => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
     }
+}
+
+fn collect_own_symbol_keys(target: &Value) -> JsResult<Vec<u64>> {
+    match target {
+        Value::Object(map) | Value::Error(map) => Ok(map.borrow().symbol_keys(true)),
+        Value::Function(function) => Ok(function.properties.borrow().symbol_keys(true)),
+        Value::Array(arr) => Ok(arr.0.named.borrow().as_ref().map_or_else(Vec::new, |named| named.symbol_keys(true))),
+        Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().symbol_keys(true)),
+        Value::TypedArray(ta) => Ok(ta.properties.borrow().symbol_keys(true)),
+        Value::DataView(dv) => Ok(dv.properties.borrow().symbol_keys(true)),
+        Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn own_symbol_keys(target: Value) -> JsResult<Value> {
+    let target = object_receiver(target)?;
+    let symbols = collect_own_symbol_keys(&target)?;
+    Ok(Value::array(symbols.into_iter().map(Value::Symbol).collect()))
 }
 
 fn object_enumerate(target: Value, entries: bool) -> JsResult<Value> {
@@ -3357,6 +4285,13 @@ fn object_assign(args: &[Value]) -> JsResult<Value> {
                 set_property(&target, &key, value, true)?;
             }
         }
+        for sym in collect_own_symbol_keys(&source)? {
+            if own_property_key(&source, PropKey::Symbol(sym))?.is_some_and(|property| property.enumerable) {
+                let key = Value::Symbol(sym);
+                let value = get(&source, &key)?;
+                set_property(&target, &key, value, true)?;
+            }
+        }
     }
     Ok(target)
 }
@@ -3371,7 +4306,13 @@ fn define_properties(target: Value, descriptors: Value) -> JsResult<Value> {
         let Value::Text(name) = key else { unreachable!() };
         if own_property(&descriptors, &name)?.is_some_and(|property| property.enumerable) {
             let update = PropertyUpdate::read(get(&descriptors, &Value::Text(name.clone()))?)?;
-            updates.push((name, update));
+            updates.push((OwnedPropKey::Text(name), update));
+        }
+    }
+    for sym in collect_own_symbol_keys(&descriptors)? {
+        if own_property_key(&descriptors, PropKey::Symbol(sym))?.is_some_and(|property| property.enumerable) {
+            let update = PropertyUpdate::read(get(&descriptors, &Value::Symbol(sym))?)?;
+            updates.push((OwnedPropKey::Symbol(sym), update));
         }
     }
     for (key, update) in updates {
@@ -3390,6 +4331,11 @@ fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
             storage.borrow_mut().insert(name, property.into_object());
         }
     }
+    for sym in collect_own_symbol_keys(&target)? {
+        if let Some(property) = own_property_key(&target, PropKey::Symbol(sym))? {
+            storage.borrow_mut().symbols.get_or_insert_with(Default::default).insert(sym, property.into_object());
+        }
+    }
     Ok(result)
 }
 
@@ -3398,7 +4344,31 @@ pub fn to_number(value: &Value) -> JsResult<f64> {
     if !value.is_object() {
         return value.number();
     }
-    ordinary_to_primitive(value, [VALUE_OF_KEY, TOSTRING_KEY])?.number()
+    to_primitive(value.clone(), Some("number"))?.number()
+}
+
+pub fn to_primitive(value: Value, hint: Option<&str>) -> JsResult<Value> {
+    if !value.is_object() {
+        return Ok(value);
+    }
+    let exotic = get(&value, &Value::Symbol(SYM_TO_PRIMITIVE))?;
+    if !matches!(exotic, Value::Undefined | Value::Null) {
+        if !matches!(exotic, Value::Function(_)) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Symbol.toPrimitive is not callable")));
+        }
+        let hint_str = hint.unwrap_or("default");
+        let result = exotic.call_with_receiver(value, &[Value::text_vec(hint_str.encode_utf16().collect())])?;
+        if result.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Symbol.toPrimitive must return a primitive")));
+        }
+        return Ok(result);
+    }
+    let methods = if hint == Some("string") {
+        [TOSTRING_KEY, VALUE_OF_KEY]
+    } else {
+        [VALUE_OF_KEY, TOSTRING_KEY]
+    };
+    ordinary_to_primitive(&value, methods)
 }
 
 fn ordinary_to_primitive(value: &Value, methods: [&'static [u16]; 2]) -> JsResult<Value> {
@@ -3417,7 +4387,7 @@ fn ordinary_to_primitive(value: &Value, methods: [&'static [u16]; 2]) -> JsResul
 pub fn to_string(value: Value) -> JsResult<Value> {
     if value.is_object() {
         return Ok(Value::text_vec(
-            ordinary_to_primitive(&value, [TOSTRING_KEY, VALUE_OF_KEY])?.primitive_text()?,
+            to_primitive(value, Some("string"))?.primitive_text()?,
         ));
     }
     Ok(Value::text_vec(value.primitive_text()?))
@@ -3814,7 +4784,7 @@ fn json_parse(args: &[Value]) -> JsResult<Value> {
     let Some(reviver) = reviver else { return Ok(node.value) };
     let key = JsText::Static(&[]);
     let holder = Value::object();
-    define_literal_property(&holder, key.clone(), node.value, false)?;
+    define_literal_property(&holder, OwnedPropKey::Text(key.clone()), node.value, false)?;
     json_revive(&holder, key, node.source.as_ref(), &text, reviver, 0)
 }
 
@@ -3898,7 +4868,7 @@ fn json_revive(
     } else if let Some(JsonSource { kind: JsonSourceKind::Primitive(span), .. }) = source {
         define_literal_property(
             &context,
-            JsText::Static(&[115, 111, 117, 114, 99, 101]),
+            OwnedPropKey::Text(JsText::Static(&[115, 111, 117, 114, 99, 101])),
             Value::text(&text[span.clone()]),
             false,
         )?;
@@ -3919,6 +4889,7 @@ fn json_replace_property(holder: &Value, key: JsText, value: Value) -> JsResult<
     }
     Ok(())
 }
+
 
 struct JsonParser<'a> {
     text: &'a [u16],
@@ -4102,7 +5073,7 @@ impl JsonParser<'_> {
                 if let Some(source) = node.source {
                     children.insert(key.clone(), source);
                 }
-                define_literal_property(&object, key, node.value, false)?;
+                define_literal_property(&object, OwnedPropKey::Text(key), node.value, false)?;
                 self.skip_space();
                 if self.take(125) {
                     break;
@@ -4132,7 +5103,7 @@ fn json_stringify(args: &[Value]) -> JsResult<Value> {
     };
     let holder = Value::object();
     let root = JsText::Static(&[]);
-    define_literal_property(&holder, root.clone(), argument(args, 0), false)?;
+    define_literal_property(&holder, OwnedPropKey::Text(root.clone()), argument(args, 0), false)?;
     if writer.write(&holder, &Value::Text(root))? {
         Ok(Value::text_vec(writer.output))
     } else {
@@ -4321,4 +5292,930 @@ fn json_quote(text: &[u16], output: &mut Vec<u16>) {
         }
     }
     output.push(u16::from(b'"'));
+}
+
+fn require_object_arg(value: Value, name: &str) -> JsResult<Value> {
+    if !value.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", format!("{name} requires an object"))));
+    }
+    Ok(value)
+}
+
+fn create_list_from_array_like(value: Value) -> JsResult<Vec<Value>> {
+    if !value.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "CreateListFromArrayLike called on non-object")));
+    }
+    let len = to_length(&get(&value, &Value::static_text(LENGTH_KEY))?)?;
+    let mut out = Vec::with_capacity(len.min(1024));
+    for i in 0..len {
+        out.push(get(&value, &Value::Number(i as f64))?);
+    }
+    Ok(out)
+}
+
+fn to_length(value: &Value) -> JsResult<usize> {
+    let n = to_number(value)?;
+    if n.is_nan() || n <= 0.0 {
+        return Ok(0);
+    }
+    Ok(n.trunc().min(9_007_199_254_740_991.0) as usize)
+}
+
+fn make_reflect_object() -> Value {
+    let object = Value::object();
+    if let Value::Object(storage) = &object {
+        let mut storage = storage.borrow_mut();
+        storage.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG,
+            Value::text_vec("Reflect".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        type ReflectMethod = fn(&[Value]) -> JsResult<Value>;
+        let methods: [(&str, u8, ReflectMethod); 13] = [
+            ("apply", 3, |args| {
+                let target = argument(args, 0);
+                let this_arg = argument(args, 1);
+                let arg_list = create_list_from_array_like(argument(args, 2))?;
+                target.call_with_receiver(this_arg, &arg_list)
+            }),
+            ("construct", 2, |args| {
+                let target = argument(args, 0);
+                if !matches!(&target, Value::Function(f) if f.constructable) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Reflect.construct target is not a constructor")));
+                }
+                let arg_list = create_list_from_array_like(argument(args, 1))?;
+                let new_target = if args.len() >= 3 {
+                    let nt = argument(args, 2);
+                    if !matches!(&nt, Value::Function(f) if f.constructable) {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Reflect.construct newTarget is not a constructor")));
+                    }
+                    nt
+                } else {
+                    target.clone()
+                };
+                target.construct_with_target(&new_target, &arg_list)
+            }),
+            ("defineProperty", 3, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.defineProperty")?;
+                let key = property_key(argument(args, 1))?;
+                let update = PropertyUpdate::read(argument(args, 2))?;
+                Ok(Value::Bool(apply_property_update(&target, key, update).is_ok()))
+            }),
+            ("deleteProperty", 2, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.deleteProperty")?;
+                delete_property(target, argument(args, 1), false)
+            }),
+            ("get", 2, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.get")?;
+                let key = argument(args, 1);
+                let receiver = if args.len() >= 3 { argument(args, 2) } else { target.clone() };
+                get_with_receiver(&target, &key, &receiver)
+            }),
+            ("getOwnPropertyDescriptor", 2, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.getOwnPropertyDescriptor")?;
+                get_own_property_descriptor(target, argument(args, 1))
+            }),
+            ("getPrototypeOf", 1, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.getPrototypeOf")?;
+                get_prototype_of(target)
+            }),
+            ("has", 2, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.has")?;
+                has_property(argument(args, 1), target)
+            }),
+            ("isExtensible", 1, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.isExtensible")?;
+                Ok(Value::Bool(is_extensible(&target)))
+            }),
+            ("ownKeys", 1, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.ownKeys")?;
+                let mut keys = collect_own_property_keys(&target, true)?;
+                keys.extend(collect_own_symbol_keys(&target)?.into_iter().map(Value::Symbol));
+                Ok(Value::array(keys))
+            }),
+            ("preventExtensions", 1, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.preventExtensions")?;
+                Ok(Value::Bool(prevent_extensions(target).is_ok()))
+            }),
+            ("set", 3, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.set")?;
+                let key = property_key(argument(args, 1))?;
+                let value = argument(args, 2);
+                let receiver = if args.len() >= 4 { argument(args, 3) } else { target.clone() };
+                reflect_set(&target, key, value, &receiver)
+            }),
+            ("setPrototypeOf", 2, |args| {
+                let target = require_object_arg(argument(args, 0), "Reflect.setPrototypeOf")?;
+                let proto = argument(args, 1);
+                if !proto.is_object() && !matches!(proto, Value::Null) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "prototype must be an object or null")));
+                }
+                if !is_extensible(&target) {
+                    return Ok(Value::Bool(get_prototype_of(target)?.equals(&proto)));
+                }
+                Ok(Value::Bool(set_prototype_of(target, proto).is_ok()))
+            }),
+        ];
+        for (name, length, method) in methods {
+            storage.insert_hidden(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |_, _, args| method(args))
+                    .with_builtin_signature(name, length),
+            );
+        }
+    }
+    object
+}
+
+pub fn require_object_coercible(value: Value) -> JsResult<Value> {
+    if matches!(value, Value::Undefined | Value::Null | Value::Hole) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert undefined or null to object")));
+    }
+    Ok(value)
+}
+
+fn iter_result(value: Value, done: bool) -> Value {
+    let obj = Value::object();
+    if let Value::Object(storage) = &obj {
+        let mut storage = storage.borrow_mut();
+        storage.insert(JsText::Owned(Rc::new("value".encode_utf16().collect())), value);
+        storage.insert(JsText::Owned(Rc::new("done".encode_utf16().collect())), Value::Bool(done));
+    }
+    obj
+}
+
+fn make_array_iterator(target: Value) -> Value {
+    let index = Rc::new(std::cell::Cell::new(0u64));
+    let iter = Value::object();
+    let next_fn = Value::compiled_function(false, move |_, _, _| {
+        let idx = index.get();
+        let len = to_length(&get(&target, &Value::static_text(LENGTH_KEY))?)? as u64;
+        if idx >= len {
+            return Ok(iter_result(Value::Undefined, true));
+        }
+        index.set(idx + 1);
+        let value = get(&target, &Value::Number(idx as f64))?;
+        Ok(iter_result(value, false))
+    }).with_builtin_signature("next", 0);
+    if let Value::Object(storage) = &iter {
+        storage.borrow_mut().insert_hidden(
+            JsText::Owned(Rc::new("next".encode_utf16().collect())),
+            next_fn,
+        );
+    }
+    iter
+}
+
+fn make_string_iterator(string_val: Value) -> Value {
+    let pos = Rc::new(std::cell::Cell::new(0usize));
+    let iter = Value::object();
+    let next_fn = Value::compiled_function(false, move |_, _, _| {
+        let Value::Text(text) = &string_val else { unreachable!() };
+        let i = pos.get();
+        if i >= text.len() {
+            return Ok(iter_result(Value::Undefined, true));
+        }
+        let first = text[i];
+        let step = if (0xd800..=0xdbff).contains(&first)
+            && i + 1 < text.len()
+            && (0xdc00..=0xdfff).contains(&text[i + 1])
+        {
+            2
+        } else {
+            1
+        };
+        pos.set(i + step);
+        Ok(iter_result(Value::text(&text[i..i + step]), false))
+    }).with_builtin_signature("next", 0);
+    if let Value::Object(storage) = &iter {
+        storage.borrow_mut().insert_hidden(
+            JsText::Owned(Rc::new("next".encode_utf16().collect())),
+            next_fn,
+        );
+    }
+    iter
+}
+
+pub struct IteratorRecord {
+    iterator: Value,
+    next_method: Value,
+    pub done: bool,
+}
+
+impl IteratorRecord {
+    pub fn step(&mut self) -> JsResult<Option<Value>> {
+        if self.done {
+            return Ok(None);
+        }
+        let result = self.next_method.clone().call_with_receiver(self.iterator.clone(), &[])?;
+        if !result.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
+        }
+        let done_key = Value::text(&[100, 111, 110, 101]); // "done"
+        if get(&result, &done_key)?.truthy() {
+            self.done = true;
+            return Ok(None);
+        }
+        let value_key = Value::text(&[118, 97, 108, 117, 101]); // "value"
+        Ok(Some(get(&result, &value_key)?))
+    }
+
+    pub fn step_value(&mut self) -> JsResult<Value> {
+        Ok(self.step()?.unwrap_or(Value::Undefined))
+    }
+
+    pub fn step_rest(&mut self) -> JsResult<Value> {
+        let mut items = Vec::new();
+        while let Some(value) = self.step()? {
+            items.push(value);
+        }
+        Ok(Value::array(items))
+    }
+
+    pub fn close(&mut self) -> JsResult<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        let ret_key = Value::text(&[114, 101, 116, 117, 114, 110]); // "return"
+        let ret = get(&self.iterator, &ret_key)?;
+        if !matches!(ret, Value::Undefined | Value::Null) {
+            let res = ret.call_with_receiver(self.iterator.clone(), &[])?;
+            if !res.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator return() did not return an object")));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn get_iterator(target: &Value) -> JsResult<IteratorRecord> {
+    let method = get(target, &Value::Symbol(SYM_ITERATOR))?;
+    if !matches!(method, Value::Function(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "value is not iterable")));
+    }
+    let iterator = method.call_with_receiver(target.clone(), &[])?;
+    if !iterator.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
+    }
+    let next_method = get(&iterator, &Value::text(&[110, 101, 120, 116]))?;
+    Ok(IteratorRecord { iterator, next_method, done: false })
+}
+
+pub fn copy_data_properties(target: &Value, source: &Value, excluded: &[Value]) -> JsResult<()> {
+    if matches!(source, Value::Undefined | Value::Null | Value::Hole) {
+        return Ok(());
+    }
+    let excluded_keys: Vec<OwnedPropKey> = excluded.iter().cloned().map(property_key).collect::<JsResult<_>>()?;
+    let is_excluded = |key: PropKey<'_>| -> bool {
+        excluded_keys.iter().any(|ex| match (ex.as_ref(), key) {
+            (PropKey::Text(a), PropKey::Text(b)) => a == b,
+            (PropKey::Symbol(a), PropKey::Symbol(b)) => a == b,
+            _ => false,
+        })
+    };
+    let source = object_receiver(source.clone())?;
+    for key in collect_own_property_keys(&source, true)? {
+        let owned = property_key(key.clone())?;
+        if is_excluded(owned.as_ref()) {
+            continue;
+        }
+        if own_property_key(&source, owned.as_ref())?.is_some_and(|p| p.enumerable) {
+            let value = get(&source, &key)?;
+            define_literal_property(target, owned, value, false)?;
+        }
+    }
+    for sym in collect_own_symbol_keys(&source)? {
+        if is_excluded(PropKey::Symbol(sym)) {
+            continue;
+        }
+        if own_property_key(&source, PropKey::Symbol(sym))?.is_some_and(|p| p.enumerable) {
+            let value = get(&source, &Value::Symbol(sym))?;
+            define_literal_property(target, OwnedPropKey::Symbol(sym), value, false)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn make_arguments_object(args: &[Value], strict: bool) -> Value {
+    let obj = Value::object();
+    if let Value::Object(storage) = &obj {
+        let mut storage = storage.borrow_mut();
+        storage.is_arguments = true;
+        storage.insert_hidden(JsText::Static(LENGTH_KEY), Value::Number(args.len() as f64));
+        for (i, arg) in args.iter().enumerate() {
+            let key = JsText::Owned(Rc::new(i.to_string().encode_utf16().collect()));
+            storage.insert(key, arg.clone());
+        }
+        storage.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_ITERATOR,
+            Value::compiled_function(false, |receiver, _, _| {
+                let receiver = object_receiver(receiver)?;
+                Ok(make_array_iterator(receiver))
+            }).with_builtin_signature("values", 0),
+            PropertyAttributes { writable: true, enumerable: false, configurable: true },
+        );
+        if strict {
+            let throw_callee = Value::compiled_function(false, |_, _, _| {
+                Err(JsError::Thrown(Value::error("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions")))
+            });
+            storage.define_accessor(
+                JsText::Owned(Rc::new("callee".encode_utf16().collect())),
+                Accessor { getter: throw_callee.clone(), setter: throw_callee },
+                PropertyAttributes { writable: false, enumerable: false, configurable: false },
+            );
+        }
+    }
+    obj
+}
+
+pub fn for_in_keys(target: Value) -> JsResult<Vec<Value>> {
+    if matches!(target, Value::Undefined | Value::Null | Value::Hole) {
+        return Ok(Vec::new());
+    }
+    let mut current = object_receiver(target)?;
+    let mut seen = HashMap::<JsText, (), FxBuildHasher>::default();
+    let mut result = Vec::new();
+    while !matches!(current, Value::Null) {
+        for key in collect_own_property_keys(&current, true)? {
+            let Value::Text(name) = &key else { continue };
+            if seen.contains_key(name.as_ref()) {
+                continue;
+            }
+            seen.insert(name.clone(), ());
+            if own_property(&current, name.as_ref())?.is_some_and(|p| p.enumerable) {
+                result.push(key);
+            }
+        }
+        current = lookup_prototype(&current)?;
+    }
+    Ok(result)
+}
+
+pub fn bigint_str(s: &str) -> Value {
+    let n = s.parse::<num_bigint::BigInt>().unwrap_or_default();
+    Value::BigInt(Rc::new(n))
+}
+
+fn parse_bigint_str(raw: &str) -> Option<num_bigint::BigInt> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(num_bigint::BigInt::from(0));
+    }
+    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return (!rest.is_empty()).then(|| num_bigint::BigInt::parse_bytes(rest.as_bytes(), 16)).flatten();
+    }
+    if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        return (!rest.is_empty()).then(|| num_bigint::BigInt::parse_bytes(rest.as_bytes(), 2)).flatten();
+    }
+    if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        return (!rest.is_empty()).then(|| num_bigint::BigInt::parse_bytes(rest.as_bytes(), 8)).flatten();
+    }
+    s.parse::<num_bigint::BigInt>().ok()
+}
+
+fn to_bigint(value: Value) -> JsResult<num_bigint::BigInt> {
+    let prim = to_primitive(value, Some("number"))?;
+    match prim {
+        Value::BigInt(n) => Ok((*n).clone()),
+        Value::Bool(b) => Ok(num_bigint::BigInt::from(u8::from(b))),
+        Value::Text(t) => parse_bigint_str(&String::from_utf16_lossy(&t))
+            .ok_or_else(|| JsError::Thrown(Value::error("SyntaxError", "Cannot convert string to a BigInt"))),
+        _ => Err(JsError::Thrown(Value::error("TypeError", "Cannot convert value to a BigInt"))),
+    }
+}
+
+fn this_bigint_value(value: &Value) -> JsResult<num_bigint::BigInt> {
+    match value {
+        Value::BigInt(n) => Ok((**n).clone()),
+        Value::Object(object) => match &object.borrow().boxed_primitive {
+            Some(Value::BigInt(n)) => Ok((**n).clone()),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "BigInt.prototype method requires a BigInt"))),
+        },
+        _ => Err(JsError::Thrown(Value::error("TypeError", "BigInt.prototype method requires a BigInt"))),
+    }
+}
+
+fn to_index(value: &Value) -> JsResult<u64> {
+    if matches!(value, Value::Undefined | Value::Hole) {
+        return Ok(0);
+    }
+    let n = to_number(value)?;
+    let int = if n.is_nan() || n == 0.0 { 0.0 } else { n.trunc() };
+    if int < 0.0 || int > 9_007_199_254_740_991.0 {
+        return Err(JsError::Thrown(Value::error("RangeError", "Invalid index")));
+    }
+    Ok(int as u64)
+}
+
+fn make_bigint_intrinsics() -> (ObjectHandle, Value) {
+    let mut prototype_storage = ObjectStorage {
+        prototype: Some(object_prototype()),
+        ..ObjectStorage::default()
+    };
+    prototype_storage.insert_hidden(
+        JsText::Static(TOSTRING_KEY),
+        Value::compiled_function(false, |receiver, _, args| {
+            let n = this_bigint_value(&receiver)?;
+            let radix = match args.first() {
+                None | Some(Value::Undefined) => 10u32,
+                Some(v) => {
+                    let r = to_number(v)?.trunc();
+                    if !(2.0..=36.0).contains(&r) {
+                        return Err(JsError::Thrown(Value::error("RangeError", "toString() radix must be between 2 and 36")));
+                    }
+                    r as u32
+                }
+            };
+            Ok(Value::text_vec(n.to_str_radix(radix).encode_utf16().collect()))
+        }).with_builtin_signature("toString", 0),
+    );
+    prototype_storage.insert_hidden(
+        JsText::Static(VALUE_OF_KEY),
+        Value::compiled_function(false, |receiver, _, _| {
+            Ok(Value::BigInt(Rc::new(this_bigint_value(&receiver)?)))
+        }).with_builtin_signature("valueOf", 0),
+    );
+    prototype_storage.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG,
+        Value::text_vec("BigInt".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let prototype = Rc::new(RefCell::new(prototype_storage));
+
+    let mut constructor = Value::compiled_function(true, |_, new_target, args| {
+        if !matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "BigInt is not a constructor")));
+        }
+        let arg = argument(args, 0);
+        let prim = to_primitive(arg, Some("number"))?;
+        if let Value::Number(n) = prim {
+            if !n.is_finite() || n.trunc() != n {
+                return Err(JsError::Thrown(Value::error("RangeError", "The number cannot be converted to a BigInt because it is not an integer")));
+            }
+            let s = format!("{n:.0}");
+            return Ok(Value::BigInt(Rc::new(s.parse::<num_bigint::BigInt>().unwrap_or_default())));
+        }
+        Ok(Value::BigInt(Rc::new(to_bigint(prim)?)))
+    }).with_builtin_signature("BigInt", 1);
+    if let Value::Function(function) = &mut constructor {
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
+            JsText::Static(PROTOTYPE_KEY),
+            Value::Object(prototype.clone()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("asIntN".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let bits = to_index(&argument(args, 0))?;
+                let n = to_bigint(argument(args, 1))?;
+                if bits == 0 {
+                    return Ok(Value::BigInt(Rc::new(num_bigint::BigInt::from(0))));
+                }
+                let modulus = num_bigint::BigInt::from(1u8) << (bits as usize);
+                let mut rem = ((&n % &modulus) + &modulus) % &modulus;
+                let half = &modulus >> 1usize;
+                if rem >= half {
+                    rem -= &modulus;
+                }
+                Ok(Value::BigInt(Rc::new(rem)))
+            }).with_builtin_signature("asIntN", 2),
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("asUintN".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let bits = to_index(&argument(args, 0))?;
+                let n = to_bigint(argument(args, 1))?;
+                if bits == 0 {
+                    return Ok(Value::BigInt(Rc::new(num_bigint::BigInt::from(0))));
+                }
+                let modulus = num_bigint::BigInt::from(1u8) << (bits as usize);
+                let rem = ((&n % &modulus) + &modulus) % &modulus;
+                Ok(Value::BigInt(Rc::new(rem)))
+            }).with_builtin_signature("asUintN", 2),
+        );
+    }
+    prototype.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), constructor.clone());
+    (prototype, constructor)
+}
+
+pub fn bit_op(op: u8, left: Value, right: Value) -> JsResult<Value> {
+    if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+        let res = match op {
+            0 => bit_and(*a, *b),
+            1 => bit_or(*a, *b),
+            2 => bit_xor(*a, *b),
+            3 => shl(*a, *b),
+            4 => shr(*a, *b),
+            _ => ushr(*a, *b),
+        };
+        return Ok(Value::Number(res));
+    }
+    let left = to_primitive(left, Some("number"))?;
+    let right = to_primitive(right, Some("number"))?;
+    if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
+        let res = match op {
+            0 => &**a & &**b,
+            1 => &**a | &**b,
+            2 => &**a ^ &**b,
+            3 => {
+                let shift: isize = (&**b).try_into().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt shift too large")))?;
+                if shift >= 0 { &**a << (shift as usize) } else { &**a >> ((-shift) as usize) }
+            }
+            4 => {
+                let shift: isize = (&**b).try_into().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt shift too large")))?;
+                if shift >= 0 { &**a >> (shift as usize) } else { &**a << ((-shift) as usize) }
+            }
+            _ => return Err(JsError::Thrown(Value::error("TypeError", "BigInts have no unsigned right shift, use >> instead"))),
+        };
+        return Ok(Value::BigInt(Rc::new(res)));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
+    }
+    let (a, b) = (left.number()?, right.number()?);
+    Ok(Value::Number(match op {
+        0 => bit_and(a, b),
+        1 => bit_or(a, b),
+        2 => bit_xor(a, b),
+        3 => shl(a, b),
+        4 => shr(a, b),
+        _ => ushr(a, b),
+    }))
+}
+
+pub fn unary_neg(value: Value) -> JsResult<Value> {
+    let prim = to_primitive(value, Some("number"))?;
+    if let Value::BigInt(n) = prim {
+        return Ok(Value::BigInt(Rc::new(-&*n)));
+    }
+    Ok(Value::Number(-prim.number()?))
+}
+
+pub fn unary_bitnot(value: Value) -> JsResult<Value> {
+    let prim = to_primitive(value, Some("number"))?;
+    if let Value::BigInt(n) = prim {
+        return Ok(Value::BigInt(Rc::new(!&*n)));
+    }
+    Ok(Value::Number(f64::from(!(to_i32(prim.number()?)))))
+}
+
+pub fn array_function() -> Value {
+    ARRAY_CONSTRUCTOR.with(Clone::clone)
+}
+
+pub fn math_object() -> Value {
+    MATH_OBJECT.with(Clone::clone)
+}
+
+fn make_array_constructor() -> Value {
+    let mut constructor = Value::compiled_function(true, |_, _, args| {
+        array_new(args.to_vec())
+    }).with_builtin_signature("Array", 1);
+    if let Value::Function(function) = &mut constructor {
+        Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
+        let proto = array_prototype();
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
+            JsText::Static(PROTOTYPE_KEY),
+            proto.clone(),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("isArray".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                Ok(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))
+            }).with_builtin_signature("isArray", 1),
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("of".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                Ok(Value::array(args.to_vec()))
+            }).with_builtin_signature("of", 0),
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("from".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let items = argument(args, 0);
+                let mapfn = argument(args, 1);
+                let has_map = !matches!(mapfn, Value::Undefined);
+                if has_map && !matches!(mapfn, Value::Function(_)) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Array.from mapfn is not callable")));
+                }
+                let this_arg = argument(args, 2);
+                let mut result = Vec::new();
+                if matches!(get(&items, &Value::Symbol(SYM_ITERATOR))?, Value::Function(_)) {
+                    let mut iter = get_iterator(&items)?;
+                    while let Some(v) = iter.step()? {
+                        let mapped = if has_map {
+                            mapfn.clone().call_with_receiver(this_arg.clone(), &[v, Value::Number(result.len() as f64)])?
+                        } else {
+                            v
+                        };
+                        result.push(mapped);
+                    }
+                } else {
+                    let obj = object_receiver(items)?;
+                    let len = to_length(&get(&obj, &Value::static_text(LENGTH_KEY))?)?;
+                    for i in 0..len {
+                        let v = get(&obj, &Value::Number(i as f64))?;
+                        let mapped = if has_map {
+                            mapfn.clone().call_with_receiver(this_arg.clone(), &[v, Value::Number(i as f64)])?
+                        } else {
+                            v
+                        };
+                        result.push(mapped);
+                    }
+                }
+                Ok(Value::array(result))
+            }).with_builtin_signature("from", 1),
+        );
+        if let Value::Object(proto_obj) = &proto {
+            proto_obj.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), Value::Function(function.clone()));
+        }
+    }
+    constructor
+}
+
+fn make_math_object() -> Value {
+    let obj = Value::object();
+    if let Value::Object(storage) = &obj {
+        let mut storage = storage.borrow_mut();
+        storage.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG,
+            Value::text_vec("Math".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        for (name, val) in [
+            ("E", std::f64::consts::E),
+            ("LN10", std::f64::consts::LN_10),
+            ("LN2", std::f64::consts::LN_2),
+            ("LOG2E", std::f64::consts::LOG2_E),
+            ("LOG10E", std::f64::consts::LOG10_E),
+            ("PI", std::f64::consts::PI),
+            ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+            ("SQRT2", std::f64::consts::SQRT_2),
+        ] {
+            storage.define_data(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::Number(val),
+                PropertyAttributes { writable: false, enumerable: false, configurable: false },
+            );
+        }
+        let unary: [(&str, fn(f64) -> f64); 19] = [
+            ("abs", f64::abs),
+            ("acos", f64::acos),
+            ("acosh", f64::acosh),
+            ("asin", f64::asin),
+            ("asinh", f64::asinh),
+            ("atan", f64::atan),
+            ("atanh", f64::atanh),
+            ("cbrt", f64::cbrt),
+            ("ceil", f64::ceil),
+            ("cos", f64::cos),
+            ("cosh", f64::cosh),
+            ("exp", f64::exp),
+            ("expm1", f64::exp_m1),
+            ("floor", f64::floor),
+            ("fround", |x| f64::from(x as f32)),
+            ("log", f64::ln),
+            ("log1p", f64::ln_1p),
+            ("log2", f64::log2),
+            ("log10", f64::log10),
+        ];
+        for (name, f) in unary {
+            storage.insert_hidden(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |_, _, args| {
+                    Ok(Value::Number(f(to_number(&argument(args, 0))?)))
+                }).with_builtin_signature(name, 1),
+            );
+        }
+        let unary2: [(&str, fn(f64) -> f64); 8] = [
+            ("round", |x| if x.is_nan() || x.is_infinite() || x == 0.0 { x } else if x < 0.0 && x >= -0.5 { -0.0 } else { (x + 0.5).floor() }),
+            ("sign", |x| if x.is_nan() || x == 0.0 { x } else { x.signum() }),
+            ("sin", f64::sin),
+            ("sinh", f64::sinh),
+            ("sqrt", f64::sqrt),
+            ("tan", f64::tan),
+            ("tanh", f64::tanh),
+            ("trunc", f64::trunc),
+        ];
+        for (name, f) in unary2 {
+            storage.insert_hidden(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |_, _, args| {
+                    Ok(Value::Number(f(to_number(&argument(args, 0))?)))
+                }).with_builtin_signature(name, 1),
+            );
+        }
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("max".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let mut res = f64::NEG_INFINITY;
+                for arg in args {
+                    let n = to_number(arg)?;
+                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
+                    if n > res || (n == 0.0 && res == 0.0 && n.is_sign_positive()) { res = n; }
+                }
+                Ok(Value::Number(res))
+            }).with_builtin_signature("max", 2),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("min".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let mut res = f64::INFINITY;
+                for arg in args {
+                    let n = to_number(arg)?;
+                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
+                    if n < res || (n == 0.0 && res == 0.0 && n.is_sign_negative()) { res = n; }
+                }
+                Ok(Value::Number(res))
+            }).with_builtin_signature("min", 2),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("pow".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                Ok(Value::Number(to_number(&argument(args, 0))?.powf(to_number(&argument(args, 1))?)))
+            }).with_builtin_signature("pow", 2),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("atan2".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                Ok(Value::Number(to_number(&argument(args, 0))?.atan2(to_number(&argument(args, 1))?)))
+            }).with_builtin_signature("atan2", 2),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("imul".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let a = to_i32(to_number(&argument(args, 0))?);
+                let b = to_i32(to_number(&argument(args, 1))?);
+                Ok(Value::Number(f64::from(a.wrapping_mul(b))))
+            }).with_builtin_signature("imul", 2),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("clz32".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                Ok(Value::Number(f64::from(to_u32(to_number(&argument(args, 0))?).leading_zeros())))
+            }).with_builtin_signature("clz32", 1),
+        );
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("hypot".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, args| {
+                let mut sum = 0.0f64;
+                let mut inf = false;
+                let mut nan = false;
+                for arg in args {
+                    let n = to_number(arg)?;
+                    if n.is_infinite() { inf = true; }
+                    else if n.is_nan() { nan = true; }
+                    else { sum = sum.hypot(n); }
+                }
+                Ok(Value::Number(if inf { f64::INFINITY } else if nan { f64::NAN } else { sum }))
+            }).with_builtin_signature("hypot", 2),
+        );
+    }
+    obj
+}
+
+pub fn define_private_field(target: &Value, id: u64, value: Value) -> JsResult<()> {
+    if let Some(storage) = ordinary_storage(target) {
+        let mut storage = storage.borrow_mut();
+        let fields = storage.private_fields.get_or_insert_with(Default::default);
+        if fields.contains_key(&id) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private field twice on the same object")));
+        }
+        fields.insert(id, value);
+        return Ok(());
+    }
+    if let Value::Array(arr) = target {
+        let mut named = arr.0.named.borrow_mut();
+        let storage = named.get_or_insert_with(Default::default);
+        let fields = storage.private_fields.get_or_insert_with(Default::default);
+        if fields.contains_key(&id) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private field twice on the same object")));
+        }
+        fields.insert(id, value);
+        return Ok(());
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "Cannot set private field on non-object")))
+}
+
+pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
+    if let Some(storage) = ordinary_storage(target)
+        && let Some(val) = storage.borrow().private_fields.as_ref().and_then(|f| f.get(&id)).cloned()
+    {
+        return Ok(val);
+    }
+    if let Value::Array(arr) = target
+        && let Some(val) = arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).and_then(|f| f.get(&id)).cloned()
+    {
+        return Ok(val);
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "Cannot read private member from an object whose class did not declare it")))
+}
+
+pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Value> {
+    if let Some(storage) = ordinary_storage(target)
+        && let Some(slot) = storage.borrow_mut().private_fields.as_mut().and_then(|f| f.get_mut(&id))
+    {
+        *slot = value.clone();
+        return Ok(value);
+    }
+    if let Value::Array(arr) = target
+        && let Some(slot) = arr.0.named.borrow_mut().as_mut().and_then(|n| n.private_fields.as_mut()).and_then(|f| f.get_mut(&id))
+    {
+        *slot = value.clone();
+        return Ok(value);
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "Cannot write private member to an object whose class did not declare it")))
+}
+
+pub fn has_private_field(target: &Value, id: u64) -> bool {
+    if let Some(storage) = ordinary_storage(target) {
+        return storage.borrow().private_fields.as_ref().is_some_and(|f| f.contains_key(&id));
+    }
+    if let Value::Array(arr) = target {
+        return arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).is_some_and(|f| f.contains_key(&id));
+    }
+    false
+}
+
+pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
+    if matches!(super_ctor, Value::Null) {
+        return Ok(Value::Null);
+    }
+    if !matches!(super_ctor, Value::Function(f) if f.constructable) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Class extends value is not a constructor or null")));
+    }
+    let proto_parent = get(super_ctor, &Value::static_text(PROTOTYPE_KEY))?;
+    if !proto_parent.is_object() && !matches!(proto_parent, Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Class extends value has non-object prototype")));
+    }
+    Ok(proto_parent)
+}
+
+pub fn class_constructor(
+    parent: Option<Value>,
+    proto: Value,
+    body: impl Fn(Value, Value, &[Value]) -> JsResult<Value> + 'static,
+) -> Value {
+    let ctor = Value::Function(Rc::new(Callable {
+        body: Box::new(body),
+        properties: RefCell::default(),
+        constructable: true,
+        parent,
+        fixed_prototype: true,
+    }));
+    if let Value::Function(f) = &ctor {
+        f.properties.borrow_mut().define_data(
+            JsText::Static(PROTOTYPE_KEY),
+            proto.clone(),
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+    }
+    if let Value::Object(p) = &proto {
+        p.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), ctor.clone());
+    }
+    ctor
+}
+
+pub fn super_get(home_object: &Value, key: &Value, receiver: &Value) -> JsResult<Value> {
+    let proto = get_prototype_of(home_object.clone())?;
+    get_with_receiver(&proto, key, receiver)
+}
+
+pub fn super_set(home_object: &Value, key: &Value, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
+    let proto = get_prototype_of(home_object.clone())?;
+    set_property_with_receiver(&proto, key, value, receiver, strict)
+}
+
+pub fn define_class_method(target: &Value, key: OwnedPropKey, method: Value, accessor: Option<bool>) -> JsResult<()> {
+    let update = match accessor {
+        Some(true) => PropertyUpdate {
+            value: None, writable: None, enumerable: Some(false), configurable: Some(true),
+            getter: Some(method), setter: None,
+        },
+        Some(false) => PropertyUpdate {
+            value: None, writable: None, enumerable: Some(false), configurable: Some(true),
+            getter: None, setter: Some(method),
+        },
+        None => PropertyUpdate {
+            value: Some(method), writable: Some(true), enumerable: Some(false), configurable: Some(true),
+            getter: None, setter: None,
+        },
+    };
+    apply_property_update(target, key, update)
+}
+
+pub fn define_class_field(target: &Value, key: OwnedPropKey, value: Value) -> JsResult<()> {
+    apply_property_update(target, key, PropertyUpdate {
+        value: Some(value),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        getter: None,
+        setter: None,
+    })
 }

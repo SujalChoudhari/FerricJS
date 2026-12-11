@@ -38,11 +38,16 @@ enum Command {
     /// Generate a Cargo project from a JavaScript entry.
     EmitRust {
         input: PathBuf,
+        /// Require direct JavaScript-to-Rust compilation (the default).
+        #[arg(long, hide = true, conflicts_with = "embedded")]
+        aot_only: bool,
+        #[arg(long, hide = true, conflicts_with = "embedded")]
+        test_script: Vec<PathBuf>,
         /// Opt into packaging JavaScript with Boa.
         #[arg(long)]
         embedded: bool,
         /// Force bundling FerricVM alongside direct Rust compilation.
-        #[arg(long, conflicts_with = "embedded")]
+        #[arg(long, conflicts_with = "embedded", conflicts_with = "aot_only")]
         vm: bool,
         /// Disable inference-based native specialization.
         #[arg(long, conflicts_with = "embedded")]
@@ -143,11 +148,13 @@ fn run(command: Command) -> Result<()> {
         Command::EmitRust {
             input,
             output,
+            aot_only,
+            test_script,
             embedded,
             vm,
             no_type_specialization,
         } => {
-            let program = read_program(&input, embedded, false, vm, !no_type_specialization, &[])?;
+            let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             write_project(&project, &program)?;
@@ -416,6 +423,10 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
         fs::write(
             src.join("modules.rs"),
             include_str!("../templates/aot/modules.rs"),
+        )?;
+        fs::write(
+            src.join("typed_array.rs"),
+            include_str!("../templates/aot/typed_array.rs"),
         )?;
         if program.uses_ferric_vm {
             fs::write(
