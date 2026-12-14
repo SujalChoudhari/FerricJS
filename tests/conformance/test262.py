@@ -379,7 +379,7 @@ def prepare_runtime_cache(snapshot_dir, env):
         "pub mod runtime;\n",
         encoding="utf-8",
     )
-    for name in ("runtime.rs", "promise.rs", "modules.rs", "typed_array.rs", "gc.rs", "collections.rs", "regexp.rs", "date.rs", "generator.rs", "extras.rs"):
+    for name in ("runtime.rs", "promise.rs", "modules.rs", "typed_array.rs", "gc.rs", "collections.rs", "regexp.rs", "date.rs", "generator.rs", "extras.rs", "temporal.rs"):
         (src_dir / name).write_text((templates / name).read_text(encoding="utf-8"), encoding="utf-8")
     build_env = dict(env)
     build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")

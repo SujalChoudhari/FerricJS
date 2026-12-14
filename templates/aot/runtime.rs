@@ -29,6 +29,8 @@ pub mod date;
 pub mod generator;
 #[path = "extras.rs"]
 pub mod extras;
+#[path = "temporal.rs"]
+pub mod temporal;
 
 pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
 pub type TypedArrayHandle = Rc<typed_array::TypedArrayData>;
@@ -1123,6 +1125,7 @@ pub enum Value {
     FinalizationRegistry(Rc<collections::FinalizationRegistryData>),
     RegExp(Rc<regexp::RegExpData>),
     Date(Rc<date::DateData>),
+    Temporal(Rc<temporal::TemporalData>),
 }
 
 pub struct ProxyData {
@@ -1283,7 +1286,7 @@ impl Value {
             Self::Error(_) | Self::Namespace(_) | Self::Promise(_) |
             Self::ArrayBuffer(_) | Self::TypedArray(_) | Self::DataView(_) | Self::Proxy(_) |
             Self::Map(_) | Self::Set(_) | Self::WeakMap(_) | Self::WeakSet(_) |
-            Self::WeakRef(_) | Self::FinalizationRegistry(_) | Self::RegExp(_) | Self::Date(_))
+            Self::WeakRef(_) | Self::FinalizationRegistry(_) | Self::RegExp(_) | Self::Date(_) | Self::Temporal(_))
     }
 
     pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
@@ -1450,6 +1453,7 @@ impl Value {
             (Self::FinalizationRegistry(a), Self::FinalizationRegistry(b)) => Rc::ptr_eq(a, b),
             (Self::RegExp(a), Self::RegExp(b)) => Rc::ptr_eq(a, b),
             (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),
+            (Self::Temporal(a), Self::Temporal(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -2832,6 +2836,7 @@ fn object_to_string(value: &Value) -> Value {
         Value::FinalizationRegistry(_) => "FinalizationRegistry",
         Value::RegExp(_) => "RegExp",
         Value::Date(_) => "Date",
+        Value::Temporal(_) => "Object",
         Value::Namespace(_) => "Module",
         Value::Object(object) => match &object.borrow().boxed_primitive {
             Some(Value::Bool(_)) => "Boolean",
@@ -3072,6 +3077,7 @@ fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
         Value::DataView(dv) => Some(&dv.properties),
         Value::RegExp(re) => Some(&re.properties),
         Value::Date(d) => Some(&d.properties),
+        Value::Temporal(t) => Some(&t.properties),
         Value::Promise(p) => Some(&p.0.properties),
         Value::Map(m) => None, // handled via RefCell borrow below when needed
         _ => None,
@@ -3282,6 +3288,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         Value::FinalizationRegistry(fr) => Ok(fr.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::RegExp(re) => Ok(re.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Date(d) => Ok(d.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::Temporal(t) => Ok(t.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Namespace(_) => Ok(Value::Null),
         Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Text(_) | Value::Symbol(_) => Ok(primitive_prototype(&value).unwrap()),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot get prototype of null or undefined"))),

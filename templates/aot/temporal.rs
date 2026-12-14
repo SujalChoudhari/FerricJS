@@ -1,0 +1,828 @@
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use temporal_rs::{
+    Calendar, Duration, Instant, PlainDate, PlainDateTime, PlainMonthDay, PlainTime,
+    PlainYearMonth, TemporalError, TimeZone, ZonedDateTime,
+    fields::{CalendarFields, DateTimeFields},
+    options::{
+        Disambiguation, DisplayCalendar, DisplayOffset, DisplayTimeZone,
+        OffsetDisambiguation, Overflow, ToStringRoundingOptions,
+    },
+    partial::{PartialDate, PartialDateTime, PartialDuration, PartialTime},
+    provider::{
+        CandidateEpochNanoseconds, TransitionDirection, UtcOffsetSeconds,
+    },
+};
+use timezone_provider::{
+    CompiledNormalizer, TimeZoneProviderError,
+    epoch_nanoseconds::EpochNanoseconds,
+    provider::{IsoDateTime, NormalizerAndResolver, ResolvedId, TimeZoneResolver},
+};
+
+use super::{
+    JsError, JsResult, JsText, ObjectHandle, ObjectStorage, PropertyAttributes,
+    SYM_TO_STRING_TAG, Value, argument, get, object_prototype, to_number, to_string,
+};
+
+fn js_text(s: &str) -> JsText {
+    JsText::Owned(Rc::new(s.encode_utf16().collect()))
+}
+
+fn map_temporal_err(err: TemporalError) -> JsError {
+    let msg = err.into_message().to_string();
+    JsError::Thrown(Value::error("RangeError", msg))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct UtcOnlyResolver;
+
+impl TimeZoneResolver for UtcOnlyResolver {
+    fn get_id(&self, normalized_identifier: &[u8]) -> Result<ResolvedId, TimeZoneProviderError> {
+        let s = std::str::from_utf8(normalized_identifier).unwrap_or("");
+        if matches!(s.to_ascii_lowercase().as_str(), "utc" | "etc/utc" | "etc/gmt" | "gmt" | "z") {
+            return Ok(ResolvedId(0));
+        }
+        Err(TimeZoneProviderError::Range("Unknown time zone"))
+    }
+
+    fn candidate_nanoseconds_for_local_epoch_nanoseconds(
+        &self,
+        _identifier: ResolvedId,
+        local_datetime: IsoDateTime,
+    ) -> Result<CandidateEpochNanoseconds, TimeZoneProviderError> {
+        Ok(CandidateEpochNanoseconds::One(
+            temporal_rs::provider::EpochNanosecondsAndOffset {
+                ns: local_datetime.as_nanoseconds(),
+                offset: UtcOffsetSeconds(0),
+            },
+        ))
+    }
+
+    fn transition_nanoseconds_for_utc_epoch_nanoseconds(
+        &self,
+        _identifier: ResolvedId,
+        _epoch_nanoseconds: i128,
+    ) -> Result<UtcOffsetSeconds, TimeZoneProviderError> {
+        Ok(UtcOffsetSeconds(0))
+    }
+
+    fn get_time_zone_transition(
+        &self,
+        _identifier: ResolvedId,
+        _epoch_nanoseconds: i128,
+        _direction: TransitionDirection,
+    ) -> Result<Option<EpochNanoseconds>, TimeZoneProviderError> {
+        Ok(None)
+    }
+}
+
+fn tz_provider() -> NormalizerAndResolver<CompiledNormalizer, UtcOnlyResolver> {
+    NormalizerAndResolver::new(UtcOnlyResolver)
+}
+
+#[derive(Clone)]
+pub enum TemporalKind {
+    Instant(Instant),
+    PlainDate(PlainDate),
+    PlainTime(PlainTime),
+    PlainDateTime(PlainDateTime),
+    ZonedDateTime(ZonedDateTime),
+    PlainYearMonth(PlainYearMonth),
+    PlainMonthDay(PlainMonthDay),
+    Duration(Duration),
+}
+
+pub struct TemporalData {
+    pub kind: TemporalKind,
+    pub properties: RefCell<ObjectStorage>,
+}
+
+thread_local! {
+    static TEMPORAL_OBJ: Value = make_temporal_object();
+    static INSTANT_INTRINSICS: (ObjectHandle, Value) = make_instant_intrinsics();
+    static PLAIN_DATE_INTRINSICS: (ObjectHandle, Value) = make_plain_date_intrinsics();
+    static PLAIN_TIME_INTRINSICS: (ObjectHandle, Value) = make_plain_time_intrinsics();
+    static PLAIN_DT_INTRINSICS: (ObjectHandle, Value) = make_plain_dt_intrinsics();
+    static ZDT_INTRINSICS: (ObjectHandle, Value) = make_zdt_intrinsics();
+    static PLAIN_YM_INTRINSICS: (ObjectHandle, Value) = make_plain_ym_intrinsics();
+    static PLAIN_MD_INTRINSICS: (ObjectHandle, Value) = make_plain_md_intrinsics();
+    static DURATION_INTRINSICS: (ObjectHandle, Value) = make_duration_intrinsics();
+}
+
+pub fn temporal_object() -> Value { TEMPORAL_OBJ.with(Clone::clone) }
+
+fn wrap_temporal(kind: TemporalKind, proto: Value) -> Value {
+    Value::Temporal(Rc::new(TemporalData {
+        kind,
+        properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
+    }))
+}
+
+fn install_getter(proto: &mut ObjectStorage, name: &str, f: impl Fn(Value) -> JsResult<Value> + 'static) {
+    let getter = Value::compiled_function(false, move |r, _, _| f(r))
+        .with_builtin_signature(&format!("get {name}"), 0);
+    proto.define_accessor(
+        js_text(name),
+        super::Accessor { getter, setter: Value::Undefined },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+}
+
+fn str_arg(v: &Value) -> JsResult<String> {
+    let u16s = to_string(v.clone())?.primitive_text()?;
+    Ok(String::from_utf16_lossy(&u16s))
+}
+
+fn i128_from_val(v: &Value) -> JsResult<i128> {
+    match v {
+        Value::BigInt(b) => b.to_string().parse::<i128>().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt out of i128 range"))),
+        _ => {
+            let n = to_number(v)?;
+            if !n.is_finite() { return Err(JsError::Thrown(Value::error("RangeError", "Number must be finite"))); }
+            Ok(n.trunc() as i128)
+        }
+    }
+}
+
+fn i64_from_val(v: &Value) -> JsResult<i64> {
+    let n = to_number(v)?;
+    if !n.is_finite() { return Err(JsError::Thrown(Value::error("RangeError", "Number must be finite"))); }
+    Ok(n.trunc() as i64)
+}
+
+fn f64_opt_prop(obj: &Value, key: &str) -> JsResult<Option<f64>> {
+    let v = get(obj, &Value::text_vec(key.encode_utf16().collect()))?;
+    if matches!(v, Value::Undefined) { Ok(None) } else { Ok(Some(to_number(&v)?)) }
+}
+
+fn i64_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i64>> {
+    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i64))
+}
+
+fn i128_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i128>> {
+    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i128))
+}
+
+fn i32_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i32>> {
+    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i32))
+}
+
+fn u8_opt_prop(obj: &Value, key: &str) -> JsResult<Option<u8>> {
+    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as u8))
+}
+
+fn u16_opt_prop(obj: &Value, key: &str) -> JsResult<Option<u16>> {
+    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as u16))
+}
+
+fn parse_calendar(v: &Value) -> JsResult<Calendar> {
+    if matches!(v, Value::Undefined) { return Ok(Calendar::ISO); }
+    let s = str_arg(v)?;
+    Calendar::try_from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn parse_tz(v: &Value) -> JsResult<TimeZone> {
+    let s = str_arg(v)?;
+    TimeZone::try_from_str_with_provider(&s, &tz_provider()).map_err(map_temporal_err)
+}
+
+fn now_ns() -> i128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
+}
+
+fn make_now_object() -> Value {
+    let obj = Value::object();
+    if let Value::Object(s) = &obj {
+        let mut s = s.borrow_mut();
+        s.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG,
+            Value::text_vec("Temporal.Now".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        s.insert_hidden(js_text("timeZoneId"), Value::compiled_function(false, |_, _, _| {
+            Ok(Value::text_vec("UTC".encode_utf16().collect()))
+        }).with_builtin_signature("timeZoneId", 0));
+        s.insert_hidden(js_text("instant"), Value::compiled_function(false, |_, _, _| {
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("instant", 0));
+        s.insert_hidden(js_text("plainDateTimeISO"), Value::compiled_function(false, |_, _, _| {
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let p = tz_provider();
+            let pdt = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_date_time();
+            Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("plainDateTimeISO", 0));
+        s.insert_hidden(js_text("plainDateISO"), Value::compiled_function(false, |_, _, _| {
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let p = tz_provider();
+            let pd = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_date();
+            Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("plainDateISO", 0));
+        s.insert_hidden(js_text("plainTimeISO"), Value::compiled_function(false, |_, _, _| {
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let p = tz_provider();
+            let pt = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_time();
+            Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("plainTimeISO", 0));
+        s.insert_hidden(js_text("zonedDateTimeISO"), Value::compiled_function(false, |_, _, args| {
+            let p = tz_provider();
+            let tz = if args.is_empty() || matches!(args[0], Value::Undefined) { TimeZone::utc_with_provider(&p) } else { parse_tz(&args[0])? };
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let zdt = inst.to_zoned_date_time_iso_with_provider(tz, &p).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("zonedDateTimeISO", 0));
+    }
+    obj
+}
+
+fn make_instant_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.Instant".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_inst = |r: Value| -> JsResult<Instant> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Instant"))); };
+        let TemporalKind::Instant(i) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Instant"))); };
+        Ok(*i)
+    };
+    install_getter(&mut proto, "epochMilliseconds", move |r| Ok(Value::Number(get_inst(r)?.epoch_milliseconds() as f64)));
+    install_getter(&mut proto, "epochNanoseconds", move |r| {
+        let ns = get_inst(r)?.epoch_nanoseconds().as_i128();
+        Ok(Value::BigInt(Rc::new(ns.to_string().parse().unwrap())))
+    });
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_inst(r)?.to_ixdtf_string_with_provider(None, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_inst(r)?.to_ixdtf_string_with_provider(None, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toJSON", 0));
+    proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let b = to_instant(&argument(args, 0))?;
+        Ok(Value::Bool(a == b))
+    }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let d = to_duration(&argument(args, 0))?;
+        let next = a.add(&d).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Instant(next), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let d = to_duration(&argument(args, 0))?;
+        let next = a.subtract(&d).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Instant(next), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.Instant cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Temporal.Instant requires 'new'")));
+        }
+        let ns = i128_from_val(&argument(args, 0))?;
+        let inst = Instant::try_new(ns).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("Instant", 1);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let inst = to_instant(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("fromEpochMilliseconds"), Value::compiled_function(false, |_, _, args| {
+            let ms = i64_from_val(&argument(args, 0))?;
+            let inst = Instant::from_epoch_milliseconds(ms).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("fromEpochMilliseconds", 1));
+        props.insert_hidden(js_text("fromEpochNanoseconds"), Value::compiled_function(false, |_, _, args| {
+            let ns = i128_from_val(&argument(args, 0))?;
+            let inst = Instant::try_new(ns).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("fromEpochNanoseconds", 1));
+        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
+            let a = to_instant(&argument(args, 0))?;
+            let b = to_instant(&argument(args, 1))?;
+            Ok(Value::Number(match a.cmp(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+        }).with_builtin_signature("compare", 2));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn to_instant(v: &Value) -> JsResult<Instant> {
+    if let Value::Temporal(t) = v && let TemporalKind::Instant(i) = &t.kind { return Ok(*i); }
+    let s = str_arg(v)?;
+    Instant::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn to_duration(v: &Value) -> JsResult<Duration> {
+    if let Value::Temporal(t) = v && let TemporalKind::Duration(d) = &t.kind { return Ok(*d); }
+    if v.is_object() {
+        let p = PartialDuration {
+            years: i64_opt_prop(v, "years")?,
+            months: i64_opt_prop(v, "months")?,
+            weeks: i64_opt_prop(v, "weeks")?,
+            days: i64_opt_prop(v, "days")?,
+            hours: i64_opt_prop(v, "hours")?,
+            minutes: i64_opt_prop(v, "minutes")?,
+            seconds: i64_opt_prop(v, "seconds")?,
+            milliseconds: i64_opt_prop(v, "milliseconds")?,
+            microseconds: i128_opt_prop(v, "microseconds")?,
+            nanoseconds: i128_opt_prop(v, "nanoseconds")?,
+        };
+        return Duration::from_partial_duration(p).map_err(map_temporal_err);
+    }
+    let s = str_arg(v)?;
+    Duration::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn to_plain_date(v: &Value) -> JsResult<PlainDate> {
+    if let Value::Temporal(t) = v && let TemporalKind::PlainDate(d) = &t.kind { return Ok(d.clone()); }
+    if v.is_object() {
+        let p = PartialDate {
+            calendar_fields: CalendarFields {
+                year: i32_opt_prop(v, "year")?,
+                month: u8_opt_prop(v, "month")?,
+                month_code: None,
+                day: u8_opt_prop(v, "day")?,
+                era: None,
+                era_year: None,
+            },
+            calendar: Calendar::ISO,
+        };
+        return PlainDate::from_partial(p, None).map_err(map_temporal_err);
+    }
+    let s = str_arg(v)?;
+    PlainDate::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn to_plain_time(v: &Value) -> JsResult<PlainTime> {
+    if let Value::Temporal(t) = v && let TemporalKind::PlainTime(pt) = &t.kind { return Ok(*pt); }
+    if v.is_object() {
+        let p = PartialTime {
+            hour: u8_opt_prop(v, "hour")?,
+            minute: u8_opt_prop(v, "minute")?,
+            second: u8_opt_prop(v, "second")?,
+            millisecond: u16_opt_prop(v, "millisecond")?,
+            microsecond: u16_opt_prop(v, "microsecond")?,
+            nanosecond: u16_opt_prop(v, "nanosecond")?,
+        };
+        return PlainTime::from_partial(p, None).map_err(map_temporal_err);
+    }
+    let s = str_arg(v)?;
+    PlainTime::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn to_plain_dt(v: &Value) -> JsResult<PlainDateTime> {
+    if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.clone()); }
+    if v.is_object() {
+        let p = PartialDateTime {
+            fields: DateTimeFields {
+                calendar_fields: CalendarFields {
+                    year: i32_opt_prop(v, "year")?,
+                    month: u8_opt_prop(v, "month")?,
+                    month_code: None,
+                    day: u8_opt_prop(v, "day")?,
+                    era: None,
+                    era_year: None,
+                },
+                time: PartialTime {
+                    hour: u8_opt_prop(v, "hour")?,
+                    minute: u8_opt_prop(v, "minute")?,
+                    second: u8_opt_prop(v, "second")?,
+                    millisecond: u16_opt_prop(v, "millisecond")?,
+                    microsecond: u16_opt_prop(v, "microsecond")?,
+                    nanosecond: u16_opt_prop(v, "nanosecond")?,
+                },
+            },
+            calendar: Calendar::ISO,
+        };
+        return PlainDateTime::from_partial(p, None).map_err(map_temporal_err);
+    }
+    let s = str_arg(v)?;
+    PlainDateTime::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.PlainDate".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_pd = |r: Value| -> JsResult<PlainDate> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainDate"))); };
+        let TemporalKind::PlainDate(d) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainDate"))); };
+        Ok(d.clone())
+    };
+    install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_pd(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_pd(r)?.year() as f64)));
+    install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_pd(r)?.month() as f64)));
+    install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_pd(r)?.month_code().as_str().encode_utf16().collect())));
+    install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_pd(r)?.day() as f64)));
+    install_getter(&mut proto, "dayOfWeek", move |r| Ok(Value::Number(get_pd(r)?.day_of_week() as f64)));
+    install_getter(&mut proto, "dayOfYear", move |r| Ok(Value::Number(get_pd(r)?.day_of_year() as f64)));
+    install_getter(&mut proto, "daysInMonth", move |r| Ok(Value::Number(get_pd(r)?.days_in_month() as f64)));
+    install_getter(&mut proto, "daysInYear", move |r| Ok(Value::Number(get_pd(r)?.days_in_year() as f64)));
+    install_getter(&mut proto, "monthsInYear", move |r| Ok(Value::Number(get_pd(r)?.months_in_year() as f64)));
+    install_getter(&mut proto, "inLeapYear", move |r| Ok(Value::Bool(get_pd(r)?.in_leap_year())));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pd(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pd(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toJSON", 0));
+    proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
+        Ok(Value::Bool(get_pd(r)? == to_plain_date(&argument(args, 0))?))
+    }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let d = to_duration(&argument(args, 0))?;
+        let next = get_pd(r)?.add(&d, None).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let d = to_duration(&argument(args, 0))?;
+        let next = get_pd(r)?.subtract(&d, None).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDate cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDate requires 'new'"))); }
+        let y = i64_from_val(&argument(args, 0))? as i32;
+        let m = i64_from_val(&argument(args, 1))? as u8;
+        let d = i64_from_val(&argument(args, 2))? as u8;
+        let cal = parse_calendar(&argument(args, 3))?;
+        let pd = PlainDate::new_with_overflow(y, m, d, cal, Overflow::Reject).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("PlainDate", 3);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let pd = to_plain_date(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
+            let a = to_plain_date(&argument(args, 0))?;
+            let b = to_plain_date(&argument(args, 1))?;
+            Ok(Value::Number(match a.compare_iso(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+        }).with_builtin_signature("compare", 2));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.PlainTime".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_pt = |r: Value| -> JsResult<PlainTime> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainTime"))); };
+        let TemporalKind::PlainTime(pt) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainTime"))); };
+        Ok(*pt)
+    };
+    install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_pt(r)?.hour() as f64)));
+    install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_pt(r)?.minute() as f64)));
+    install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_pt(r)?.second() as f64)));
+    install_getter(&mut proto, "millisecond", move |r| Ok(Value::Number(get_pt(r)?.millisecond() as f64)));
+    install_getter(&mut proto, "microsecond", move |r| Ok(Value::Number(get_pt(r)?.microsecond() as f64)));
+    install_getter(&mut proto, "nanosecond", move |r| Ok(Value::Number(get_pt(r)?.nanosecond() as f64)));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pt(r)?.to_ixdtf_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pt(r)?.to_ixdtf_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toJSON", 0));
+    proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
+        Ok(Value::Bool(get_pt(r)? == to_plain_time(&argument(args, 0))?))
+    }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainTime cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainTime requires 'new'"))); }
+        let h = if args.is_empty() { 0 } else { i64_from_val(&args[0])? as u8 };
+        let m = if args.len() < 2 { 0 } else { i64_from_val(&args[1])? as u8 };
+        let s = if args.len() < 3 { 0 } else { i64_from_val(&args[2])? as u8 };
+        let ms = if args.len() < 4 { 0 } else { i64_from_val(&args[3])? as u16 };
+        let us = if args.len() < 5 { 0 } else { i64_from_val(&args[4])? as u16 };
+        let ns = if args.len() < 6 { 0 } else { i64_from_val(&args[5])? as u16 };
+        let pt = PlainTime::new_with_overflow(h, m, s, ms, us, ns, Overflow::Reject).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("PlainTime", 0);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let pt = to_plain_time(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
+            let a = to_plain_time(&argument(args, 0))?;
+            let b = to_plain_time(&argument(args, 1))?;
+            Ok(Value::Number(match a.cmp(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+        }).with_builtin_signature("compare", 2));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.PlainDateTime".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_pdt = |r: Value| -> JsResult<PlainDateTime> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainDateTime"))); };
+        let TemporalKind::PlainDateTime(d) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainDateTime"))); };
+        Ok(d.clone())
+    };
+    install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_pdt(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_pdt(r)?.year() as f64)));
+    install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_pdt(r)?.month() as f64)));
+    install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_pdt(r)?.day() as f64)));
+    install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_pdt(r)?.hour() as f64)));
+    install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_pdt(r)?.minute() as f64)));
+    install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_pdt(r)?.second() as f64)));
+    install_getter(&mut proto, "millisecond", move |r| Ok(Value::Number(get_pdt(r)?.millisecond() as f64)));
+    install_getter(&mut proto, "microsecond", move |r| Ok(Value::Number(get_pdt(r)?.microsecond() as f64)));
+    install_getter(&mut proto, "nanosecond", move |r| Ok(Value::Number(get_pdt(r)?.nanosecond() as f64)));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pdt(r)?.to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
+        Ok(Value::Bool(get_pdt(r)? == to_plain_dt(&argument(args, 0))?))
+    }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDateTime cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDateTime requires 'new'"))); }
+        let y = i64_from_val(&argument(args, 0))? as i32;
+        let m = i64_from_val(&argument(args, 1))? as u8;
+        let d = i64_from_val(&argument(args, 2))? as u8;
+        let h = if args.len() < 4 { 0 } else { i64_from_val(&args[3])? as u8 };
+        let min = if args.len() < 5 { 0 } else { i64_from_val(&args[4])? as u8 };
+        let s = if args.len() < 6 { 0 } else { i64_from_val(&args[5])? as u8 };
+        let ms = if args.len() < 7 { 0 } else { i64_from_val(&args[6])? as u16 };
+        let us = if args.len() < 8 { 0 } else { i64_from_val(&args[7])? as u16 };
+        let ns = if args.len() < 9 { 0 } else { i64_from_val(&args[8])? as u16 };
+        let cal = if args.len() < 10 { Calendar::ISO } else { parse_calendar(&args[9])? };
+        let pdt = PlainDateTime::new_with_overflow(y, m, d, h, min, s, ms, us, ns, cal, Overflow::Reject).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("PlainDateTime", 3);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let pdt = to_plain_dt(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
+            let a = to_plain_dt(&argument(args, 0))?;
+            let b = to_plain_dt(&argument(args, 1))?;
+            Ok(Value::Number(match a.compare_iso(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+        }).with_builtin_signature("compare", 2));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.ZonedDateTime".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_zdt = |r: Value| -> JsResult<ZonedDateTime> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.ZonedDateTime"))); };
+        let TemporalKind::ZonedDateTime(z) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.ZonedDateTime"))); };
+        Ok(z.clone())
+    };
+    install_getter(&mut proto, "epochMilliseconds", move |r| Ok(Value::Number(get_zdt(r)?.epoch_milliseconds() as f64)));
+    install_getter(&mut proto, "epochNanoseconds", move |r| {
+        let ns = get_zdt(r)?.epoch_nanoseconds().as_i128();
+        Ok(Value::BigInt(Rc::new(ns.to_string().parse().unwrap())))
+    });
+    install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_zdt(r)?.year() as f64)));
+    install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_zdt(r)?.month() as f64)));
+    install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_zdt(r)?.day() as f64)));
+    install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_zdt(r)?.hour() as f64)));
+    install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_zdt(r)?.minute() as f64)));
+    install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_zdt(r)?.second() as f64)));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_zdt(r)?.to_ixdtf_string_with_provider(DisplayOffset::Auto, DisplayTimeZone::Auto, DisplayCalendar::Auto, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.ZonedDateTime cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.ZonedDateTime requires 'new'"))); }
+        let ns = i128_from_val(&argument(args, 0))?;
+        let tz = parse_tz(&argument(args, 1))?;
+        let cal = parse_calendar(&argument(args, 2))?;
+        let zdt = ZonedDateTime::try_new_with_provider(ns, tz, cal, &tz_provider()).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("ZonedDateTime", 2);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let s = str_arg(&argument(args, 0))?;
+            let zdt = ZonedDateTime::from_utf8_with_provider(s.as_bytes(), Disambiguation::Compatible, OffsetDisambiguation::Reject, &tz_provider()).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.PlainYearMonth".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_ym = |r: Value| -> JsResult<PlainYearMonth> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainYearMonth"))); };
+        let TemporalKind::PlainYearMonth(ym) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainYearMonth"))); };
+        Ok(ym.clone())
+    };
+    install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_ym(r)?.year() as f64)));
+    install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_ym(r)?.month() as f64)));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_ym(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainYearMonth cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainYearMonth requires 'new'"))); }
+        let y = i64_from_val(&argument(args, 0))? as i32;
+        let m = i64_from_val(&argument(args, 1))? as u8;
+        let cal = parse_calendar(&argument(args, 2))?;
+        let ym = PlainYearMonth::new_with_overflow(y, m, None, cal, Overflow::Reject).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("PlainYearMonth", 2);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let s = str_arg(&argument(args, 0))?;
+            let ym = PlainYearMonth::from_utf8(s.as_bytes()).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_plain_md_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.PlainMonthDay".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_md = |r: Value| -> JsResult<PlainMonthDay> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainMonthDay"))); };
+        let TemporalKind::PlainMonthDay(md) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.PlainMonthDay"))); };
+        Ok(md.clone())
+    };
+    install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_md(r)?.month_code().as_str().encode_utf16().collect())));
+    install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_md(r)?.day() as f64)));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_md(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainMonthDay cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainMonthDay requires 'new'"))); }
+        let m = i64_from_val(&argument(args, 0))? as u8;
+        let d = i64_from_val(&argument(args, 1))? as u8;
+        let cal = parse_calendar(&argument(args, 2))?;
+        let md = PlainMonthDay::new_with_overflow(m, d, cal, Overflow::Reject, None).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("PlainMonthDay", 2);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let s = str_arg(&argument(args, 0))?;
+            let md = PlainMonthDay::from_utf8(s.as_bytes()).map_err(map_temporal_err)?;
+            Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_duration_intrinsics() -> (ObjectHandle, Value) {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG, Value::text_vec("Temporal.Duration".encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    let get_dur = |r: Value| -> JsResult<Duration> {
+        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration"))); };
+        let TemporalKind::Duration(d) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration"))); };
+        Ok(*d)
+    };
+    install_getter(&mut proto, "years", move |r| Ok(Value::Number(get_dur(r)?.years() as f64)));
+    install_getter(&mut proto, "months", move |r| Ok(Value::Number(get_dur(r)?.months() as f64)));
+    install_getter(&mut proto, "weeks", move |r| Ok(Value::Number(get_dur(r)?.weeks() as f64)));
+    install_getter(&mut proto, "days", move |r| Ok(Value::Number(get_dur(r)?.days() as f64)));
+    install_getter(&mut proto, "hours", move |r| Ok(Value::Number(get_dur(r)?.hours() as f64)));
+    install_getter(&mut proto, "minutes", move |r| Ok(Value::Number(get_dur(r)?.minutes() as f64)));
+    install_getter(&mut proto, "seconds", move |r| Ok(Value::Number(get_dur(r)?.seconds() as f64)));
+    install_getter(&mut proto, "milliseconds", move |r| Ok(Value::Number(get_dur(r)?.milliseconds() as f64)));
+    install_getter(&mut proto, "microseconds", move |r| Ok(Value::Number(get_dur(r)?.microseconds() as f64)));
+    install_getter(&mut proto, "nanoseconds", move |r| Ok(Value::Number(get_dur(r)?.nanoseconds() as f64)));
+    install_getter(&mut proto, "sign", move |r| Ok(Value::Number(get_dur(r)?.sign() as i8 as f64)));
+    install_getter(&mut proto, "blank", move |r| Ok(Value::Bool(get_dur(r)?.is_zero())));
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_dur(r)?.as_temporal_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
+        Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration cannot be converted to a primitive value")))
+    }).with_builtin_signature("valueOf", 0));
+
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration requires 'new'"))); }
+        let arg = |i: usize| -> JsResult<i64> {
+            if i >= args.len() || matches!(args[i], Value::Undefined) { Ok(0) } else { i64_from_val(&args[i]) }
+        };
+        let dur = Duration::new(
+            arg(0)?, arg(1)?, arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)?, arg(7)?, arg(8)? as i128, arg(9)? as i128,
+        ).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Duration(dur), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("Duration", 0);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let dur = to_duration(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::Duration(dur), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+fn make_temporal_object() -> Value {
+    let obj = Value::object();
+    if let Value::Object(s) = &obj {
+        let mut s = s.borrow_mut();
+        s.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG, Value::text_vec("Temporal".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        s.insert_hidden(js_text("Now"), make_now_object());
+        s.insert_hidden(js_text("Instant"), INSTANT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainDate"), PLAIN_DATE_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainTime"), PLAIN_TIME_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainDateTime"), PLAIN_DT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("ZonedDateTime"), ZDT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainYearMonth"), PLAIN_YM_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainMonthDay"), PLAIN_MD_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("Duration"), DURATION_INTRINSICS.with(|(_, c)| c.clone()));
+    }
+    obj
+}

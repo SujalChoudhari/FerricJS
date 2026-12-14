@@ -46,6 +46,7 @@ dependencies = [
  "regress",
  "ryu-js",
  "temporal_rs",
+ "timezone_provider",
 ]
 
 [[package]]

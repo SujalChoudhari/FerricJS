@@ -3476,6 +3476,7 @@ impl<'a> Compiler<'a> {
                         Some("Date") => "runtime::date::date_function()".into(),
                         Some("Promise") => "runtime::promise::promise_function()".into(),
                         Some("Atomics") => "runtime::extras::atomics_object()".into(),
+                        Some("Temporal") => "runtime::temporal::temporal_object()".into(),
                         Some("Iterator") => "runtime::extras::iterator_function()".into(),
                         Some("DisposableStack") => "runtime::extras::disposable_stack_function()".into(),
                         Some("AsyncDisposableStack") => "runtime::extras::async_disposable_stack_function()".into(),
@@ -4624,7 +4625,7 @@ impl<'a> Compiler<'a> {
                             "runtime::monotonic_millis()".into()
                         } else if matches!(target_name, Some(
                             "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy"
-                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
+                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Temporal" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
                             | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
                             | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
                             | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"

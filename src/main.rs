@@ -452,6 +452,10 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             src.join("extras.rs"),
             include_str!("../templates/aot/extras.rs"),
         )?;
+        fs::write(
+            src.join("temporal.rs"),
+            include_str!("../templates/aot/temporal.rs"),
+        )?;
         if program.uses_ferric_vm {
             fs::write(
                 src.join("ferric_vm.rs"),
