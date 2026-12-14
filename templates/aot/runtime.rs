@@ -181,6 +181,7 @@ pub struct Callable {
     constructable: bool,
     parent: Option<Value>,
     fixed_prototype: bool,
+    no_prototype: bool,
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
@@ -314,7 +315,7 @@ fn this_symbol_value(value: &Value) -> JsResult<u64> {
 
 impl Callable {
     fn ensure_prototype(self: &Rc<Self>) {
-        if self.constructable && self.properties.borrow().get(PROTOTYPE_KEY).is_none() {
+        if self.constructable && !self.no_prototype && self.properties.borrow().get(PROTOTYPE_KEY).is_none() {
             let prototype = Value::object();
             if let Value::Object(storage) = &prototype {
                 storage.borrow_mut().insert_hidden(
@@ -1189,6 +1190,7 @@ impl Value {
             constructable,
             parent: None,
             fixed_prototype: false,
+            no_prototype: false,
         }))
     }
 
@@ -2424,6 +2426,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         constructable: false,
         parent: Some(object_prototype()),
         fixed_prototype: false,
+        no_prototype: false,
     })).with_builtin_signature("", 0);
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
@@ -2433,6 +2436,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         constructable: true,
         parent: Some(prototype.clone()),
         fixed_prototype: true,
+        no_prototype: false,
     })).with_builtin_signature("Function", 1);
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
@@ -2472,16 +2476,23 @@ fn make_function_intrinsics() -> (Value, Value) {
             let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
             let target_val = receiver.clone();
             let constructable = target.constructable;
-            Ok(Value::compiled_function(constructable, move |_, new_target, call_args| {
-                let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
-                combined.extend_from_slice(&bound_args);
-                combined.extend_from_slice(call_args);
-                if matches!(new_target, Value::Undefined) {
-                    target_val.clone().call_with_receiver(bound_this.clone(), &combined)
-                } else {
-                    target_val.clone().construct(&combined)
-                }
-            }))
+            Ok(Value::Function(Rc::new(Callable {
+                body: Box::new(move |_, new_target, call_args| {
+                    let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
+                    combined.extend_from_slice(&bound_args);
+                    combined.extend_from_slice(call_args);
+                    if matches!(new_target, Value::Undefined) {
+                        target_val.clone().call_with_receiver(bound_this.clone(), &combined)
+                    } else {
+                        target_val.clone().construct(&combined)
+                    }
+                }),
+                properties: RefCell::default(),
+                constructable,
+                parent: None,
+                fixed_prototype: false,
+                no_prototype: true,
+            })))
         }).with_builtin_signature("bind", 1);
         properties.insert_hidden(JsText::Owned(Rc::new("bind".encode_utf16().collect())), bind);
     }
@@ -2532,6 +2543,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             constructable: true,
             parent: intrinsics.get("Error").cloned(),
             fixed_prototype: true,
+            no_prototype: false,
         }));
         {
             let mut storage = prototype.borrow_mut();
@@ -3508,7 +3520,7 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
         PropKey::Text(key) => match target {
             Value::Object(object) | Value::Error(object) => stored_property(&object.borrow(), key),
             Value::Function(function) => {
-                let prototype = function.constructable && key == PROTOTYPE_KEY;
+                let prototype = function.constructable && !function.no_prototype && key == PROTOTYPE_KEY;
                 if prototype {
                     function.ensure_prototype();
                 }
@@ -3855,7 +3867,30 @@ fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpda
                 }
             }
         }
-        _ => return Err("defining properties on this object is outside the native subset".into()),
+        (other, key) => {
+            if let Some(cell) = ordinary_storage(other) {
+                let mut storage = cell.borrow_mut();
+                match key {
+                    OwnedPropKey::Symbol(id) => {
+                        let symbols = storage.symbols.get_or_insert_with(Default::default);
+                        if let Some(accessor) = next.accessor {
+                            symbols.define_accessor(id, accessor, attributes);
+                        } else {
+                            symbols.define_data(id, next.value, attributes);
+                        }
+                    }
+                    OwnedPropKey::Text(key) => {
+                        if let Some(accessor) = next.accessor {
+                            storage.define_accessor(key, accessor, attributes);
+                        } else {
+                            storage.define_data(key, next.value, attributes);
+                        }
+                    }
+                }
+            } else {
+                return Err("defining properties on this object is outside the native subset".into());
+            }
+        }
     }
     Ok(())
 }
@@ -6787,14 +6822,17 @@ pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Valu
     Err(JsError::Thrown(Value::error("TypeError", "Cannot write private member to an object whose class did not declare it")))
 }
 
-pub fn has_private_field(target: &Value, id: u64) -> bool {
+pub fn has_private_field(target: &Value, id: u64) -> JsResult<bool> {
+    if !target.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot use 'in' operator to search for private field in non-object")));
+    }
     if let Some(storage) = ordinary_storage(target) {
-        return storage.borrow().private_fields.as_ref().is_some_and(|f| f.contains_key(&id));
+        return Ok(storage.borrow().private_fields.as_ref().is_some_and(|f| f.contains_key(&id)));
     }
     if let Value::Array(arr) = target {
-        return arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).is_some_and(|f| f.contains_key(&id));
+        return Ok(arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).is_some_and(|f| f.contains_key(&id)));
     }
-    false
+    Ok(false)
 }
 
 pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
@@ -6822,6 +6860,7 @@ pub fn class_constructor(
         constructable: true,
         parent,
         fixed_prototype: true,
+        no_prototype: false,
     }));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(
@@ -6873,6 +6912,24 @@ pub fn define_class_field(target: &Value, key: OwnedPropKey, value: Value) -> Js
         getter: None,
         setter: None,
     })
+}
+
+pub fn test262_object() -> Value {
+    let obj = Value::object();
+    if let Value::Object(s) = &obj {
+        let mut s = s.borrow_mut();
+        let js = |k: &str| JsText::Owned(Rc::new(k.encode_utf16().collect()));
+        s.insert_hidden(js("detachArrayBuffer"), Value::compiled_function(false, |_, _, args| {
+            typed_array::detach_array_buffer(&argument(args, 0))?;
+            Ok(Value::Undefined)
+        }));
+        s.insert_hidden(js("gc"), Value::compiled_function(false, |_, _, _| {
+            gc::collect();
+            Ok(Value::Undefined)
+        }));
+        s.insert_hidden(js("global"), global_this());
+    }
+    obj
 }
 
 pub fn proxy_function() -> Value {

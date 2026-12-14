@@ -3465,6 +3465,7 @@ impl<'a> Compiler<'a> {
                         Some("Infinity") => number(f64::INFINITY),
                         Some("NaN") => number(f64::NAN),
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
+                        Some("$262") if self.shared_bindings => "runtime::test262_object()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
                         Some("Symbol") => "runtime::symbol_function()".into(),
                         Some("Reflect") => "runtime::reflect_object()".into(),
@@ -3574,7 +3575,7 @@ impl<'a> Compiler<'a> {
                 let id = self.private_ids.get(&b.lhs().description())
                     .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                 let rhs = self.expression(b.rhs(), locals)?;
-                format!("Value::Bool(runtime::has_private_field(&({rhs}), {id}))")
+                format!("Value::Bool(runtime::has_private_field(&({rhs}), {id})?)")
             }
             Expression::Yield(yield_expr) => {
                 let target = yield_expr.target()
@@ -5095,8 +5096,34 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        let mut init_refs = ReferencedNames::default();
+        for elem in elements {
+            match elem {
+                ClassElement::FieldDefinition(f) => {
+                    if let Some(init) = f.initializer() {
+                        let _ = init.visit_with(&mut init_refs);
+                    }
+                }
+                ClassElement::PrivateFieldDefinition(f) => {
+                    if let Some(init) = f.initializer() {
+                        let _ = init.visit_with(&mut init_refs);
+                    }
+                }
+                ClassElement::MethodDefinition(m) if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) => {
+                    let _ = m.parameters().visit_with(&mut init_refs);
+                    let _ = m.body().visit_with(&mut init_refs);
+                }
+                _ => {}
+            }
+        }
+        let mut init_clones = String::new();
+        for sym in &init_refs.bindings {
+            if locals.contains_key(sym) && !self.reserved(*sym) && !self.functions.contains_key(sym) {
+                writeln!(init_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+        }
         writeln!(code, "let proto_for_init = proto.clone();").unwrap();
-        writeln!(code, "let __init_fields = move |target: &Value| -> JsResult<()> {{ let proto = proto_for_init.clone(); {init_body} Ok(()) }};").unwrap();
+        writeln!(code, "let __init_fields = {{ {init_clones} move |target: &Value| -> JsResult<()> {{ let proto = proto_for_init.clone(); {init_body} Ok(()) }} }};").unwrap();
 
         if let Some(ctor_expr) = constructor {
             let mut cc = class_compiler.clone_for_body(
@@ -5141,13 +5168,22 @@ impl<'a> Compiler<'a> {
             } else {
                 body_code.push_str("Ok(Value::Undefined)");
             }
+            let mut ctor_refs = ReferencedNames::default();
+            let _ = ctor_expr.parameters().visit_with(&mut ctor_refs);
+            let _ = ctor_expr.body().visit_with(&mut ctor_refs);
+            let mut ctor_clones = String::new();
+            for sym in &ctor_refs.bindings {
+                if locals.contains_key(sym) && !self.reserved(*sym) && !self.functions.contains_key(sym) {
+                    writeln!(ctor_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+                }
+            }
             if has_super {
                 writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
                 writeln!(code, "let ctor_home = proto.clone();").unwrap();
-                writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }});").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }}) }};").unwrap();
             } else {
                 writeln!(code, "let ctor_home = proto.clone();").unwrap();
-                writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }});").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }}) }};").unwrap();
             }
         } else if has_super {
             writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();

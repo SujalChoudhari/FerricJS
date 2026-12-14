@@ -179,14 +179,22 @@ pub struct DataViewData {
 }
 
 impl DataViewData {
-    pub fn byte_len(&self) -> usize {
+    pub fn is_out_of_bounds(&self) -> bool {
         if self.buffer.detached.get() {
-            return 0;
+            return true;
         }
         let buf_len = self.buffer.bytes.borrow().len();
         if self.byte_offset > buf_len {
+            return true;
+        }
+        self.byte_length.is_some_and(|l| self.byte_offset + l > buf_len)
+    }
+
+    pub fn byte_len(&self) -> usize {
+        if self.is_out_of_bounds() {
             return 0;
         }
+        let buf_len = self.buffer.bytes.borrow().len();
         self.byte_length.unwrap_or(buf_len - self.byte_offset)
     }
 }
@@ -302,6 +310,18 @@ pub fn data_view_prototype() -> Value {
     DATA_VIEW_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))
 }
 
+pub fn detach_array_buffer(buf: &Value) -> JsResult<()> {
+    let Value::ArrayBuffer(ab) = buf else {
+        return Err(JsError::Thrown(Value::error("TypeError", "detachArrayBuffer requires an ArrayBuffer")));
+    };
+    if ab.shared {
+        return Err(JsError::Thrown(Value::error("TypeError", "Cannot detach a SharedArrayBuffer")));
+    }
+    ab.detached.set(true);
+    ab.bytes.borrow_mut().clear();
+    Ok(())
+}
+
 pub fn typed_array_function(kind: TypedArrayKind) -> Value {
     match kind {
         TypedArrayKind::Int8 => INT8_INTRINSICS.with(|(_, c)| c.clone()),
@@ -376,6 +396,49 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
             })))
         }).with_builtin_signature("slice", 2),
     );
+    if !shared {
+        install_getter(&mut proto, "detached", |receiver| {
+            let Value::ArrayBuffer(buf) = receiver else {
+                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.detached requires an ArrayBuffer")));
+            };
+            Ok(Value::Bool(buf.detached.get()))
+        });
+        install_getter(&mut proto, "resizable", |receiver| {
+            let Value::ArrayBuffer(buf) = receiver else {
+                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.resizable requires an ArrayBuffer")));
+            };
+            Ok(Value::Bool(buf.max_byte_length.is_some()))
+        });
+        install_getter(&mut proto, "maxByteLength", |receiver| {
+            let Value::ArrayBuffer(buf) = receiver else {
+                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.maxByteLength requires an ArrayBuffer")));
+            };
+            if buf.detached.get() {
+                return Ok(Value::Number(0.0));
+            }
+            Ok(Value::Number(buf.max_byte_length.unwrap_or_else(|| buf.bytes.borrow().len()) as f64))
+        });
+        proto.insert_hidden(
+            js_text("resize"),
+            Value::compiled_function(false, |receiver, _, args| {
+                let Value::ArrayBuffer(buf) = receiver else {
+                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.resize requires an ArrayBuffer")));
+                };
+                let Some(max_len) = buf.max_byte_length else {
+                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is not resizable")));
+                };
+                if buf.detached.get() {
+                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+                }
+                let new_len = super::to_index(&argument(args, 0))? as usize;
+                if new_len > max_len {
+                    return Err(JsError::Thrown(Value::error("RangeError", "New length exceeds maxByteLength")));
+                }
+                buf.bytes.borrow_mut().resize(new_len, 0);
+                Ok(Value::Undefined)
+            }).with_builtin_signature("resize", 1),
+        );
+    }
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_TO_STRING_TAG,
         Value::text_vec(name.encode_utf16().collect()),
@@ -388,11 +451,23 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
             return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {name} requires 'new'"))));
         }
         let byte_len = super::to_index(&argument(args, 0))? as usize;
+        let max_byte_length = if let Some(opts) = args.get(1).filter(|o| o.is_object()) {
+            let max_val = get(opts, &Value::text_vec("maxByteLength".encode_utf16().collect()))?;
+            if matches!(max_val, Value::Undefined) {
+                None
+            } else {
+                let max_len = super::to_index(&max_val)? as usize;
+                if byte_len > max_len {
+                    return Err(JsError::Thrown(Value::error("RangeError", "byteLength exceeds maxByteLength")));
+                }
+                Some(max_len)
+            }
+        } else { None };
         let proto_val = if shared { shared_array_buffer_prototype() } else { array_buffer_prototype() };
         Ok(Value::ArrayBuffer(Rc::new(ArrayBufferData {
             bytes: RefCell::new(vec![0u8; byte_len]),
             detached: Cell::new(false),
-            max_byte_length: None,
+            max_byte_length,
             shared,
             properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
         })))
@@ -590,6 +665,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
         constructable: true,
         parent: Some(base_ctor),
         fixed_prototype: true,
+        no_prototype: false,
     })).with_builtin_signature(kind.name(), 3);
 
     if let Value::Function(function) = &mut ctor {
@@ -618,12 +694,18 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         let Value::DataView(dv) = receiver else {
             return Err(JsError::Thrown(Value::error("TypeError", "get DataView.prototype.byteLength requires a DataView")));
         };
+        if dv.is_out_of_bounds() {
+            return Ok(Value::Number(0.0));
+        }
         Ok(Value::Number(dv.byte_len() as f64))
     });
     install_getter(&mut proto, "byteOffset", |receiver| {
         let Value::DataView(dv) = receiver else {
             return Err(JsError::Thrown(Value::error("TypeError", "get DataView.prototype.byteOffset requires a DataView")));
         };
+        if dv.is_out_of_bounds() {
+            return Ok(Value::Number(0.0));
+        }
         Ok(Value::Number(dv.byte_offset as f64))
     });
     install_getter(&mut proto, "buffer", |receiver| {
@@ -644,6 +726,9 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         };
         let off = super::to_index(&argument(args, 0))? as usize;
         let le = args.get(1).is_some_and(Value::truthy);
+        if dv.is_out_of_bounds() {
+            return Err(JsError::Thrown(Value::error("TypeError", "DataView is out of bounds of its ArrayBuffer")));
+        }
         if off + size > dv.byte_len() {
             return Err(JsError::Thrown(Value::error("RangeError", "Offset is outside the bounds of the DataView")));
         }
@@ -659,6 +744,9 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         let val = argument(args, 1);
         let le = args.get(2).is_some_and(Value::truthy);
         let encoded = bytes_out(val, le)?;
+        if dv.is_out_of_bounds() {
+            return Err(JsError::Thrown(Value::error("TypeError", "DataView is out of bounds of its ArrayBuffer")));
+        }
         if off + size > dv.byte_len() {
             return Err(JsError::Thrown(Value::error("RangeError", "Offset is outside the bounds of the DataView")));
         }
@@ -672,7 +760,7 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
     for (name, size, kind) in [
         ("getInt8", 1usize, 0u8), ("getUint8", 1, 1), ("getInt16", 2, 2), ("getUint16", 2, 3),
         ("getInt32", 4, 4), ("getUint32", 4, 5), ("getFloat32", 4, 6), ("getFloat64", 8, 7),
-        ("getBigInt64", 8, 8), ("getBigUint64", 8, 9),
+        ("getBigInt64", 8, 8), ("getBigUint64", 8, 9), ("getFloat16", 2, 10),
     ] {
         proto.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
             let (b, le) = dv_read(r, args, size, name)?;
@@ -689,17 +777,18 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
                     let v = if le { i64::from_le_bytes(b.try_into().unwrap()) } else { i64::from_be_bytes(b.try_into().unwrap()) };
                     Value::BigInt(Rc::new(num_bigint::BigInt::from(v)))
                 }
-                _ => {
+                9 => {
                     let v = if le { u64::from_le_bytes(b.try_into().unwrap()) } else { u64::from_be_bytes(b.try_into().unwrap()) };
                     Value::BigInt(Rc::new(num_bigint::BigInt::from(v)))
                 }
+                _ => Value::Number(f16_bits_to_f64(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })),
             })
         }).with_builtin_signature(name, 1));
     }
     for (name, size, kind) in [
         ("setInt8", 1usize, 0u8), ("setUint8", 1, 1), ("setInt16", 2, 2), ("setUint16", 2, 3),
         ("setInt32", 4, 4), ("setUint32", 4, 5), ("setFloat32", 4, 6), ("setFloat64", 8, 7),
-        ("setBigInt64", 8, 8), ("setBigUint64", 8, 9),
+        ("setBigInt64", 8, 8), ("setBigUint64", 8, 9), ("setFloat16", 2, 10),
     ] {
         proto.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
             dv_write(r, args, size, name, |val, le| {
@@ -734,13 +823,17 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
                         let v = if bi.sign() == num_bigint::Sign::Minus { (v as i64).wrapping_neg() } else { v as i64 };
                         out.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
                     }
-                    _ => {
+                    9 => {
                         let bi = super::to_bigint(val)?;
                         let (_, bytes) = bi.to_bytes_le();
                         let mut v = 0u64;
                         for (i, &b) in bytes.iter().take(8).enumerate() { v |= (b as u64) << (i * 8); }
                         let v = if bi.sign() == num_bigint::Sign::Minus { v.wrapping_neg() } else { v };
                         out.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                    }
+                    _ => {
+                        let v = f64_to_f16_bits(super::to_number(&val)?);
+                        out[..2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
                     }
                 }
                 Ok(out)
@@ -758,21 +851,34 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         let offset = if args.len() >= 2 && !matches!(args[1], Value::Undefined) {
             super::to_index(&args[1])? as usize
         } else { 0 };
-        if offset > buf.bytes.borrow().len() {
+        if buf.detached.get() {
+            return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+        }
+        let buf_len = buf.bytes.borrow().len();
+        if offset > buf_len {
             return Err(JsError::Thrown(Value::error("RangeError", "Invalid DataView offset")));
         }
         let byte_length = if args.len() >= 3 && !matches!(args[2], Value::Undefined) {
             let l = super::to_index(&args[2])? as usize;
-            if offset + l > buf.bytes.borrow().len() {
+            if offset + l > buf_len {
                 return Err(JsError::Thrown(Value::error("RangeError", "Invalid DataView byteLength")));
             }
             Some(l)
         } else { None };
+        let custom_proto = get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+        let proto_val = if custom_proto.is_object() { custom_proto } else { data_view_prototype() };
+        if buf.detached.get() {
+            return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+        }
+        let buf_len_after = buf.bytes.borrow().len();
+        if offset > buf_len_after || byte_length.is_some_and(|l| offset + l > buf_len_after) {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid DataView bounds")));
+        }
         Ok(Value::DataView(Rc::new(DataViewData {
             buffer: buf,
             byte_offset: offset,
             byte_length,
-            properties: RefCell::new(ObjectStorage { prototype: Some(data_view_prototype()), ..ObjectStorage::default() }),
+            properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
         })))
     }).with_builtin_signature("DataView", 1);
     if let Value::Function(function) = &mut ctor {
