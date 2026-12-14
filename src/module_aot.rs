@@ -191,9 +191,24 @@ fn parse_plan(
                         Declaration::FunctionDeclaration(function.clone()).into(),
                     )
                 }
+                ExportDeclaration::DefaultGeneratorDeclaration(function) => {
+                    StatementListItem::Declaration(
+                        Declaration::GeneratorDeclaration(function.clone()).into(),
+                    )
+                }
                 ExportDeclaration::DefaultAsyncFunctionDeclaration(function) => {
                     StatementListItem::Declaration(
                         Declaration::AsyncFunctionDeclaration(function.clone()).into(),
+                    )
+                }
+                ExportDeclaration::DefaultAsyncGeneratorDeclaration(function) => {
+                    StatementListItem::Declaration(
+                        Declaration::AsyncGeneratorDeclaration(function.clone()).into(),
+                    )
+                }
+                ExportDeclaration::DefaultClassDeclaration(class) => {
+                    StatementListItem::Declaration(
+                        Declaration::ClassDeclaration(class.clone()).into(),
                     )
                 }
                 ExportDeclaration::DefaultAssignmentExpression(expression) => {
@@ -204,16 +219,17 @@ fn parse_plan(
                 ExportDeclaration::VarStatement(declaration) => {
                     StatementListItem::Statement(Statement::Var(declaration.clone()).into())
                 }
-                _ => return Err("export is outside the native subset".into()),
             },
         };
         if let StatementListItem::Declaration(declaration) = &item {
             let mutable = match declaration.as_ref() {
-                Declaration::Lexical(LexicalDeclaration::Const(_)) => false,
+                Declaration::Lexical(LexicalDeclaration::Const(_) | LexicalDeclaration::Using(_) | LexicalDeclaration::AwaitUsing(_)) => false,
                 Declaration::Lexical(LexicalDeclaration::Let(_))
                 | Declaration::FunctionDeclaration(_)
-                | Declaration::AsyncFunctionDeclaration(_) => true,
-                _ => return Err("module declaration is outside the native subset".into()),
+                | Declaration::GeneratorDeclaration(_)
+                | Declaration::AsyncFunctionDeclaration(_)
+                | Declaration::AsyncGeneratorDeclaration(_)
+                | Declaration::ClassDeclaration(_) => true,
             };
             for symbol in bound_names(declaration.as_ref()) {
                 slot(symbol, mutable);

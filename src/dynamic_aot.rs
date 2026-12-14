@@ -133,11 +133,7 @@ pub fn lower_module_body_with_vm(
             }
             ModuleStatement::Default(expression) => {
                 let mut value = compiler.expression(expression, &locals)?;
-                if matches!(
-                    unwrap_parens_expr(expression),
-                    Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_)
-                    | Expression::FunctionExpression(_) | Expression::AsyncFunctionExpression(_)
-                ) {
+                if is_anonymous_function_def(expression) {
                     value = format!("({value}).with_function_name(Value::static_text(&[100, 101, 102, 97, 117, 108, 116]))");
                 }
                 writeln!(evaluate, "v{}.initialize({value});", Sym::DEFAULT_EXPORT.get()).unwrap();

@@ -3525,6 +3525,10 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
             Value::TypedArray(ta) => Ok(stored_symbol_property(&ta.properties.borrow(), id)),
             Value::DataView(dv) => Ok(stored_symbol_property(&dv.properties.borrow(), id)),
             Value::RegExp(re) => Ok(stored_symbol_property(&re.properties.borrow(), id)),
+            Value::Namespace(_) if id == SYM_TO_STRING_TAG => Ok(Some(OwnProperty::new(
+                Value::text_vec("Module".encode_utf16().collect()),
+                false, false, false,
+            ))),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(None),
         },
@@ -3928,6 +3932,7 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
     while !matches!(target, Value::Null) {
         let owns = match (&target, key.as_ref()) {
             (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
+            (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => true,
             (Value::Promise(_), PropKey::Text(text)) => text == [116, 104, 101, 110],
             _ => owns_prop_key(&target, key.as_ref())?,
         };
@@ -3966,6 +3971,7 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
         (Value::Array(array), PropKey::Symbol(id)) => {
             array.0.named.borrow_mut().as_mut().and_then(|n| n.symbols.as_mut()).is_none_or(|s| s.delete(id))
         }
+        (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => false,
         (_, PropKey::Symbol(_)) => true,
         (Value::Object(object) | Value::Error(object), PropKey::Text(key)) => object.borrow_mut().delete(key),
         (Value::Function(function), PropKey::Text(key)) => {
