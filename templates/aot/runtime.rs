@@ -544,6 +544,7 @@ thread_local! {
                 }).with_builtin_signature(name, len),
             );
         }
+        install_extra_array_methods(&object);
         object.borrow_mut().insert_hidden(JsText::Static(TOSTRING_KEY),
             Value::compiled_function(false, |receiver, _, _| {
                 let receiver = object_receiver(receiver)?;
@@ -2635,6 +2636,43 @@ fn primitive_constructor(
     constructor
 }
 
+fn number_to_radix_string(n: f64, radix: u32) -> String {
+    if n.is_nan() { return "NaN".into(); }
+    if n == 0.0 { return "0".into(); }
+    if n.is_infinite() { return if n.is_sign_negative() { "-Infinity".into() } else { "Infinity".into() }; }
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let neg = n < 0.0;
+    let abs = n.abs();
+    let mut int_part = abs.trunc();
+    let mut frac = abs - int_part;
+    let mut int_chars = Vec::new();
+    let r = radix as f64;
+    if int_part == 0.0 {
+        int_chars.push(b'0');
+    } else {
+        while int_part >= 1.0 {
+            let rem = (int_part % r) as usize;
+            int_chars.push(DIGITS[rem]);
+            int_part = (int_part / r).floor();
+        }
+        int_chars.reverse();
+    }
+    let mut out = String::new();
+    if neg { out.push('-'); }
+    out.push_str(std::str::from_utf8(&int_chars).unwrap_or("0"));
+    if frac > 0.0 {
+        out.push('.');
+        for _ in 0..52 {
+            if frac <= 0.0 { break; }
+            frac *= r;
+            let d = frac.floor() as usize;
+            out.push(DIGITS[d.min(35)] as char);
+            frac -= d as f64;
+        }
+    }
+    out
+}
+
 fn install_primitive_methods(prototype: &mut ObjectStorage, default: &Value) {
     let primitive_type = std::mem::discriminant(default);
     let numeric = matches!(default, Value::Number(_));
@@ -2657,12 +2695,101 @@ fn install_primitive_methods(prototype: &mut ObjectStorage, default: &Value) {
                 if !(2.0..=36.0).contains(&radix) {
                     return Err(JsError::Thrown(Value::error("RangeError", "invalid number radix")));
                 }
-                if radix != 10.0 {
-                    return Err("non-decimal Number.toString is outside the native subset".into());
+                let r = radix as u32;
+                if r != 10 {
+                    let Value::Number(n) = value else { unreachable!() };
+                    return Ok(Value::text_vec(number_to_radix_string(n, r).encode_utf16().collect()));
                 }
             }
             to_string(value)
         }).with_builtin_signature("toString", u8::from(numeric)));
+    if matches!(default, Value::Text(_)) {
+        install_extra_string_methods(prototype);
+    }
+    if numeric {
+        let value_of_num = move |receiver: Value| -> JsResult<f64> {
+            let v = match receiver {
+                Value::Object(object) => object.borrow().boxed_primitive.clone(),
+                primitive => Some(primitive),
+            };
+            match v {
+                Some(Value::Number(n)) => Ok(n),
+                _ => Err(JsError::Thrown(Value::error("TypeError", "incompatible Number receiver"))),
+            }
+        };
+        prototype.insert_hidden(JsText::Owned(Rc::new("toFixed".encode_utf16().collect())),
+            Value::compiled_function(false, move |receiver, _, args| {
+                let n = value_of_num(receiver)?;
+                let digits = match args.first() {
+                    None | Some(Value::Undefined) => 0.0,
+                    Some(v) => to_number(v)?.trunc(),
+                };
+                if digits.is_nan() || !(0.0..=100.0).contains(&digits) {
+                    return Err(JsError::Thrown(Value::error("RangeError", "toFixed() digits argument must be between 0 and 100")));
+                }
+                if !n.is_finite() {
+                    return to_string(Value::Number(n));
+                }
+                let s = if n.abs() >= 1e21 {
+                    format!("{n}")
+                } else {
+                    let res = format!("{:.*}", digits as usize, n);
+                    if res == "-0" || res.starts_with("-0.") && n == 0.0 { res.trim_start_matches('-').to_string() } else { res }
+                };
+                Ok(Value::text_vec(s.encode_utf16().collect()))
+            }).with_builtin_signature("toFixed", 1));
+        prototype.insert_hidden(JsText::Owned(Rc::new("toExponential".encode_utf16().collect())),
+            Value::compiled_function(false, move |receiver, _, args| {
+                let n = value_of_num(receiver)?;
+                if !n.is_finite() {
+                    return to_string(Value::Number(n));
+                }
+                let s = match args.first() {
+                    None | Some(Value::Undefined) => format!("{:e}", n),
+                    Some(v) => {
+                        let d = to_number(v)?.trunc();
+                        if d.is_nan() || !(0.0..=100.0).contains(&d) {
+                            return Err(JsError::Thrown(Value::error("RangeError", "toExponential() argument must be between 0 and 100")));
+                        }
+                        format!("{:.*e}", d as usize, n)
+                    }
+                };
+                let s = if let Some((mant, exp)) = s.split_once('e') {
+                    if exp.starts_with('-') { format!("{mant}e{exp}") } else { format!("{mant}e+{exp}") }
+                } else { s };
+                Ok(Value::text_vec(s.encode_utf16().collect()))
+            }).with_builtin_signature("toExponential", 1));
+        prototype.insert_hidden(JsText::Owned(Rc::new("toPrecision".encode_utf16().collect())),
+            Value::compiled_function(false, move |receiver, _, args| {
+                let n = value_of_num(receiver)?;
+                let Some(arg) = args.first().filter(|a| !matches!(a, Value::Undefined)) else {
+                    return to_string(Value::Number(n));
+                };
+                let p = to_number(arg)?.trunc();
+                if !n.is_finite() {
+                    return to_string(Value::Number(n));
+                }
+                if p.is_nan() || !(1.0..=100.0).contains(&p) {
+                    return Err(JsError::Thrown(Value::error("RangeError", "toPrecision() argument must be between 1 and 100")));
+                }
+                let p = p as usize;
+                let s = if n == 0.0 {
+                    if p == 1 { "0".to_string() } else { format!("0.{}", "0".repeat(p - 1)) }
+                } else {
+                    let exp = n.abs().log10().floor() as i32;
+                    if exp < -6 || exp >= p as i32 {
+                        let raw = format!("{:.*e}", p - 1, n);
+                        if let Some((m, e)) = raw.split_once('e') {
+                            if e.starts_with('-') { format!("{m}e{e}") } else { format!("{m}e+{e}") }
+                        } else { raw }
+                    } else {
+                        let frac = (p as i32 - 1 - exp).max(0) as usize;
+                        format!("{:.*}", frac, n)
+                    }
+                };
+                Ok(Value::text_vec(s.encode_utf16().collect()))
+            }).with_builtin_signature("toPrecision", 1));
+    }
 }
 
 pub fn json_object() -> Value {
@@ -2820,10 +2947,65 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
     let mut properties = function.properties.borrow_mut();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), Value::Object(prototype.clone()));
     type ObjectMethod = fn(&[Value]) -> JsResult<Value>;
-    let methods: [(&str, u8, ObjectMethod); 21] = [
+    let methods: [(&str, u8, ObjectMethod); 23] = [
         ("keys", 1, |args| object_keys(argument(args, 0))),
         ("values", 1, |args| object_enumerate(argument(args, 0), false)),
         ("entries", 1, |args| object_enumerate(argument(args, 0), true)),
+        ("fromEntries", 1, |args| {
+            let mut iter = get_iterator(&argument(args, 0))?;
+            let obj = Value::object();
+            while let Some(entry) = iter.step()? {
+                if !entry.is_object() {
+                    let _ = iter.close();
+                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
+                }
+                let k = get(&entry, &Value::Number(0.0))?;
+                let v = get(&entry, &Value::Number(1.0))?;
+                let pk = property_key(k)?;
+                define_literal_property(&obj, pk, v, true)?;
+            }
+            Ok(obj)
+        }),
+        ("groupBy", 2, |args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Object.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let obj = object_create(Value::Null)?;
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let raw_key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                let pk = match property_key(raw_key) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                let key_val = pk.clone().into_value();
+                let arr = match get(&obj, &key_val)? {
+                    Value::Array(a) => a,
+                    _ => {
+                        let a = ArrayHandle::new(ArrayStorage::General(Vec::new()));
+                        define_literal_property(&obj, pk, Value::Array(a.clone()), true)?;
+                        a
+                    }
+                };
+                if let ArrayStorage::General(vec) = &mut *arr.0.elements.borrow_mut() {
+                    vec.push(item);
+                }
+                idx += 1;
+            }
+            Ok(obj)
+        }),
         ("assign", 2, object_assign),
         ("defineProperty", 3, |args| define_property(argument(args, 0), argument(args, 1), argument(args, 2))),
         ("defineProperties", 2, |args| define_properties(argument(args, 0), argument(args, 1))),
@@ -2891,7 +3073,9 @@ pub fn is_extensible(target: &Value) -> bool {
     }
     match target {
         Value::Array(array) => !array.0.non_extensible.get(),
-        Value::Promise(_) => true,
+        Value::Map(m) => !m.borrow().properties.borrow().non_extensible,
+        Value::Set(s) => !s.borrow().properties.borrow().non_extensible,
+        Value::Promise(_) | Value::WeakMap(_) | Value::WeakSet(_) | Value::WeakRef(_) | Value::FinalizationRegistry(_) => true,
         _ => false,
     }
 }
@@ -4338,6 +4522,15 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 }
             };
             Ok(first.materialize())
+        }
+        (receiver @ Value::Array(_), key, args) => {
+            let callee = get(&Value::Object(ARRAY_PROTOTYPE.with(Clone::clone)), &Value::text_vec(key.encode_utf16().collect()))?;
+            callee.call_with_receiver(receiver, &args)
+        }
+        (receiver @ Value::Text(_), key, args) => {
+            let proto = get(&string_function(), &Value::static_text(PROTOTYPE_KEY))?;
+            let callee = get(&proto, &Value::text_vec(key.encode_utf16().collect()))?;
+            callee.call_with_receiver(receiver, &args)
         }
         _ => Err(format!("unsupported receiver or arguments for {key}").into()),
     }
@@ -5922,6 +6115,10 @@ pub struct IteratorRecord {
 }
 
 impl IteratorRecord {
+    pub fn from_parts(iterator: Value, next_method: Value) -> Self {
+        Self { iterator, next_method, done: false }
+    }
+
     pub fn step(&mut self) -> JsResult<Option<Value>> {
         if self.done {
             return Ok(None);
@@ -6728,4 +6925,787 @@ fn make_proxy_constructor() -> Value {
         );
     }
     ctor
+}
+
+fn array_like_len(receiver: &Value) -> JsResult<usize> {
+    let n = to_number(&get(receiver, &Value::static_text(LENGTH_KEY))?)?;
+    if n.is_nan() || n <= 0.0 {
+        Ok(0)
+    } else {
+        Ok(n.trunc().min(4_294_967_295.0) as usize)
+    }
+}
+
+fn rel_index(raw: &Value, len: usize) -> JsResult<usize> {
+    let n = to_number(raw)?.trunc();
+    if n.is_nan() || n == 0.0 {
+        return Ok(0);
+    }
+    if n < 0.0 {
+        Ok((len as f64 + n).max(0.0) as usize)
+    } else {
+        Ok(n.min(len as f64) as usize)
+    }
+}
+
+fn flatten_into_array(target: &mut Vec<Value>, source: &Value, depth: f64) -> JsResult<()> {
+    let len = array_like_len(source)?;
+    for i in 0..len {
+        let key = Value::Number(i as f64);
+        if has_property(key.clone(), source.clone())?.truthy() {
+            let elem = get(source, &key)?;
+            if depth > 0.0 && matches!(elem, Value::Array(_)) {
+                flatten_into_array(target, &elem, depth - 1.0)?;
+            } else {
+                target.push(elem);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install_extra_array_methods(proto: &ObjectHandle) {
+    let js = |s: &str| JsText::Owned(Rc::new(s.encode_utf16().collect()));
+    let mut p = proto.borrow_mut();
+
+    p.insert_hidden(js("at"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let n = to_number(&argument(args, 0))?.trunc();
+        let k = if n.is_nan() { 0.0 } else if n < 0.0 { len as f64 + n } else { n };
+        if k < 0.0 || k >= len as f64 {
+            Ok(Value::Undefined)
+        } else {
+            get(&o, &Value::Number(k))
+        }
+    }).with_builtin_signature("at", 1));
+
+    p.insert_hidden(js("concat"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let mut out = Vec::new();
+        let mut items = Vec::with_capacity(1 + args.len());
+        items.push(o);
+        items.extend_from_slice(args);
+        for item in items {
+            let spreadable = if item.is_object() {
+                let s = get(&item, &Value::Symbol(SYM_IS_CONCAT_SPREADABLE))?;
+                if matches!(s, Value::Undefined) { matches!(item, Value::Array(_)) } else { s.truthy() }
+            } else { false };
+            if spreadable {
+                let len = array_like_len(&item)?;
+                for i in 0..len {
+                    let key = Value::Number(i as f64);
+                    if has_property(key.clone(), item.clone())?.truthy() {
+                        out.push(get(&item, &key)?);
+                    } else {
+                        out.push(Value::Hole);
+                    }
+                }
+            } else {
+                out.push(item);
+            }
+        }
+        Ok(Value::array(out))
+    }).with_builtin_signature("concat", 1));
+
+    p.insert_hidden(js("every"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "every callback must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                if !cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?.truthy() {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+        Ok(Value::Bool(true))
+    }).with_builtin_signature("every", 1));
+
+    p.insert_hidden(js("some"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "some callback must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                if cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?.truthy() {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
+        Ok(Value::Bool(false))
+    }).with_builtin_signature("some", 1));
+
+    p.insert_hidden(js("filter"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "filter callback must be callable"))); }
+        let this_arg = argument(args, 1);
+        let mut out = Vec::new();
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                if cb.clone().call_with_receiver(this_arg.clone(), &[v.clone(), key, o.clone()])?.truthy() {
+                    out.push(v);
+                }
+            }
+        }
+        Ok(Value::array(out))
+    }).with_builtin_signature("filter", 1));
+
+    p.insert_hidden(js("reduce"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "reduce callback must be callable"))); }
+        let mut k = 0usize;
+        let mut acc = if args.len() >= 2 {
+            args[1].clone()
+        } else {
+            let mut found = None;
+            while k < len {
+                let key = Value::Number(k as f64);
+                k += 1;
+                if has_property(key.clone(), o.clone())?.truthy() {
+                    found = Some(get(&o, &key)?);
+                    break;
+                }
+            }
+            found.ok_or_else(|| JsError::Thrown(Value::error("TypeError", "Reduce of empty array with no initial value")))?
+        };
+        while k < len {
+            let key = Value::Number(k as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                acc = cb.clone().call(&[acc, v, key, o.clone()])?;
+            }
+            k += 1;
+        }
+        Ok(acc)
+    }).with_builtin_signature("reduce", 1));
+
+    p.insert_hidden(js("reduceRight"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "reduceRight callback must be callable"))); }
+        let mut k = len as isize - 1;
+        let mut acc = if args.len() >= 2 {
+            args[1].clone()
+        } else {
+            let mut found = None;
+            while k >= 0 {
+                let key = Value::Number(k as f64);
+                k -= 1;
+                if has_property(key.clone(), o.clone())?.truthy() {
+                    found = Some(get(&o, &key)?);
+                    break;
+                }
+            }
+            found.ok_or_else(|| JsError::Thrown(Value::error("TypeError", "Reduce of empty array with no initial value")))?
+        };
+        while k >= 0 {
+            let key = Value::Number(k as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                acc = cb.clone().call(&[acc, v, key, o.clone()])?;
+            }
+            k -= 1;
+        }
+        Ok(acc)
+    }).with_builtin_signature("reduceRight", 1));
+
+    p.insert_hidden(js("find"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "find predicate must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            let v = get(&o, &key)?;
+            if cb.clone().call_with_receiver(this_arg.clone(), &[v.clone(), key, o.clone()])?.truthy() {
+                return Ok(v);
+            }
+        }
+        Ok(Value::Undefined)
+    }).with_builtin_signature("find", 1));
+
+    p.insert_hidden(js("findIndex"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "findIndex predicate must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            let v = get(&o, &key)?;
+            if cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?.truthy() {
+                return Ok(Value::Number(i as f64));
+            }
+        }
+        Ok(Value::Number(-1.0))
+    }).with_builtin_signature("findIndex", 1));
+
+    p.insert_hidden(js("findLast"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "findLast predicate must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in (0..len).rev() {
+            let key = Value::Number(i as f64);
+            let v = get(&o, &key)?;
+            if cb.clone().call_with_receiver(this_arg.clone(), &[v.clone(), key, o.clone()])?.truthy() {
+                return Ok(v);
+            }
+        }
+        Ok(Value::Undefined)
+    }).with_builtin_signature("findLast", 1));
+
+    p.insert_hidden(js("findLastIndex"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "findLastIndex predicate must be callable"))); }
+        let this_arg = argument(args, 1);
+        for i in (0..len).rev() {
+            let key = Value::Number(i as f64);
+            let v = get(&o, &key)?;
+            if cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?.truthy() {
+                return Ok(Value::Number(i as f64));
+            }
+        }
+        Ok(Value::Number(-1.0))
+    }).with_builtin_signature("findLastIndex", 1));
+
+    p.insert_hidden(js("flat"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let depth = match args.first() {
+            None | Some(Value::Undefined) => 1.0,
+            Some(v) => to_number(v)?.trunc(),
+        };
+        let depth = if depth.is_nan() { 0.0 } else { depth };
+        let mut out = Vec::new();
+        flatten_into_array(&mut out, &o, depth)?;
+        Ok(Value::array(out))
+    }).with_builtin_signature("flat", 0));
+
+    p.insert_hidden(js("flatMap"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "flatMap callback must be callable"))); }
+        let this_arg = argument(args, 1);
+        let mut out = Vec::new();
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                let v = get(&o, &key)?;
+                let mapped = cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?;
+                if matches!(mapped, Value::Array(_)) {
+                    flatten_into_array(&mut out, &mapped, 0.0)?;
+                } else {
+                    out.push(mapped);
+                }
+            }
+        }
+        Ok(Value::array(out))
+    }).with_builtin_signature("flatMap", 1));
+
+    p.insert_hidden(js("shift"), Value::compiled_function(false, |r, _, _| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        if len == 0 {
+            set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number(0.0), true)?;
+            return Ok(Value::Undefined);
+        }
+        let first = get(&o, &Value::Number(0.0))?;
+        for k in 1..len {
+            let from = Value::Number(k as f64);
+            let to = Value::Number((k - 1) as f64);
+            if has_property(from.clone(), o.clone())?.truthy() {
+                set_property(&o, &to, get(&o, &from)?, true)?;
+            } else {
+                delete_property(o.clone(), to, true)?;
+            }
+        }
+        delete_property(o.clone(), Value::Number((len - 1) as f64), true)?;
+        set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number((len - 1) as f64), true)?;
+        Ok(first)
+    }).with_builtin_signature("shift", 0));
+
+    p.insert_hidden(js("unshift"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let ac = args.len();
+        if ac > 0 {
+            for k in (0..len).rev() {
+                let from = Value::Number(k as f64);
+                let to = Value::Number((k + ac) as f64);
+                if has_property(from.clone(), o.clone())?.truthy() {
+                    set_property(&o, &to, get(&o, &from)?, true)?;
+                } else {
+                    delete_property(o.clone(), to, true)?;
+                }
+            }
+            for (j, val) in args.iter().enumerate() {
+                set_property(&o, &Value::Number(j as f64), val.clone(), true)?;
+            }
+        }
+        let new_len = (len + ac) as f64;
+        set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number(new_len), true)?;
+        Ok(Value::Number(new_len))
+    }).with_builtin_signature("unshift", 1));
+
+    p.insert_hidden(js("splice"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let actual_start = if args.is_empty() { 0 } else { rel_index(&args[0], len)? };
+        let (insert_items, actual_delete) = if args.is_empty() {
+            (&[][..], 0)
+        } else if args.len() == 1 {
+            (&[][..], len - actual_start)
+        } else {
+            let dc = to_number(&args[1])?.trunc();
+            let dc = if dc.is_nan() || dc <= 0.0 { 0 } else { (dc as usize).min(len - actual_start) };
+            (&args[2..], dc)
+        };
+        let mut removed = Vec::with_capacity(actual_delete);
+        for k in 0..actual_delete {
+            let key = Value::Number((actual_start + k) as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                removed.push(get(&o, &key)?);
+            } else {
+                removed.push(Value::Hole);
+            }
+        }
+        let item_count = insert_items.len();
+        if item_count < actual_delete {
+            for k in actual_start..(len - actual_delete) {
+                let from = Value::Number((k + actual_delete) as f64);
+                let to = Value::Number((k + item_count) as f64);
+                if has_property(from.clone(), o.clone())?.truthy() {
+                    set_property(&o, &to, get(&o, &from)?, true)?;
+                } else {
+                    delete_property(o.clone(), to, true)?;
+                }
+            }
+            for k in (len - actual_delete + item_count)..len {
+                delete_property(o.clone(), Value::Number(k as f64), true)?;
+            }
+        } else if item_count > actual_delete {
+            for k in (actual_start..(len - actual_delete)).rev() {
+                let from = Value::Number((k + actual_delete) as f64);
+                let to = Value::Number((k + item_count) as f64);
+                if has_property(from.clone(), o.clone())?.truthy() {
+                    set_property(&o, &to, get(&o, &from)?, true)?;
+                } else {
+                    delete_property(o.clone(), to, true)?;
+                }
+            }
+        }
+        for (j, item) in insert_items.iter().enumerate() {
+            set_property(&o, &Value::Number((actual_start + j) as f64), item.clone(), true)?;
+        }
+        set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number((len - actual_delete + item_count) as f64), true)?;
+        Ok(Value::array(removed))
+    }).with_builtin_signature("splice", 2));
+
+    p.insert_hidden(js("copyWithin"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let mut to = rel_index(&argument(args, 0), len)? as isize;
+        let mut from = rel_index(&argument(args, 1), len)? as isize;
+        let fin = match args.get(2) {
+            None | Some(Value::Undefined) => len,
+            Some(v) => rel_index(v, len)?,
+        } as isize;
+        let mut count = (fin - from).min(len as isize - to);
+        let dir: isize = if from < to && to < from + count {
+            from += count - 1;
+            to += count - 1;
+            -1
+        } else {
+            1
+        };
+        while count > 0 {
+            let fk = Value::Number(from as f64);
+            let tk = Value::Number(to as f64);
+            if has_property(fk.clone(), o.clone())?.truthy() {
+                set_property(&o, &tk, get(&o, &fk)?, true)?;
+            } else {
+                delete_property(o.clone(), tk, true)?;
+            }
+            from += dir;
+            to += dir;
+            count -= 1;
+        }
+        Ok(o)
+    }).with_builtin_signature("copyWithin", 2));
+
+    p.insert_hidden(js("sort"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let cmp = args.first().cloned().unwrap_or(Value::Undefined);
+        if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", "sort comparator must be a function")));
+        }
+        let mut items = Vec::new();
+        for i in 0..len {
+            let key = Value::Number(i as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                items.push(get(&o, &key)?);
+            }
+        }
+        let mut err: Option<JsError> = None;
+        items.sort_by(|a, b| {
+            if err.is_some() { return std::cmp::Ordering::Equal; }
+            if matches!(a, Value::Undefined) && matches!(b, Value::Undefined) { return std::cmp::Ordering::Equal; }
+            if matches!(a, Value::Undefined) { return std::cmp::Ordering::Greater; }
+            if matches!(b, Value::Undefined) { return std::cmp::Ordering::Less; }
+            if cmp.is_callable() {
+                match cmp.clone().call(&[a.clone(), b.clone()]).and_then(|v| to_number(&v)) {
+                    Ok(n) if n < 0.0 => std::cmp::Ordering::Less,
+                    Ok(n) if n > 0.0 => std::cmp::Ordering::Greater,
+                    Ok(_) => std::cmp::Ordering::Equal,
+                    Err(e) => { err = Some(e); std::cmp::Ordering::Equal }
+                }
+            } else {
+                let sa = to_string(a.clone()).and_then(|v| v.primitive_text()).unwrap_or_default();
+                let sb = to_string(b.clone()).and_then(|v| v.primitive_text()).unwrap_or_default();
+                sa.cmp(&sb)
+            }
+        });
+        if let Some(e) = err { return Err(e); }
+        for (i, v) in items.iter().enumerate() {
+            set_property(&o, &Value::Number(i as f64), v.clone(), true)?;
+        }
+        for i in items.len()..len {
+            delete_property(o.clone(), Value::Number(i as f64), true)?;
+        }
+        Ok(o)
+    }).with_builtin_signature("sort", 1));
+
+    p.insert_hidden(js("lastIndexOf"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        if len == 0 { return Ok(Value::Number(-1.0)); }
+        let search = argument(args, 0);
+        let mut k = if args.len() >= 2 {
+            let n = to_number(&args[1])?.trunc();
+            if n.is_nan() { 0 } else if n >= 0.0 { (n as isize).min(len as isize - 1) } else { len as isize + n as isize }
+        } else {
+            len as isize - 1
+        };
+        while k >= 0 {
+            let key = Value::Number(k as f64);
+            if has_property(key.clone(), o.clone())?.truthy() && get(&o, &key)?.equals(&search) {
+                return Ok(key);
+            }
+            k -= 1;
+        }
+        Ok(Value::Number(-1.0))
+    }).with_builtin_signature("lastIndexOf", 1));
+
+    p.insert_hidden(js("toReversed"), Value::compiled_function(false, |r, _, _| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let mut out = Vec::with_capacity(len);
+        for i in (0..len).rev() {
+            out.push(get(&o, &Value::Number(i as f64))?);
+        }
+        Ok(Value::array(out))
+    }).with_builtin_signature("toReversed", 0));
+
+    p.insert_hidden(js("toSorted"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(get(&o, &Value::Number(i as f64))?);
+        }
+        let arr = Value::array(out);
+        let sort_fn = get(&arr, &Value::text_vec("sort".encode_utf16().collect()))?;
+        sort_fn.call_with_receiver(arr, args)
+    }).with_builtin_signature("toSorted", 1));
+
+    p.insert_hidden(js("toSpliced"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let actual_start = if args.is_empty() { 0 } else { rel_index(&args[0], len)? };
+        let (insert_items, actual_delete) = if args.is_empty() {
+            (&[][..], 0)
+        } else if args.len() == 1 {
+            (&[][..], len - actual_start)
+        } else {
+            let dc = to_number(&args[1])?.trunc();
+            let dc = if dc.is_nan() || dc <= 0.0 { 0 } else { (dc as usize).min(len - actual_start) };
+            (&args[2..], dc)
+        };
+        let mut out = Vec::with_capacity(len - actual_delete + insert_items.len());
+        for i in 0..actual_start { out.push(get(&o, &Value::Number(i as f64))?); }
+        out.extend_from_slice(insert_items);
+        for i in (actual_start + actual_delete)..len { out.push(get(&o, &Value::Number(i as f64))?); }
+        Ok(Value::array(out))
+    }).with_builtin_signature("toSpliced", 2));
+
+    p.insert_hidden(js("with"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let len = array_like_len(&o)?;
+        let n = to_number(&argument(args, 0))?.trunc();
+        let idx = if n.is_nan() { 0.0 } else if n < 0.0 { len as f64 + n } else { n };
+        if idx < 0.0 || idx >= len as f64 {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid index in Array.prototype.with")));
+        }
+        let idx = idx as usize;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(if i == idx { argument(args, 1) } else { get(&o, &Value::Number(i as f64))? });
+        }
+        Ok(Value::array(out))
+    }).with_builtin_signature("with", 2));
+
+    for (name, kind) in [("values", 0u8), ("keys", 1), ("entries", 2)] {
+        p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, _| {
+            let o = object_receiver(r)?;
+            if kind == 0 {
+                return Ok(make_array_iterator(o));
+            }
+            let len = array_like_len(&o)?;
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                if kind == 1 {
+                    items.push(Value::Number(i as f64));
+                } else {
+                    let v = get(&o, &Value::Number(i as f64))?;
+                    items.push(Value::array(vec![Value::Number(i as f64), v]));
+                }
+            }
+            Ok(make_array_iterator(Value::array(items)))
+        }).with_builtin_signature(name, 0));
+    }
+}
+
+fn install_extra_string_methods(p: &mut ObjectStorage) {
+    let js = |s: &str| JsText::Owned(Rc::new(s.encode_utf16().collect()));
+    let str_this = |r: Value| -> JsResult<Vec<u16>> {
+        if matches!(r, Value::Undefined | Value::Null) {
+            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype method called on null or undefined")));
+        }
+        to_string(r)?.primitive_text()
+    };
+
+    for (name, len) in [("charAt", 1u8), ("charCodeAt", 1), ("indexOf", 1), ("lastIndexOf", 1), ("startsWith", 1), ("endsWith", 1), ("includes", 1), ("replaceAll", 2), ("slice", 2), ("split", 2), ("substring", 2), ("trim", 0)] {
+        p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
+            let s = str_this(r)?;
+            MethodCall::Intrinsic { receiver: Value::text(&s), name }.invoke(args.to_vec())
+        }).with_builtin_signature(name, len));
+    }
+
+    p.insert_hidden(js("at"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let n = to_number(&argument(args, 0))?.trunc();
+        let k = if n.is_nan() { 0.0 } else if n < 0.0 { s.len() as f64 + n } else { n };
+        if k < 0.0 || k >= s.len() as f64 {
+            Ok(Value::Undefined)
+        } else {
+            Ok(Value::text(&[s[k as usize]]))
+        }
+    }).with_builtin_signature("at", 1));
+
+    p.insert_hidden(js("codePointAt"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let pos = to_number(&argument(args, 0))?.trunc();
+        if pos.is_nan() || pos < 0.0 || pos >= s.len() as f64 {
+            return Ok(Value::Undefined);
+        }
+        let i = pos as usize;
+        let first = s[i];
+        if (0xD800..=0xDBFF).contains(&first) && i + 1 < s.len() {
+            let second = s[i + 1];
+            if (0xDC00..=0xDFFF).contains(&second) {
+                let cp = ((first as u32 - 0xD800) << 10) + (second as u32 - 0xDC00) + 0x10000;
+                return Ok(Value::Number(cp as f64));
+            }
+        }
+        Ok(Value::Number(first as f64))
+    }).with_builtin_signature("codePointAt", 1));
+
+    p.insert_hidden(js("concat"), Value::compiled_function(false, move |r, _, args| {
+        let mut s = str_this(r)?;
+        for a in args {
+            s.extend_from_slice(&to_string(a.clone())?.primitive_text()?);
+        }
+        Ok(Value::text(&s))
+    }).with_builtin_signature("concat", 1));
+
+    p.insert_hidden(js("repeat"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let n = to_number(&argument(args, 0))?.trunc();
+        if n < 0.0 || n.is_infinite() {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid count value in String.prototype.repeat")));
+        }
+        let count = if n.is_nan() { 0 } else { n as usize };
+        if s.is_empty() || count == 0 {
+            return Ok(Value::text(&[]));
+        }
+        let mut out = Vec::with_capacity(s.len().saturating_mul(count));
+        for _ in 0..count { out.extend_from_slice(&s); }
+        Ok(Value::text(&out))
+    }).with_builtin_signature("repeat", 1));
+
+    p.insert_hidden(js("toLowerCase"), Value::compiled_function(false, move |r, _, _| {
+        let s = String::from_utf16_lossy(&str_this(r)?).to_lowercase();
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toLowerCase", 0));
+
+    p.insert_hidden(js("toUpperCase"), Value::compiled_function(false, move |r, _, _| {
+        let s = String::from_utf16_lossy(&str_this(r)?).to_uppercase();
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toUpperCase", 0));
+
+    let trim_start_fn = Value::compiled_function(false, move |r, _, _| {
+        let s = str_this(r)?;
+        let start = s.iter().position(|&c| !char::from_u32(c as u32).is_some_and(char::is_whitespace)).unwrap_or(s.len());
+        Ok(Value::text(&s[start..]))
+    }).with_builtin_signature("trimStart", 0);
+    p.insert_hidden(js("trimStart"), trim_start_fn.clone());
+    p.insert_hidden(js("trimLeft"), trim_start_fn);
+
+    let trim_end_fn = Value::compiled_function(false, move |r, _, _| {
+        let s = str_this(r)?;
+        let end = s.iter().rposition(|&c| !char::from_u32(c as u32).is_some_and(char::is_whitespace)).map_or(0, |i| i + 1);
+        Ok(Value::text(&s[..end]))
+    }).with_builtin_signature("trimEnd", 0);
+    p.insert_hidden(js("trimEnd"), trim_end_fn.clone());
+    p.insert_hidden(js("trimRight"), trim_end_fn);
+
+    for (name, is_start) in [("padStart", true), ("padEnd", false)] {
+        p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
+            let s = str_this(r)?;
+            let max_len = to_number(&argument(args, 0))?.trunc();
+            if max_len.is_nan() || max_len <= s.len() as f64 {
+                return Ok(Value::text(&s));
+            }
+            let max_len = max_len as usize;
+            let fill = match args.get(1) {
+                None | Some(Value::Undefined) => vec![32u16],
+                Some(v) => to_string(v.clone())?.primitive_text()?,
+            };
+            if fill.is_empty() {
+                return Ok(Value::text(&s));
+            }
+            let pad_len = max_len - s.len();
+            let mut pad = Vec::with_capacity(pad_len);
+            while pad.len() < pad_len {
+                let take = (pad_len - pad.len()).min(fill.len());
+                pad.extend_from_slice(&fill[..take]);
+            }
+            let mut out = Vec::with_capacity(max_len);
+            if is_start {
+                out.extend_from_slice(&pad);
+                out.extend_from_slice(&s);
+            } else {
+                out.extend_from_slice(&s);
+                out.extend_from_slice(&pad);
+            }
+            Ok(Value::text(&out))
+        }).with_builtin_signature(name, 1));
+    }
+
+    p.insert_hidden(js("isWellFormed"), Value::compiled_function(false, move |r, _, _| {
+        let s = str_this(r)?;
+        Ok(Value::Bool(std::char::decode_utf16(s.iter().copied()).all(|c| c.is_ok())))
+    }).with_builtin_signature("isWellFormed", 0));
+
+    p.insert_hidden(js("toWellFormed"), Value::compiled_function(false, move |r, _, _| {
+        let s = str_this(r)?;
+        let mut out = Vec::with_capacity(s.len());
+        for c in std::char::decode_utf16(s.iter().copied()) {
+            let ch = c.unwrap_or('\u{FFFD}');
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+        Ok(Value::text(&out))
+    }).with_builtin_signature("toWellFormed", 0));
+
+    p.insert_hidden(js("normalize"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        if let Some(form) = args.first().filter(|a| !matches!(a, Value::Undefined)) {
+            let f = to_string(form.clone())?.primitive_text()?;
+            let f_str = String::from_utf16_lossy(&f);
+            if !matches!(f_str.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                return Err(JsError::Thrown(Value::error("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")));
+            }
+        }
+        Ok(Value::text(&s))
+    }).with_builtin_signature("normalize", 0));
+
+    p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let re_arg = argument(args, 0);
+        if let Value::RegExp(_) = &re_arg {
+            let sym_match = get(&re_arg, &Value::Symbol(SYM_MATCH))?;
+            if sym_match.is_callable() {
+                return sym_match.call_with_receiver(re_arg, &[Value::text(&s)]);
+            }
+        }
+        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
+        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect())])?;
+        let sym_match = get(&re, &Value::Symbol(SYM_MATCH))?;
+        sym_match.call_with_receiver(re, &[Value::text(&s)])
+    }).with_builtin_signature("match", 1));
+
+    p.insert_hidden(js("search"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let re_arg = argument(args, 0);
+        if let Value::RegExp(_) = &re_arg {
+            let sym_search = get(&re_arg, &Value::Symbol(SYM_SEARCH))?;
+            if sym_search.is_callable() {
+                return sym_search.call_with_receiver(re_arg, &[Value::text(&s)]);
+            }
+        }
+        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
+        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect())])?;
+        let sym_search = get(&re, &Value::Symbol(SYM_SEARCH))?;
+        sym_search.call_with_receiver(re, &[Value::text(&s)])
+    }).with_builtin_signature("search", 1));
+
+    p.insert_hidden(js("replace"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let search = argument(args, 0);
+        let replace_val = argument(args, 1);
+        if let Value::RegExp(_) = &search {
+            let sym_rep = get(&search, &Value::Symbol(SYM_REPLACE))?;
+            if sym_rep.is_callable() {
+                return sym_rep.call_with_receiver(search, &[Value::text(&s), replace_val]);
+            }
+        }
+        let pat = to_string(search)?.primitive_text()?;
+        let pos = if pat.is_empty() { Some(0) } else { s.windows(pat.len()).position(|w| w == pat.as_slice()) };
+        let Some(idx) = pos else { return Ok(Value::text(&s)); };
+        let repl = if replace_val.is_callable() {
+            let m = Value::text(&pat);
+            let res = replace_val.call(&[m, Value::Number(idx as f64), Value::text(&s)])?;
+            to_string(res)?.primitive_text()?
+        } else {
+            to_string(replace_val)?.primitive_text()?
+        };
+        let mut out = Vec::with_capacity(s.len() - pat.len() + repl.len());
+        out.extend_from_slice(&s[..idx]);
+        out.extend_from_slice(&repl);
+        out.extend_from_slice(&s[idx + pat.len()..]);
+        Ok(Value::text(&out))
+    }).with_builtin_signature("replace", 2));
 }

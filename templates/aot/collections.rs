@@ -315,7 +315,42 @@ fn make_map_intrinsics() -> (ObjectHandle, Value) {
         Ok(map_val)
     }).with_builtin_signature("Map", 0);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -386,6 +421,182 @@ fn make_set_intrinsics() -> (ObjectHandle, Value) {
     let values_fn = proto.get(&"values".encode_utf16().collect::<Vec<_>>()).unwrap().clone();
     proto.symbols.get_or_insert_with(Default::default).define_data(SYM_ITERATOR, values_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
     proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("Set".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+
+    struct SetRecord {
+        set: Value,
+        size: f64,
+        has: Value,
+        keys: Value,
+    }
+    fn get_set_record(obj: Value) -> JsResult<SetRecord> {
+        if !obj.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Argument must be an object")));
+        }
+        let raw_size = super::get(&obj, &Value::text_vec("size".encode_utf16().collect()))?;
+        let num_size = super::to_number(&raw_size)?;
+        if num_size.is_nan() {
+            return Err(JsError::Thrown(Value::error("TypeError", "size is NaN")));
+        }
+        let size = num_size.trunc();
+        if size < 0.0 {
+            return Err(JsError::Thrown(Value::error("RangeError", "size cannot be negative")));
+        }
+        let has = super::get(&obj, &Value::text_vec("has".encode_utf16().collect()))?;
+        if !has.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", "has must be callable")));
+        }
+        let keys = super::get(&obj, &Value::text_vec("keys".encode_utf16().collect()))?;
+        if !keys.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", "keys must be callable")));
+        }
+        Ok(SetRecord { set: obj, size, has, keys })
+    }
+    fn get_keys_iter(rec: &SetRecord) -> JsResult<super::IteratorRecord> {
+        let iter = rec.keys.clone().call_with_receiver(rec.set.clone(), &[])?;
+        if !iter.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "keys() must return an object")));
+        }
+        let next = super::get(&iter, &Value::text_vec("next".encode_utf16().collect()))?;
+        Ok(super::IteratorRecord::from_parts(iter, next))
+    }
+    fn make_set_from_vec(entries: Vec<Value>) -> Value {
+        let set = Rc::new(RefCell::new(SetData {
+            entries,
+            properties: RefCell::new(ObjectStorage { prototype: Some(set_prototype()), ..ObjectStorage::default() }),
+        }));
+        gc::register_set(&set);
+        Value::Set(set)
+    }
+
+    proto.insert_hidden(js_text("union"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.union requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let mut iter = get_keys_iter(&rec)?;
+        let mut out = s.borrow().entries.clone();
+        while let Some(v) = iter.step()? {
+            if !out.iter().any(|ev| same_value_zero(ev, &v)) {
+                out.push(v);
+            }
+        }
+        Ok(make_set_from_vec(out))
+    }).with_builtin_signature("union", 1));
+
+    proto.insert_hidden(js_text("intersection"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.intersection requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let this_entries = s.borrow().entries.clone();
+        let mut out = Vec::new();
+        if (this_entries.len() as f64) <= rec.size {
+            for e in this_entries {
+                if rec.has.clone().call_with_receiver(rec.set.clone(), &[e.clone()])?.truthy()
+                    && !out.iter().any(|ev| same_value_zero(ev, &e))
+                {
+                    out.push(e);
+                }
+            }
+        } else {
+            let mut iter = get_keys_iter(&rec)?;
+            while let Some(v) = iter.step()? {
+                if s.borrow().entries.iter().any(|ev| same_value_zero(ev, &v))
+                    && !out.iter().any(|ev| same_value_zero(ev, &v))
+                {
+                    out.push(v);
+                }
+            }
+        }
+        Ok(make_set_from_vec(out))
+    }).with_builtin_signature("intersection", 1));
+
+    proto.insert_hidden(js_text("difference"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.difference requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let mut out = s.borrow().entries.clone();
+        if (out.len() as f64) <= rec.size {
+            let mut kept = Vec::new();
+            for e in out {
+                if !rec.has.clone().call_with_receiver(rec.set.clone(), &[e.clone()])?.truthy() {
+                    kept.push(e);
+                }
+            }
+            out = kept;
+        } else {
+            let mut iter = get_keys_iter(&rec)?;
+            while let Some(v) = iter.step()? {
+                out.retain(|ev| !same_value_zero(ev, &v));
+            }
+        }
+        Ok(make_set_from_vec(out))
+    }).with_builtin_signature("difference", 1));
+
+    proto.insert_hidden(js_text("symmetricDifference"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.symmetricDifference requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let mut iter = get_keys_iter(&rec)?;
+        let base = s.borrow().entries.clone();
+        let mut out = base.clone();
+        while let Some(v) = iter.step()? {
+            if let Some(pos) = out.iter().position(|ev| same_value_zero(ev, &v)) {
+                out.remove(pos);
+            } else if !base.iter().any(|ev| same_value_zero(ev, &v)) {
+                out.push(v);
+            }
+        }
+        Ok(make_set_from_vec(out))
+    }).with_builtin_signature("symmetricDifference", 1));
+
+    proto.insert_hidden(js_text("isSubsetOf"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.isSubsetOf requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let this_entries = s.borrow().entries.clone();
+        if (this_entries.len() as f64) > rec.size {
+            return Ok(Value::Bool(false));
+        }
+        for e in this_entries {
+            if !rec.has.clone().call_with_receiver(rec.set.clone(), &[e])?.truthy() {
+                return Ok(Value::Bool(false));
+            }
+        }
+        Ok(Value::Bool(true))
+    }).with_builtin_signature("isSubsetOf", 1));
+
+    proto.insert_hidden(js_text("isSupersetOf"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.isSupersetOf requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let len = s.borrow().entries.len() as f64;
+        if len < rec.size {
+            return Ok(Value::Bool(false));
+        }
+        let mut iter = get_keys_iter(&rec)?;
+        while let Some(v) = iter.step()? {
+            if !s.borrow().entries.iter().any(|ev| same_value_zero(ev, &v)) {
+                let _ = iter.close();
+                return Ok(Value::Bool(false));
+            }
+        }
+        Ok(Value::Bool(true))
+    }).with_builtin_signature("isSupersetOf", 1));
+
+    proto.insert_hidden(js_text("isDisjointFrom"), Value::compiled_function(false, |r, _, args| {
+        let Value::Set(s) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.isDisjointFrom requires a Set"))); };
+        let rec = get_set_record(argument(args, 0))?;
+        let this_entries = s.borrow().entries.clone();
+        if (this_entries.len() as f64) <= rec.size {
+            for e in this_entries {
+                if rec.has.clone().call_with_receiver(rec.set.clone(), &[e])?.truthy() {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        } else {
+            let mut iter = get_keys_iter(&rec)?;
+            while let Some(v) = iter.step()? {
+                if s.borrow().entries.iter().any(|ev| same_value_zero(ev, &v)) {
+                    let _ = iter.close();
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+        Ok(Value::Bool(true))
+    }).with_builtin_signature("isDisjointFrom", 1));
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
@@ -410,7 +621,42 @@ fn make_set_intrinsics() -> (ObjectHandle, Value) {
         Ok(set_val)
     }).with_builtin_signature("Set", 0);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -495,7 +741,42 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::WeakMap(wm))
     }).with_builtin_signature("WeakMap", 0);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -561,7 +842,42 @@ fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::WeakSet(ws))
     }).with_builtin_signature("WeakSet", 0);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -586,7 +902,42 @@ fn make_weakref_intrinsics() -> (ObjectHandle, Value) {
         })))
     }).with_builtin_signature("WeakRef", 1);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -655,7 +1006,42 @@ fn make_finalization_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::FinalizationRegistry(reg))
     }).with_builtin_signature("FinalizationRegistry", 1);
     if let Value::Function(f) = &mut ctor {
-        f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
+            let items = argument(args, 0);
+            let cb = argument(args, 1);
+            if !cb.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.groupBy callback must be callable")));
+            }
+            let mut iter = get_iterator(&items)?;
+            let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(item) = iter.step()? {
+                let mut key = match cb.clone().call(&[item.clone(), Value::Number(idx as f64)]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = iter.close();
+                        return Err(e);
+                    }
+                };
+                if matches!(key, Value::Number(n) if n == 0.0) {
+                    key = Value::Number(0.0); // canonicalize -0
+                }
+                if let Some((_, list)) = groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                    list.push(item);
+                } else {
+                    groups.push((key, vec![item]));
+                }
+                idx += 1;
+            }
+            let map = Rc::new(RefCell::new(MapData {
+                entries: groups.into_iter().map(|(k, v)| (k, Value::array(v))).collect(),
+                properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            }));
+            gc::register_map(&map);
+            Ok(Value::Map(map))
+        }).with_builtin_signature("groupBy", 2));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
