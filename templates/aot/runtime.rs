@@ -2405,7 +2405,7 @@ fn lookup_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnP
 
 fn lookup_prototype(target: &Value) -> JsResult<Value> {
     match target {
-        Value::Promise(_) => Ok(object_prototype()),
+        Value::Promise(_) => Ok(promise::promise_prototype()),
         _ => get_prototype_of(target.clone()),
     }
 }
@@ -6913,6 +6913,25 @@ pub fn has_private_field(target: &Value, id: u64) -> JsResult<bool> {
             || n.as_ref().and_then(|n| n.private_accessors.as_ref()).is_some_and(|a| a.contains_key(&id)));
     }
     Ok(false)
+}
+
+pub fn concat_strings(parts: &[Value]) -> JsResult<Value> {
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend_from_slice(&p.primitive_text()?);
+    }
+    Ok(Value::text(&out))
+}
+
+pub fn freeze_array(arr: &Value) -> JsResult<()> {
+    let _ = set_integrity_level(arr.clone(), true)?;
+    Ok(())
+}
+
+pub fn set_template_raw(tmpl: &Value, raw: Value) -> JsResult<()> {
+    define_literal_property(tmpl, OwnedPropKey::Text(JsText::Owned(Rc::new("raw".encode_utf16().collect()))), raw, false)?;
+    let _ = set_integrity_level(tmpl.clone(), true)?;
+    Ok(())
 }
 
 pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {

@@ -3577,6 +3577,63 @@ impl<'a> Compiler<'a> {
                 let rhs = self.expression(b.rhs(), locals)?;
                 format!("Value::Bool(runtime::has_private_field(&({rhs}), {id})?)")
             }
+            Expression::TemplateLiteral(tmpl) => {
+                let mut parts = Vec::new();
+                for elem in tmpl.elements() {
+                    match elem {
+                        boa_ast::expression::literal::TemplateElement::String(sym) => {
+                            let s = self.text(*sym);
+                            if !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                        boa_ast::expression::literal::TemplateElement::Expr(e) => {
+                            let ev = self.expression(e, locals)?;
+                            parts.push(format!("runtime::to_string({ev})?"));
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    "Value::static_text(&[])".into()
+                } else if parts.len() == 1 {
+                    parts.into_iter().next().unwrap()
+                } else {
+                    format!("runtime::concat_strings(&[{}])?", parts.join(", "))
+                }
+            }
+            Expression::TaggedTemplate(tagged) => {
+                let mut cooked_parts = Vec::new();
+                for c in tagged.cookeds() {
+                    match c {
+                        Some(sym) => cooked_parts.push(self.text(*sym)),
+                        None => cooked_parts.push("Value::Undefined".into()),
+                    }
+                }
+                let mut raw_parts = Vec::new();
+                for r in tagged.raws() {
+                    raw_parts.push(self.text(*r));
+                }
+                let mut arg_exprs = Vec::new();
+                for e in tagged.exprs() {
+                    arg_exprs.push(self.expression(e, locals)?);
+                }
+                let tag_call = match unwrap_parens_expr(tagged.tag()) {
+                    Expression::PropertyAccess(prop) => {
+                        let (recv, key) = self.property(prop, locals)?;
+                        format!("{{ let _recv = {recv}; let _key = {key}; let _fn = runtime::get(&_recv, &_key)?; _fn.call_with_receiver(_recv, &_targs)? }}")
+                    }
+                    other => {
+                        let callee = self.expression(other, locals)?;
+                        format!("({callee}).call(&_targs)?")
+                    }
+                };
+                format!(
+                    "{{ let _raw = Value::array(vec![{}]); runtime::freeze_array(&_raw)?; let _tmpl = Value::array(vec![{}]); runtime::set_template_raw(&_tmpl, _raw)?; let mut _targs = vec![_tmpl]; _targs.extend([{}]); {tag_call} }}",
+                    raw_parts.join(", "),
+                    cooked_parts.join(", "),
+                    arg_exprs.join(", "),
+                )
+            }
             Expression::Yield(yield_expr) => {
                 let target = yield_expr.target()
                     .map(|e| self.expression(e, locals))
