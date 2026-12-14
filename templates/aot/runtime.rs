@@ -2372,9 +2372,6 @@ pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsRes
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
-    if matches!(target, Value::Promise(_)) && matches!(key.as_ref(), PropKey::Text(t) if t == [116, 104, 101, 110]) {
-        return Ok(PROMISE_THEN.with(Clone::clone));
-    }
     let Some(property) = lookup_property_key(target, key.as_ref())? else {
         return Ok(Value::Undefined);
     };
@@ -3075,6 +3072,7 @@ fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
         Value::DataView(dv) => Some(&dv.properties),
         Value::RegExp(re) => Some(&re.properties),
         Value::Date(d) => Some(&d.properties),
+        Value::Promise(p) => Some(&p.0.properties),
         Value::Map(m) => None, // handled via RefCell borrow below when needed
         _ => None,
     }
@@ -3272,6 +3270,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
         Value::Array(_) => Ok(array_prototype()),
         Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
+        Value::Promise(p) => Ok(p.0.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::TypedArray(ta) => Ok(ta.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::DataView(dv) => Ok(dv.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
@@ -4281,7 +4280,7 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         return Ok(MethodCall::Property { receiver, callee });
     }
     let is_intrinsic = match receiver {
-        Value::Array(_) | Value::Promise(_) => !matches!(name, "join" | "toString" | "toLocaleString" | "propertyIsEnumerable"),
+        Value::Array(_) => !matches!(name, "join" | "toString" | "toLocaleString" | "propertyIsEnumerable"),
         Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"),
         _ => false,
     };

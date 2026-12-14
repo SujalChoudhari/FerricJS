@@ -3515,6 +3515,9 @@ impl<'a> Compiler<'a> {
                             self.vm_needs_parser.set(true);
                             "Value::compiled_function(false, |_, _, args| ferric_vm::indirect_eval(args))".into()
                         }
+                        Some("eval") if self.shared_bindings => {
+                            "Value::compiled_function(false, |_, _, _| Err(\"runtime-created JavaScript source is outside the native subset\".into()))".into()
+                        }
                         Some(ctor_name) if self.allow_ferric_vm && dynamic_function_kind(ctor_name).is_some() => {
                             let kind = dynamic_function_kind(ctor_name).unwrap();
                             self.uses_ferric_vm.set(true);

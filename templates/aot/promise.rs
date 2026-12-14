@@ -49,8 +49,25 @@ struct PromiseState {
     reactions: Vec<Reaction>,
 }
 
-#[derive(Clone, Default)]
-pub struct PromiseHandle(Rc<RefCell<PromiseState>>);
+pub struct PromiseInner {
+    state: RefCell<PromiseState>,
+    pub properties: RefCell<super::ObjectStorage>,
+}
+
+#[derive(Clone)]
+pub struct PromiseHandle(pub Rc<PromiseInner>);
+
+impl Default for PromiseHandle {
+    fn default() -> Self {
+        Self(Rc::new(PromiseInner {
+            state: RefCell::default(),
+            properties: RefCell::new(super::ObjectStorage {
+                prototype: Some(promise_prototype()),
+                ..super::ObjectStorage::default()
+            }),
+        }))
+    }
+}
 
 impl PromiseHandle {
     pub fn same(&self, other: &Self) -> bool {
@@ -58,7 +75,7 @@ impl PromiseHandle {
     }
 
     fn react(&self, reaction: Reaction) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.state.borrow_mut();
         if let Some(outcome) = state.outcome.clone() {
             drop(state);
             reaction.schedule(outcome);
@@ -72,7 +89,7 @@ impl PromiseHandle {
     }
 
     fn settle(&self, outcome: JsResult<Value>) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.state.borrow_mut();
         if state.outcome.is_some() {
             return;
         }
@@ -261,6 +278,7 @@ impl Future for AwaitValue {
         }
         self.promise
             .0
+            .state
             .borrow()
             .outcome
             .clone()
@@ -779,7 +797,7 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
                 Ok(k) => k,
                 Err(e) => return if_abrupt_reject(e, &rej, cap_p),
             };
-            let out_obj = Value::object();
+            let out_obj = super::object_create(Value::Null)?;
             let remaining = Rc::new(Cell::new(1usize));
             for k in keys {
                 let pk = match super::property_key(k.clone()) {
@@ -843,7 +861,7 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
                 Ok(k) => k,
                 Err(e) => return if_abrupt_reject(e, &rej, cap_p),
             };
-            let out_obj = Value::object();
+            let out_obj = super::object_create(Value::Null)?;
             let remaining = Rc::new(Cell::new(1usize));
             for k in keys {
                 let pk = match super::property_key(k.clone()) {
