@@ -527,11 +527,75 @@ fn make_typed_array_base() -> (ObjectHandle, Value) {
         Err(JsError::Thrown(Value::error("TypeError", "Abstract class TypedArray not directly constructable")))
     }).with_builtin_signature("TypedArray", 0);
     if let Value::Function(function) = &mut ctor {
-        function.properties.borrow_mut().define_data(
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
             JsText::Static(super::PROTOTYPE_KEY),
             Value::Object(proto_handle.clone()),
             PropertyAttributes { writable: false, enumerable: false, configurable: false },
         );
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |r, _, args| {
+            if !r.is_constructor() {
+                return Err(JsError::Thrown(Value::error("TypeError", "TypedArray.from requires a constructor")));
+            }
+            let source = argument(args, 0);
+            let mapfn = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let mapping = if matches!(mapfn, Value::Undefined) {
+                false
+            } else {
+                if !mapfn.is_callable() {
+                    return Err(JsError::Thrown(Value::error("TypeError", "TypedArray.from mapfn is not callable")));
+                }
+                true
+            };
+            let this_arg = argument(args, 2);
+            let iter_method = get(&source, &Value::Symbol(super::SYM_ITERATOR))?;
+            let values = if !matches!(iter_method, Value::Undefined | Value::Null) {
+                let mut iter = get_iterator(&source)?;
+                let mut v = Vec::new();
+                while let Some(item) = iter.step()? {
+                    v.push(item);
+                }
+                v
+            } else {
+                let obj = super::object_receiver(source)?;
+                let len = super::to_length(&get(&obj, &Value::static_text(super::LENGTH_KEY))?)?;
+                if len > 67_108_864 {
+                    return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array length")));
+                }
+                let mut v = Vec::with_capacity(len as usize);
+                for k in 0..len {
+                    v.push(get(&obj, &Value::Number(k as f64))?);
+                }
+                v
+            };
+            let len = values.len();
+            let target = r.construct(&[Value::Number(len as f64)])?;
+            if !matches!(target, Value::TypedArray(_)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "TypedArray.from constructor must return a TypedArray")));
+            }
+            for (k, val) in values.into_iter().enumerate() {
+                let mapped = if mapping {
+                    mapfn.clone().call_with_receiver(this_arg.clone(), &[val, Value::Number(k as f64)])?
+                } else {
+                    val
+                };
+                super::set_property(&target, &Value::Number(k as f64), mapped, true)?;
+            }
+            Ok(target)
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("of"), Value::compiled_function(false, |r, _, args| {
+            if !r.is_constructor() {
+                return Err(JsError::Thrown(Value::error("TypeError", "TypedArray.of requires a constructor")));
+            }
+            let target = r.construct(&[Value::Number(args.len() as f64)])?;
+            if !matches!(target, Value::TypedArray(_)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "TypedArray.of constructor must return a TypedArray")));
+            }
+            for (k, val) in args.iter().enumerate() {
+                super::set_property(&target, &Value::Number(k as f64), val.clone(), true)?;
+            }
+            Ok(target)
+        }).with_builtin_signature("of", 0));
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
@@ -556,7 +620,8 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                 return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {} requires 'new'", kind.name()))));
             }
             let first = argument(args, 0);
-            let proto_val = typed_array_prototype(kind);
+            let custom_proto = get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+            let proto_val = if custom_proto.is_object() { custom_proto } else { typed_array_prototype(kind) };
             match first {
                 Value::ArrayBuffer(buf) => {
                     if buf.detached.get() {
@@ -614,11 +679,15 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                 }
                 other if other.is_object() => {
                     let mut items = Vec::new();
-                    if matches!(get(&other, &Value::Symbol(super::SYM_ITERATOR))?, Value::Function(_)) {
+                    let iter_fn = get(&other, &Value::Symbol(super::SYM_ITERATOR))?;
+                    if !matches!(iter_fn, Value::Undefined | Value::Null) {
                         let mut iter = get_iterator(&other)?;
                         while let Some(v) = iter.step()? { items.push(v); }
                     } else {
                         let len = super::to_length(&get(&other, &Value::static_text(super::LENGTH_KEY))?)?;
+                        if len > 67_108_864 {
+                            return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array length")));
+                        }
                         for i in 0..len {
                             items.push(get(&other, &Value::Number(i as f64))?);
                         }
@@ -644,6 +713,9 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                 }
                 other => {
                     let len = super::to_index(&other)? as usize;
+                    if len > 67_108_864 {
+                        return Err(JsError::Thrown(Value::error("RangeError", "Invalid typed array length")));
+                    }
                     let buf = Rc::new(ArrayBufferData {
                         bytes: RefCell::new(vec![0u8; len * kind.element_size()]),
                         detached: Cell::new(false),
@@ -882,7 +954,8 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         })))
     }).with_builtin_signature("DataView", 1);
     if let Value::Function(function) = &mut ctor {
-        function.properties.borrow_mut().define_data(
+        let mut props = function.properties.borrow_mut();
+        props.define_data(
             JsText::Static(super::PROTOTYPE_KEY),
             Value::Object(proto_handle.clone()),
             PropertyAttributes { writable: false, enumerable: false, configurable: false },
