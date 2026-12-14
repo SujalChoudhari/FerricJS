@@ -425,6 +425,7 @@ pub struct ObjectStorage {
     accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
     symbols: Option<Box<SymbolStorage>>,
     private_fields: Option<Box<HashMap<u64, Value, FxBuildHasher>>>,
+    private_accessors: Option<Box<HashMap<u64, (Option<Value>, Option<Value>), FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
@@ -6803,32 +6804,96 @@ pub fn define_private_field(target: &Value, id: u64, value: Value) -> JsResult<(
     Err(JsError::Thrown(Value::error("TypeError", "Cannot set private field on non-object")))
 }
 
-pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
-    if let Some(storage) = ordinary_storage(target)
-        && let Some(val) = storage.borrow().private_fields.as_ref().and_then(|f| f.get(&id)).cloned()
-    {
-        return Ok(val);
+pub fn define_private_accessor(target: &Value, id: u64, method: Value, is_getter: bool) -> JsResult<()> {
+    let mut apply = |storage: &mut ObjectStorage| -> JsResult<()> {
+        if storage.private_fields.as_ref().is_some_and(|f| f.contains_key(&id)) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private field twice on the same object")));
+        }
+        let accessors = storage.private_accessors.get_or_insert_with(Default::default);
+        let entry = accessors.entry(id).or_insert((None, None));
+        if is_getter {
+            if entry.0.is_some() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private getter twice on the same object")));
+            }
+            entry.0 = Some(method);
+        } else {
+            if entry.1.is_some() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private setter twice on the same object")));
+            }
+            entry.1 = Some(method);
+        }
+        Ok(())
+    };
+    if let Some(storage) = ordinary_storage(target) {
+        return apply(&mut storage.borrow_mut());
     }
-    if let Value::Array(arr) = target
-        && let Some(val) = arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).and_then(|f| f.get(&id)).cloned()
-    {
-        return Ok(val);
+    if let Value::Array(arr) = target {
+        let mut named = arr.0.named.borrow_mut();
+        return apply(named.get_or_insert_with(Default::default));
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "Cannot set private accessor on non-object")))
+}
+
+pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
+    if let Some(storage) = ordinary_storage(target) {
+        let s = storage.borrow();
+        if let Some(val) = s.private_fields.as_ref().and_then(|f| f.get(&id)).cloned() {
+            return Ok(val);
+        }
+        if let Some((getter, _)) = s.private_accessors.as_ref().and_then(|a| a.get(&id)).cloned() {
+            drop(s);
+            let Some(g) = getter else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Private field was defined without a getter")));
+            };
+            return g.call_with_receiver(target.clone(), &[]);
+        }
+    }
+    if let Value::Array(arr) = target {
+        let n = arr.0.named.borrow();
+        if let Some(val) = n.as_ref().and_then(|n| n.private_fields.as_ref()).and_then(|f| f.get(&id)).cloned() {
+            return Ok(val);
+        }
+        if let Some((getter, _)) = n.as_ref().and_then(|n| n.private_accessors.as_ref()).and_then(|a| a.get(&id)).cloned() {
+            drop(n);
+            let Some(g) = getter else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Private field was defined without a getter")));
+            };
+            return g.call_with_receiver(target.clone(), &[]);
+        }
     }
     Err(JsError::Thrown(Value::error("TypeError", "Cannot read private member from an object whose class did not declare it")))
 }
 
 pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Value> {
-    if let Some(storage) = ordinary_storage(target)
-        && let Some(slot) = storage.borrow_mut().private_fields.as_mut().and_then(|f| f.get_mut(&id))
-    {
-        *slot = value.clone();
-        return Ok(value);
+    if let Some(storage) = ordinary_storage(target) {
+        let mut s = storage.borrow_mut();
+        if let Some(slot) = s.private_fields.as_mut().and_then(|f| f.get_mut(&id)) {
+            *slot = value.clone();
+            return Ok(value);
+        }
+        if let Some((_, setter)) = s.private_accessors.as_ref().and_then(|a| a.get(&id)).cloned() {
+            drop(s);
+            let Some(setter) = setter else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Private field was defined without a setter")));
+            };
+            setter.call_with_receiver(target.clone(), &[value.clone()])?;
+            return Ok(value);
+        }
     }
-    if let Value::Array(arr) = target
-        && let Some(slot) = arr.0.named.borrow_mut().as_mut().and_then(|n| n.private_fields.as_mut()).and_then(|f| f.get_mut(&id))
-    {
-        *slot = value.clone();
-        return Ok(value);
+    if let Value::Array(arr) = target {
+        let mut n = arr.0.named.borrow_mut();
+        if let Some(slot) = n.as_mut().and_then(|n| n.private_fields.as_mut()).and_then(|f| f.get_mut(&id)) {
+            *slot = value.clone();
+            return Ok(value);
+        }
+        if let Some((_, setter)) = n.as_ref().and_then(|n| n.private_accessors.as_ref()).and_then(|a| a.get(&id)).cloned() {
+            drop(n);
+            let Some(setter) = setter else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Private field was defined without a setter")));
+            };
+            setter.call_with_receiver(target.clone(), &[value.clone()])?;
+            return Ok(value);
+        }
     }
     Err(JsError::Thrown(Value::error("TypeError", "Cannot write private member to an object whose class did not declare it")))
 }
@@ -6838,10 +6903,14 @@ pub fn has_private_field(target: &Value, id: u64) -> JsResult<bool> {
         return Err(JsError::Thrown(Value::error("TypeError", "Cannot use 'in' operator to search for private field in non-object")));
     }
     if let Some(storage) = ordinary_storage(target) {
-        return Ok(storage.borrow().private_fields.as_ref().is_some_and(|f| f.contains_key(&id)));
+        let s = storage.borrow();
+        return Ok(s.private_fields.as_ref().is_some_and(|f| f.contains_key(&id))
+            || s.private_accessors.as_ref().is_some_and(|a| a.contains_key(&id)));
     }
     if let Value::Array(arr) = target {
-        return Ok(arr.0.named.borrow().as_ref().and_then(|n| n.private_fields.as_ref()).is_some_and(|f| f.contains_key(&id)));
+        let n = arr.0.named.borrow();
+        return Ok(n.as_ref().and_then(|n| n.private_fields.as_ref()).is_some_and(|f| f.contains_key(&id))
+            || n.as_ref().and_then(|n| n.private_accessors.as_ref()).is_some_and(|a| a.contains_key(&id)));
     }
     Ok(false)
 }

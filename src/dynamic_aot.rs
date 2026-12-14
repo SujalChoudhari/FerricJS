@@ -3729,7 +3729,7 @@ impl<'a> Compiler<'a> {
                     format!("vec![{}]", list.join(", "))
                 };
                 format!(
-                    "{{ let super_args = {args}; let res = {super_ctor}.clone().construct_with_target(&js_new_target, &super_args)?; js_this_slot = Some(res.clone()); __init_fields(&res)?; res }}"
+                    "{{ let super_args = {args}; let res = {super_ctor}.clone().construct_with_target(&js_new_target, &super_args)?; js_this_slot = Some(res.clone()); (std::rc::Rc::clone(&__init_fields))(&res)?; res }}"
                 )
             }
             Expression::PropertyAccess(property) => {
@@ -4834,6 +4834,11 @@ impl<'a> Compiler<'a> {
                             out.push_str("let mut prop_val = runtime::get(&obj_val, &key_val)?;\n");
                             if let Some(init) = default_init {
                                 let def = self.expression(init, locals)?;
+                                let def = if is_anonymous_function_def(init) {
+                                    format!("({def}).with_function_name({})", self.text(ident.sym()))
+                                } else {
+                                    def
+                                };
                                 writeln!(out, "if matches!(prop_val, Value::Undefined) {{ prop_val = {def}; }}").unwrap();
                             }
                             self.emit_bind_identifier(ident.sym(), "prop_val", locals, mode, out)?;
@@ -4887,6 +4892,11 @@ impl<'a> Compiler<'a> {
                             out.push_str("let mut elem_val = iter.step_value()?;\n");
                             if let Some(init) = default_init {
                                 let def = self.expression(init, locals)?;
+                                let def = if is_anonymous_function_def(init) {
+                                    format!("({def}).with_function_name({})", self.text(ident.sym()))
+                                } else {
+                                    def
+                                };
                                 writeln!(out, "if matches!(elem_val, Value::Undefined) {{ elem_val = {def}; }}").unwrap();
                             }
                             self.emit_bind_identifier(ident.sym(), "elem_val", locals, mode, out)?;
@@ -5091,8 +5101,25 @@ impl<'a> Compiler<'a> {
             {
                 let id = class_compiler.private_ids[&p.description()];
                 let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
-                let method = mc.closure(m.parameters(), m.body(), locals, m.kind() == MethodDefinitionKind::Async, FunctionKind::Method)?;
-                writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_field(target, {id}, {method})?;").unwrap();
+                let method = mc.closure_gen(
+                    m.parameters(),
+                    m.body(),
+                    locals,
+                    matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
+                    matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
+                    FunctionKind::Method,
+                )?;
+                match m.kind() {
+                    MethodDefinitionKind::Get => {
+                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_accessor(target, {id}, {method}, true)?;").unwrap();
+                    }
+                    MethodDefinitionKind::Set => {
+                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_accessor(target, {id}, {method}, false)?;").unwrap();
+                    }
+                    _ => {
+                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_field(target, {id}, {method})?;").unwrap();
+                    }
+                }
             }
         }
 
@@ -5123,7 +5150,7 @@ impl<'a> Compiler<'a> {
             }
         }
         writeln!(code, "let proto_for_init = proto.clone();").unwrap();
-        writeln!(code, "let __init_fields = {{ {init_clones} move |target: &Value| -> JsResult<()> {{ let proto = proto_for_init.clone(); {init_body} Ok(()) }} }};").unwrap();
+        writeln!(code, "let __init_fields = std::rc::Rc::new({{ {init_clones} move |target: &Value| -> JsResult<()> {{ let proto = proto_for_init.clone(); {init_body} Ok(()) }} }});").unwrap();
 
         if let Some(ctor_expr) = constructor {
             let mut cc = class_compiler.clone_for_body(
@@ -5230,7 +5257,17 @@ impl<'a> Compiler<'a> {
                         }
                         ClassElementName::PrivateName(p) if m.is_static() => {
                             let id = class_compiler.private_ids[&p.description()];
-                            writeln!(code, "{{ {home_setup} runtime::define_private_field(&ctor, {id}, {method})?; }}").unwrap();
+                            match m.kind() {
+                                MethodDefinitionKind::Get => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, true)?; }}").unwrap();
+                                }
+                                MethodDefinitionKind::Set => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, false)?; }}").unwrap();
+                                }
+                                _ => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_field(&ctor, {id}, {method})?; }}").unwrap();
+                                }
+                            }
                         }
                         ClassElementName::PrivateName(_) => {}
                     }
@@ -5384,9 +5421,7 @@ impl<'a> Compiler<'a> {
         let mut names = ReferencedNames::default();
         let _ = body.visit_with(&mut names);
         for parameter in parameters.as_ref() {
-            if let Some(initializer) = parameter.init() {
-                let _ = names.visit_expression(initializer);
-            }
+            let _ = parameter.visit_with(&mut names);
         }
         if self.allow_ferric_vm {
             let mut eval = EvalOrDynamicFinder { eval: self.interner.get("eval") };
@@ -5478,11 +5513,36 @@ impl<'a> Compiler<'a> {
             )
             .unwrap();
         }
+        let mut has_initializers = false;
+        let emit_param_binds = |expression: &mut String, has_initializers: &mut bool| -> Result<()> {
+            for (index, parameter) in parameters.as_ref().iter().enumerate() {
+                let val_expr = if let Some(initializer) = parameter.init() {
+                    *has_initializers = true;
+                    let initializer = compiler.expression(initializer, &scope)?;
+                    let initializer = if let Binding::Identifier(id) = parameter.variable().binding()
+                        && is_anonymous_function_def(parameter.init().unwrap())
+                    {
+                        format!("({initializer}).with_function_name({})", compiler.text(id.sym()))
+                    } else {
+                        initializer
+                    };
+                    format!("if matches!(arg{index}, Value::Undefined) {{ {initializer} }} else {{ arg{index} }}")
+                } else {
+                    format!("arg{index}")
+                };
+                compiler.emit_bind(parameter.variable().binding(), &val_expr, &scope, BindMode::Initialize, expression)?;
+            }
+            Ok(())
+        };
         if generator {
+            emit_param_binds(&mut expression, &mut has_initializers)?;
             expression.push_str("let __gen_ch = std::rc::Rc::new(runtime::generator::GeneratorChannel::default());\n");
             expression.push_str("let __gen_ch_body = __gen_ch.clone();\n");
             let spawn_fn = if asynchronous { "spawn_async_generator" } else { "spawn_generator" };
             writeln!(expression, "Ok(runtime::generator::{spawn_fn}(__gen_ch, async move {{").unwrap();
+            for sym in declared.keys() {
+                writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
             if needs_arguments && let Some(sym) = arguments_sym {
                 writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
@@ -5491,17 +5551,9 @@ impl<'a> Compiler<'a> {
             if needs_arguments && let Some(sym) = arguments_sym {
                 writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
-        }
-        let mut has_initializers = false;
-        for (index, parameter) in parameters.as_ref().iter().enumerate() {
-            let val_expr = if let Some(initializer) = parameter.init() {
-                has_initializers = true;
-                let initializer = compiler.expression(initializer, &scope)?;
-                format!("if matches!(arg{index}, Value::Undefined) {{ {initializer} }} else {{ arg{index} }}")
-            } else {
-                format!("arg{index}")
-            };
-            compiler.emit_bind(parameter.variable().binding(), &val_expr, &scope, BindMode::Initialize, &mut expression)?;
+            emit_param_binds(&mut expression, &mut has_initializers)?;
+        } else {
+            emit_param_binds(&mut expression, &mut has_initializers)?;
         }
         if has_initializers {
             // Parameter-initializer closures retain the parameter environment, even
@@ -5907,6 +5959,18 @@ fn numeric_comparison(op: RelationalOp) -> Option<&'static str> {
         RelationalOp::GreaterThanOrEqual => ">=",
         _ => return None,
     })
+}
+
+fn is_anonymous_function_def(expr: &Expression) -> bool {
+    match unwrap_parens_expr(expr) {
+        Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_) => true,
+        Expression::FunctionExpression(f) => f.name().is_none(),
+        Expression::AsyncFunctionExpression(f) => f.name().is_none(),
+        Expression::GeneratorExpression(f) => f.name().is_none(),
+        Expression::AsyncGeneratorExpression(f) => f.name().is_none(),
+        Expression::ClassExpression(c) => c.name().is_none(),
+        _ => false,
+    }
 }
 
 fn unwrap_parens_expr(mut expr: &Expression) -> &Expression {
