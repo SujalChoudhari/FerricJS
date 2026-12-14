@@ -6129,7 +6129,9 @@ fn make_array_iterator(target: Value) -> Value {
         Ok(iter_result(value, false))
     }).with_builtin_signature("next", 0);
     if let Value::Object(storage) = &iter {
-        storage.borrow_mut().insert_hidden(
+        let mut s = storage.borrow_mut();
+        s.prototype = Some(extras::iterator_prototype());
+        s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             next_fn,
         );
@@ -6159,7 +6161,9 @@ fn make_string_iterator(string_val: Value) -> Value {
         Ok(iter_result(Value::text(&text[i..i + step]), false))
     }).with_builtin_signature("next", 0);
     if let Value::Object(storage) = &iter {
-        storage.borrow_mut().insert_hidden(
+        let mut s = storage.borrow_mut();
+        s.prototype = Some(extras::iterator_prototype());
+        s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             next_fn,
         );

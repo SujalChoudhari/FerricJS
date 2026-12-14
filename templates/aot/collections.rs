@@ -174,6 +174,7 @@ fn make_map_iterator(map: Rc<RefCell<MapData>>, kind: u8) -> Value {
     }).with_builtin_signature("next", 0);
     if let Value::Object(s) = &iter {
         let mut s = s.borrow_mut();
+        s.prototype = Some(super::extras::iterator_prototype());
         s.insert_hidden(js_text("next"), next);
         s.symbols.get_or_insert_with(Default::default).define_data(
             SYM_ITERATOR,
@@ -200,6 +201,7 @@ fn make_set_iterator(set: Rc<RefCell<SetData>>, kind: u8) -> Value {
     }).with_builtin_signature("next", 0);
     if let Value::Object(s) = &iter {
         let mut s = s.borrow_mut();
+        s.prototype = Some(super::extras::iterator_prototype());
         s.insert_hidden(js_text("next"), next);
         s.symbols.get_or_insert_with(Default::default).define_data(
             SYM_ITERATOR,

@@ -559,6 +559,89 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
             }),
         )
     }).with_builtin_signature("windows", 1));
+    proto.insert_hidden(js_text("includes"), Value::compiled_function(false, |r, _, args| {
+        if !r.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Iterator.prototype.includes requires an object")));
+        }
+        let search = argument(args, 0);
+        let skipped_arg = argument(args, 1);
+        let skipped = if matches!(skipped_arg, Value::Undefined) {
+            0.0
+        } else {
+            match super::to_number(&skipped_arg) {
+                Ok(n) => n,
+                Err(e) => {
+                    close_on_err(&r);
+                    return Err(e);
+                }
+            }
+        };
+        let skipped = if skipped.is_nan() { 0.0 } else { skipped.trunc() };
+        if skipped < 0.0 {
+            close_on_err(&r);
+            return Err(JsError::Thrown(Value::error("RangeError", "skippedElements must be non-negative")));
+        }
+        let mut it = get_iterator_direct(&r)?;
+        let mut remaining = skipped;
+        while remaining > 0.0 {
+            if it.step()?.is_none() {
+                return Ok(Value::Bool(false));
+            }
+            remaining -= 1.0;
+        }
+        while let Some(v) = it.step()? {
+            let eq = super::same_value(&v, &search)
+                || (matches!(v, Value::Number(a) if a == 0.0) && matches!(search, Value::Number(b) if b == 0.0));
+            if eq {
+                it.close()?;
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
+    }).with_builtin_signature("includes", 1));
+    proto.insert_hidden(js_text("join"), Value::compiled_function(false, |r, _, args| {
+        if !r.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Iterator.prototype.join requires an object")));
+        }
+        let sep_arg = argument(args, 0);
+        let sep: Vec<u16> = if matches!(sep_arg, Value::Undefined) {
+            ",".encode_utf16().collect()
+        } else {
+            match super::to_string(sep_arg) {
+                Ok(Value::Text(t)) => t.as_ref().to_vec(),
+                Ok(_) => Vec::new(),
+                Err(e) => {
+                    close_on_err(&r);
+                    return Err(e);
+                }
+            }
+        };
+        let mut it = get_iterator_direct(&r)?;
+        let mut out: Vec<u16> = Vec::new();
+        let mut first = true;
+        while let Some(v) = it.step()? {
+            if !first {
+                out.extend_from_slice(&sep);
+            }
+            first = false;
+            if !matches!(v, Value::Undefined | Value::Null) {
+                match super::to_string(v) {
+                    Ok(Value::Text(t)) => out.extend_from_slice(t.as_ref()),
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = it.close();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(Value::text_vec(out))
+    }).with_builtin_signature("join", 1));
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG,
+        Value::text_vec("Iterator".encode_utf16().collect()),
+        PropertyAttributes { writable: true, enumerable: false, configurable: true },
+    );
 
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |receiver, new_target, _| {

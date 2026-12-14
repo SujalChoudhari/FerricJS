@@ -129,6 +129,7 @@ pub fn spawn_generator(
     let obj = Value::object();
     if let Value::Object(storage) = &obj {
         let mut s = storage.borrow_mut();
+        s.prototype = Some(super::extras::iterator_prototype());
         let step_next = step.clone();
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
@@ -254,6 +255,7 @@ pub fn spawn_async_generator(
     let obj = Value::object();
     if let Value::Object(storage) = &obj {
         let mut s = storage.borrow_mut();
+        s.prototype = Some(super::extras::iterator_prototype());
         let step_next = step.clone();
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
