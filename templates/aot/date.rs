@@ -60,7 +60,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 fn make_date_utc(args: &[Value]) -> JsResult<f64> {
     let y = to_number(&argument(args, 0))?;
-    let m = to_number(&argument(args, 1))?;
+    let m = if args.len() >= 2 { to_number(&args[1])? } else { 0.0 };
     let dt = if args.len() >= 3 { to_number(&args[2])? } else { 1.0 };
     let h = if args.len() >= 4 { to_number(&args[3])? } else { 0.0 };
     let min = if args.len() >= 5 { to_number(&args[4])? } else { 0.0 };
@@ -187,18 +187,57 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
     }).with_builtin_signature("toJSON", 1));
     proto.insert_hidden(js_text("toString"), Value::compiled_function(false, |r, _, _| {
         let t = this_date_time(&r)?;
-        if !t.is_finite() {
+        let Some((y, m, d, dow, hr, min, sec, _)) = decompose_utc(t) else {
             return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
-        }
-        Ok(Value::text_vec(format_iso(t)?.encode_utf16().collect()))
+        };
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let s = format!(
+            "{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+            DAYS[dow as usize], MONTHS[(m - 1) as usize], d, y, hr, min, sec
+        );
+        Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toDateString"), Value::compiled_function(false, |r, _, _| {
+        let t = this_date_time(&r)?;
+        let Some((y, m, d, dow, _, _, _, _)) = decompose_utc(t) else {
+            return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
+        };
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let s = format!("{} {} {:02} {:04}", DAYS[dow as usize], MONTHS[(m - 1) as usize], d, y);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toDateString", 0));
+    proto.insert_hidden(js_text("toTimeString"), Value::compiled_function(false, |r, _, _| {
+        let t = this_date_time(&r)?;
+        let Some((_, _, _, _, hr, min, sec, _)) = decompose_utc(t) else {
+            return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
+        };
+        let s = format!("{:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)", hr, min, sec);
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toTimeString", 0));
     proto.insert_hidden(js_text("toUTCString"), Value::compiled_function(false, |r, _, _| {
         let t = this_date_time(&r)?;
-        if !t.is_finite() {
+        let Some((y, m, d, dow, hr, min, sec, _)) = decompose_utc(t) else {
             return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
-        }
-        Ok(Value::text_vec(format_iso(t)?.encode_utf16().collect()))
+        };
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let s = format!(
+            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            DAYS[dow as usize], d, MONTHS[(m - 1) as usize], y, hr, min, sec
+        );
+        Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toUTCString", 0));
+    for name in ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, |r, _, _| {
+            let t = this_date_time(&r)?;
+            if !t.is_finite() {
+                return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
+            }
+            Ok(Value::text_vec(format_iso(t)?.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("getTimezoneOffset"), Value::compiled_function(false, |r, _, _| {
         let t = this_date_time(&r)?;
         Ok(Value::Number(if t.is_nan() { f64::NAN } else { 0.0 }))
@@ -234,13 +273,75 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("getMilliseconds"), Value::compiled_function(false, |r, _, _| {
         Ok(Value::Number(decompose_utc(this_date_time(&r)?).map_or(f64::NAN, |x| f64::from(x.7))))
     }).with_builtin_signature("getMilliseconds", 0));
+
+    fn make_date_from_parts(y: f64, m: f64, dt: f64, h: f64, min: f64, s: f64, ms: f64) -> f64 {
+        if ![y, m, dt, h, min, s, ms].iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
+        let yr = y.trunc() as i64;
+        let mo = m.trunc() as i64;
+        let adj_y = yr + mo.div_euclid(12);
+        let adj_m = mo.rem_euclid(12) + 1;
+        let day = days_from_civil(adj_y, adj_m, 1) as f64 + (dt.trunc() - 1.0);
+        time_clip(day * MS_PER_DAY + h.trunc() * 3_600_000.0 + min.trunc() * 60_000.0 + s.trunc() * 1000.0 + ms.trunc())
+    }
+    let set_fields = |r: Value, args: &[Value], start_field: usize, allow_invalid: bool| -> JsResult<Value> {
+        let Value::Date(d) = r else {
+            return Err(JsError::Thrown(Value::error("TypeError", "this is not a Date object")));
+        };
+        let t = d.time.get();
+        let mut parsed = Vec::with_capacity(args.len().max(1));
+        parsed.push(to_number(&argument(args, 0))?);
+        for a in args.iter().skip(1) {
+            parsed.push(to_number(a)?);
+        }
+        let Some((y, m, dt, _, hr, min, sec, ms)) = decompose_utc(t) else {
+            if !allow_invalid {
+                d.time.set(f64::NAN);
+                return Ok(Value::Number(f64::NAN));
+            }
+            // setFullYear / setUTCFullYear on NaN uses epoch (1970-01-01 00:00:00.000) for omitted args
+            let ny = parsed[0];
+            let nm = parsed.get(1).copied().unwrap_or(0.0);
+            let ndt = parsed.get(2).copied().unwrap_or(1.0);
+            let next = make_date_from_parts(ny, nm, ndt, 0.0, 0.0, 0.0, 0.0);
+            d.time.set(next);
+            return Ok(Value::Number(next));
+        };
+        let mut fields = [y as f64, (m - 1) as f64, dt as f64, hr as f64, min as f64, sec as f64, ms as f64];
+        for (i, val) in parsed.into_iter().enumerate() {
+            if start_field + i < 7 {
+                fields[start_field + i] = val;
+            }
+        }
+        let next = make_date_from_parts(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]);
+        d.time.set(next);
+        Ok(Value::Number(next))
+    };
+    for (name, start_field, len, allow_invalid) in [
+        ("setMilliseconds", 6usize, 1u8, false), ("setUTCMilliseconds", 6, 1, false),
+        ("setSeconds", 5, 2, false), ("setUTCSeconds", 5, 2, false),
+        ("setMinutes", 4, 3, false), ("setUTCMinutes", 4, 3, false),
+        ("setHours", 3, 4, false), ("setUTCHours", 3, 4, false),
+        ("setDate", 2, 1, false), ("setUTCDate", 2, 1, false),
+        ("setMonth", 1, 2, false), ("setUTCMonth", 1, 2, false),
+        ("setFullYear", 0, 3, true), ("setUTCFullYear", 0, 3, true),
+    ] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, args| {
+            set_fields(r, args, start_field, allow_invalid)
+        }).with_builtin_signature(name, len));
+    }
+
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_TO_PRIMITIVE,
         Value::compiled_function(false, |r, _, args| {
             if !r.is_object() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Date[Symbol.toPrimitive] requires an object")));
             }
-            let hint = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+            let Value::Text(hint_u16) = argument(args, 0) else {
+                return Err(JsError::Thrown(Value::error("TypeError", "Invalid hint for Date[Symbol.toPrimitive]")));
+            };
+            let hint = String::from_utf16_lossy(&hint_u16);
             match hint.as_str() {
                 "string" | "default" => super::ordinary_to_primitive(&r, [super::TOSTRING_KEY, super::VALUE_OF_KEY]),
                 "number" => super::ordinary_to_primitive(&r, [super::VALUE_OF_KEY, super::TOSTRING_KEY]),
