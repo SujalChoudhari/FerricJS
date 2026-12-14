@@ -33,8 +33,12 @@ fn js_text(s: &str) -> JsText {
 }
 
 fn map_temporal_err(err: TemporalError) -> JsError {
+    let kind = match err.kind() {
+        temporal_rs::error::ErrorKind::Type => "TypeError",
+        _ => "RangeError",
+    };
     let msg = err.into_message().to_string();
-    JsError::Thrown(Value::error("RangeError", msg))
+    JsError::Thrown(Value::error(kind, msg))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -186,7 +190,13 @@ fn parse_calendar(v: &Value) -> JsResult<Calendar> {
 }
 
 fn parse_tz(v: &Value) -> JsResult<TimeZone> {
-    let s = str_arg(v)?;
+    if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(z) = &t.kind {
+        return Ok(*z.time_zone());
+    }
+    let Value::Text(u16s) = v else {
+        return Err(JsError::Thrown(Value::error("TypeError", "TimeZone must be a string or ZonedDateTime")));
+    };
+    let s = String::from_utf16_lossy(u16s);
     TimeZone::try_from_str_with_provider(&s, &tz_provider()).map_err(map_temporal_err)
 }
 
@@ -210,22 +220,25 @@ fn make_now_object() -> Value {
             let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
             Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("instant", 0));
-        s.insert_hidden(js_text("plainDateTimeISO"), Value::compiled_function(false, |_, _, _| {
-            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+        s.insert_hidden(js_text("plainDateTimeISO"), Value::compiled_function(false, |_, _, args| {
             let p = tz_provider();
-            let pdt = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_date_time();
+            let tz = if args.is_empty() || matches!(args[0], Value::Undefined) { TimeZone::utc_with_provider(&p) } else { parse_tz(&args[0])? };
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let pdt = inst.to_zoned_date_time_iso_with_provider(tz, &p).map_err(map_temporal_err)?.to_plain_date_time();
             Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("plainDateTimeISO", 0));
-        s.insert_hidden(js_text("plainDateISO"), Value::compiled_function(false, |_, _, _| {
-            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+        s.insert_hidden(js_text("plainDateISO"), Value::compiled_function(false, |_, _, args| {
             let p = tz_provider();
-            let pd = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_date();
+            let tz = if args.is_empty() || matches!(args[0], Value::Undefined) { TimeZone::utc_with_provider(&p) } else { parse_tz(&args[0])? };
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let pd = inst.to_zoned_date_time_iso_with_provider(tz, &p).map_err(map_temporal_err)?.to_plain_date();
             Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("plainDateISO", 0));
-        s.insert_hidden(js_text("plainTimeISO"), Value::compiled_function(false, |_, _, _| {
-            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+        s.insert_hidden(js_text("plainTimeISO"), Value::compiled_function(false, |_, _, args| {
             let p = tz_provider();
-            let pt = inst.to_zoned_date_time_iso_with_provider(TimeZone::utc_with_provider(&p), &p).map_err(map_temporal_err)?.to_plain_time();
+            let tz = if args.is_empty() || matches!(args[0], Value::Undefined) { TimeZone::utc_with_provider(&p) } else { parse_tz(&args[0])? };
+            let inst = Instant::try_new(now_ns()).map_err(map_temporal_err)?;
+            let pt = inst.to_zoned_date_time_iso_with_provider(tz, &p).map_err(map_temporal_err)?.to_plain_time();
             Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("plainTimeISO", 0));
         s.insert_hidden(js_text("zonedDateTimeISO"), Value::compiled_function(false, |_, _, args| {
@@ -321,8 +334,17 @@ fn make_instant_intrinsics() -> (ObjectHandle, Value) {
 }
 
 fn to_instant(v: &Value) -> JsResult<Instant> {
-    if let Value::Temporal(t) = v && let TemporalKind::Instant(i) = &t.kind { return Ok(*i); }
-    let s = str_arg(v)?;
+    if let Value::Temporal(t) = v {
+        match &t.kind {
+            TemporalKind::Instant(i) => return Ok(*i),
+            TemporalKind::ZonedDateTime(z) => return Ok(z.to_instant()),
+            _ => {}
+        }
+    }
+    let Value::Text(u16s) = v else {
+        return Err(JsError::Thrown(Value::error("TypeError", "Instant.from requires a string, Instant, or ZonedDateTime")));
+    };
+    let s = String::from_utf16_lossy(u16s);
     Instant::from_utf8(s.as_bytes()).map_err(map_temporal_err)
 }
 
@@ -625,6 +647,11 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         let TemporalKind::ZonedDateTime(z) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.ZonedDateTime"))); };
         Ok(z.clone())
     };
+    install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_zdt(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "timeZoneId", move |r| {
+        let id = get_zdt(r)?.time_zone().identifier_with_provider(&tz_provider()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(id.encode_utf16().collect()))
+    });
     install_getter(&mut proto, "epochMilliseconds", move |r| Ok(Value::Number(get_zdt(r)?.epoch_milliseconds() as f64)));
     install_getter(&mut proto, "epochNanoseconds", move |r| {
         let ns = get_zdt(r)?.epoch_nanoseconds().as_i128();

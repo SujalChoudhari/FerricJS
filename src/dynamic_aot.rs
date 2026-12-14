@@ -5991,6 +5991,9 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         BinaryOp::Logical(LogicalOp::Or) => {
             format!("{{ let left = {left}; if left.truthy() {{ left }} else {{ {right} }} }}")
         }
+        BinaryOp::Logical(LogicalOp::Coalesce) => {
+            format!("{{ let left = {left}; if matches!(left, Value::Undefined | Value::Null) {{ {right} }} else {{ left }} }}")
+        }
         _ => return None,
     })
 }
@@ -6125,6 +6128,9 @@ fn compound_to_binary(op: AssignOp) -> Option<BinaryOp> {
         AssignOp::Shl => BinaryOp::Bitwise(BitwiseOp::Shl),
         AssignOp::Shr => BinaryOp::Bitwise(BitwiseOp::Shr),
         AssignOp::Ushr => BinaryOp::Bitwise(BitwiseOp::UShr),
+        AssignOp::BoolAnd => BinaryOp::Logical(LogicalOp::And),
+        AssignOp::BoolOr => BinaryOp::Logical(LogicalOp::Or),
+        AssignOp::Coalesce => BinaryOp::Logical(LogicalOp::Coalesce),
         _ => return None,
     })
 }
