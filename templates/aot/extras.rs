@@ -17,16 +17,46 @@ fn make_iterator_helper(
     let helper = super::object_create(iterator_prototype())?;
     let next_cell = Rc::new(RefCell::new(next_fn));
     let ret_cell = Rc::new(RefCell::new(ret_fn));
+    let active = Rc::new(Cell::new(false));
+    let active_ret = active.clone();
     if let Value::Object(s) = &helper {
         let mut s = s.borrow_mut();
         s.insert_hidden(js_text("next"), Value::compiled_function(false, move |_, _, _| {
-            (next_cell.borrow_mut())()
-        }));
+            if active.replace(true) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
+            }
+            let res = (next_cell.borrow_mut())();
+            active.set(false);
+            res
+        }).with_builtin_signature("next", 0));
         s.insert_hidden(js_text("return"), Value::compiled_function(false, move |_, _, _| {
-            (ret_cell.borrow_mut())()
-        }));
+            if active_ret.replace(true) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
+            }
+            let res = (ret_cell.borrow_mut())();
+            active_ret.set(false);
+            res
+        }).with_builtin_signature("return", 0));
     }
     Ok(helper)
+}
+
+fn get_iterator_flattenable(obj: &Value) -> JsResult<super::IteratorRecord> {
+    if !obj.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "value is not an object")));
+    }
+    let method = get(obj, &Value::Symbol(SYM_ITERATOR))?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return get_iterator_direct(obj);
+    }
+    if !method.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator is not callable")));
+    }
+    let it = method.call_with_receiver(obj.clone(), &[])?;
+    if !it.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
+    }
+    get_iterator_direct(&it)
 }
 
 thread_local! {
@@ -446,7 +476,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                                     return Err(e);
                                 }
                             };
-                            match get_iterator(&mapped) {
+                            match get_iterator_flattenable(&mapped) {
                                 Ok(in_it) => *inner.borrow_mut() = Some(in_it),
                                 Err(e) => {
                                     let _ = out_it.close();
@@ -472,11 +502,11 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("chunks"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "chunks requires an object"))); }
-        let n = match to_number(&argument(args, 0)) {
-            Ok(n) => n,
-            Err(e) => { close_on_err(&r); return Err(e); }
+        let Value::Number(n) = argument(args, 0) else {
+            close_on_err(&r);
+            return Err(JsError::Thrown(Value::error("TypeError", "chunks size must be a number")));
         };
-        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 {
+        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 || n > 4294967295.0 {
             close_on_err(&r);
             return Err(JsError::Thrown(Value::error("RangeError", "chunks size must be a positive integer")));
         }
@@ -512,11 +542,11 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("windows"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "windows requires an object"))); }
-        let n = match to_number(&argument(args, 0)) {
-            Ok(n) => n,
-            Err(e) => { close_on_err(&r); return Err(e); }
+        let Value::Number(n) = argument(args, 0) else {
+            close_on_err(&r);
+            return Err(JsError::Thrown(Value::error("TypeError", "windows size must be a number")));
         };
-        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 {
+        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 || n > 4294967295.0 {
             close_on_err(&r);
             return Err(JsError::Thrown(Value::error("RangeError", "windows size must be a positive integer")));
         }
