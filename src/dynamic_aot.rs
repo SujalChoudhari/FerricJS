@@ -3721,6 +3721,13 @@ impl<'a> Compiler<'a> {
                         write!(code, "runtime::copy_data_properties(&object, &({source}), &[])?;").unwrap();
                         continue;
                     }
+                    if let PropertyDefinition::IdentifierReference(ident) = property {
+                        let key = self.text(ident.sym());
+                        let id_expr = Expression::Identifier(*ident);
+                        let value = self.expression(&id_expr, locals)?;
+                        write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, false)?;").unwrap();
+                        continue;
+                    }
                     let (name, value, prototype_setter, accessor) = match property {
                         PropertyDefinition::Property(name, value) => {
                             (name, self.expression(value, locals)?,
