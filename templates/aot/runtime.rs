@@ -1268,12 +1268,10 @@ impl Value {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
         }
         let prototype = get(new_target, &Self::static_text(PROTOTYPE_KEY))?;
-        let receiver = match prototype {
-            Self::Object(_) | Self::Function(_) | Self::Error(_) => object_create(prototype)?,
-            other if other.is_object() => {
-                return Err("non-ordinary constructor prototypes are outside the native subset".into());
-            }
-            _ => Self::object(),
+        let receiver = if prototype.is_object() {
+            object_create(prototype)?
+        } else {
+            Self::object()
         };
         let result = (function.body)(receiver.clone(), new_target.clone(), args)?;
         Ok(if result.is_object() { result } else { receiver })
@@ -2734,9 +2732,12 @@ fn install_primitive_methods(prototype: &mut ObjectStorage, default: &Value) {
                 let n = value_of_num(receiver)?;
                 let digits = match args.first() {
                     None | Some(Value::Undefined) => 0.0,
-                    Some(v) => to_number(v)?.trunc(),
+                    Some(v) => {
+                        let d = to_number(v)?;
+                        if d.is_nan() { 0.0 } else { d.trunc() }
+                    }
                 };
-                if digits.is_nan() || !(0.0..=100.0).contains(&digits) {
+                if !(0.0..=100.0).contains(&digits) {
                     return Err(JsError::Thrown(Value::error("RangeError", "toFixed() digits argument must be between 0 and 100")));
                 }
                 if !n.is_finite() {
@@ -2844,6 +2845,14 @@ fn object_to_string(value: &Value) -> Value {
             _ => "Object",
         },
     };
+    if !matches!(value, Value::Undefined | Value::Null | Value::Hole) {
+        if let Ok(obj) = object_receiver(value.clone()) {
+            if let Ok(Value::Text(custom)) = get(&obj, &Value::Symbol(SYM_TO_STRING_TAG)) {
+                let s = String::from_utf16_lossy(&custom);
+                return Value::text_vec(format!("[object {s}]").encode_utf16().collect());
+            }
+        }
+    }
     Value::text_vec(format!("[object {tag}]").encode_utf16().collect())
 }
 
@@ -3230,11 +3239,13 @@ fn primitive_prototype(value: &Value) -> Option<Value> {
 }
 
 fn prototype_value(value: Value) -> JsResult<Option<Value>> {
-    match value {
-        Value::Object(_) | Value::Function(_) | Value::Error(_) => Ok(Some(value)),
-        Value::Null => Ok(None),
-        _ => Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object or null prototype"))),
+    if matches!(value, Value::Null) {
+        return Ok(None);
     }
+    if value.is_object() {
+        return Ok(Some(value));
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object or null prototype")))
 }
 
 pub fn object_create(prototype: Value) -> JsResult<Value> {
