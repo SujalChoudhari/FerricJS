@@ -103,8 +103,18 @@ pub fn report_test_error(error: &JsError) {
 pub enum Completion {
     Normal,
     Return(Value),
-    Break,
-    Continue,
+    Break(usize),
+    Continue(usize),
+}
+
+pub struct IterCloseGuard<'a>(pub &'a mut IteratorRecord);
+
+impl Drop for IterCloseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.done {
+            let _ = self.0.close();
+        }
+    }
 }
 
 #[derive(Clone)]

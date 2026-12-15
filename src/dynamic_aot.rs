@@ -1556,7 +1556,7 @@ impl<'a> Compiler<'a> {
             Transfer::Continue => ("Continue", "continue"),
         };
         if self.completion_boundary.is_some_and(|boundary| index < boundary) {
-            Some(format!("return Ok(runtime::Completion::{variant});\n"))
+            Some(format!("return Ok(runtime::Completion::{variant}({index}));\n"))
         } else {
             Some(format!("{keyword} 'js_target{index};\n"))
         }
@@ -1686,9 +1686,20 @@ impl<'a> Compiler<'a> {
             "unreachable!()"
         };
         writeln!(out, "runtime::Completion::Return(value) => {return_code},").unwrap();
-        for (variant, transfer) in [("Break", Transfer::Break), ("Continue", Transfer::Continue)] {
-            let transfer_code = self.transfer(transfer, None).unwrap_or_else(|| "unreachable!();".into());
-            writeln!(out, "runtime::Completion::{variant} => {{ {transfer_code} }},").unwrap();
+        for (variant, keyword, is_continue) in [("Break", "break", false), ("Continue", "continue", true)] {
+            writeln!(out, "runtime::Completion::{variant}(idx) => match idx {{").unwrap();
+            for (idx, target) in self.control_targets.iter().enumerate() {
+                if is_continue && !matches!(target, ControlTarget::Loop(_)) {
+                    continue;
+                }
+                let action = if self.completion_boundary.is_some_and(|b| idx < b) {
+                    format!("return Ok(runtime::Completion::{variant}({idx}))")
+                } else {
+                    format!("{keyword} 'js_target{idx}")
+                };
+                writeln!(out, "{idx} => {action},").unwrap();
+            }
+            out.push_str("_ => unreachable!(),\n},\n");
         }
         out.push_str("}\n}\n");
         Ok(())
@@ -5060,6 +5071,9 @@ impl<'a> Compiler<'a> {
         } else {
             writeln!(out, "{{\nlet mut iter = runtime::get_iterator(&({iterable}))?;").unwrap();
         }
+        if !loop_.r#await() {
+            out.push_str("let __iter_guard = runtime::IterCloseGuard(&mut iter);\n");
+        }
         let mut scope = locals.clone();
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
         if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
@@ -5070,7 +5084,7 @@ impl<'a> Compiler<'a> {
                 scope.insert(sym, mutable);
             }
         }
-        let step_call = if loop_.r#await() { "iter.step_async().await?" } else { "iter.step()?" };
+        let step_call = if loop_.r#await() { "iter.step_async().await?" } else { "__iter_guard.0.step()?" };
         writeln!(out, "'js_target{}: while let Some(elem_val) = {step_call} {{", self.control_targets.len()).unwrap();
         match loop_.initializer() {
             IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
@@ -5097,7 +5111,11 @@ impl<'a> Compiler<'a> {
             }
         }
         self.loop_body(loop_.body(), &scope, in_function, out)?;
-        out.push_str("}\nif !iter.done { iter.close()?; }\n}\n");
+        if loop_.r#await() {
+            out.push_str("}\nif !iter.done { iter.close_async().await?; }\n}\n");
+        } else {
+            out.push_str("}\nif !__iter_guard.0.done { __iter_guard.0.close()?; }\n}\n");
+        }
         Ok(())
     }
 
