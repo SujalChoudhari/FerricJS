@@ -322,7 +322,8 @@ fn make_map_intrinsics() -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor Map requires 'new'")));
         }
-        let proto = super::prototype_value(&new_target, map_prototype())?;
+        let nt_proto = super::get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+        let proto = if nt_proto.is_object() { nt_proto } else { map_prototype() };
         let map = Rc::new(RefCell::new(MapData {
             entries: Vec::new(),
             properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
