@@ -674,6 +674,9 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_pd(r)?.day() as f64)));
     install_getter(&mut proto, "dayOfWeek", move |r| Ok(Value::Number(get_pd(r)?.day_of_week() as f64)));
     install_getter(&mut proto, "dayOfYear", move |r| Ok(Value::Number(get_pd(r)?.day_of_year() as f64)));
+    install_getter(&mut proto, "weekOfYear", move |r| Ok(get_pd(r)?.week_of_year().map_or(Value::Undefined, |w| Value::Number(w as f64))));
+    install_getter(&mut proto, "yearOfWeek", move |r| Ok(get_pd(r)?.year_of_week().map_or(Value::Undefined, |y| Value::Number(y as f64))));
+    install_getter(&mut proto, "daysInWeek", move |r| Ok(Value::Number(get_pd(r)?.days_in_week() as f64)));
     install_getter(&mut proto, "daysInMonth", move |r| Ok(Value::Number(get_pd(r)?.days_in_month() as f64)));
     install_getter(&mut proto, "daysInYear", move |r| Ok(Value::Number(get_pd(r)?.days_in_year() as f64)));
     install_getter(&mut proto, "monthsInYear", move |r| Ok(Value::Number(get_pd(r)?.months_in_year() as f64)));
@@ -923,7 +926,17 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_pdt(r)?.calendar().identifier().encode_utf16().collect())));
     install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_pdt(r)?.year() as f64)));
     install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_pdt(r)?.month() as f64)));
+    install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_pdt(r)?.month_code().as_str().encode_utf16().collect())));
     install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_pdt(r)?.day() as f64)));
+    install_getter(&mut proto, "dayOfWeek", move |r| Ok(Value::Number(get_pdt(r)?.day_of_week() as f64)));
+    install_getter(&mut proto, "dayOfYear", move |r| Ok(Value::Number(get_pdt(r)?.day_of_year() as f64)));
+    install_getter(&mut proto, "weekOfYear", move |r| Ok(get_pdt(r)?.week_of_year().map_or(Value::Undefined, |w| Value::Number(w as f64))));
+    install_getter(&mut proto, "yearOfWeek", move |r| Ok(get_pdt(r)?.year_of_week().map_or(Value::Undefined, |y| Value::Number(y as f64))));
+    install_getter(&mut proto, "daysInWeek", move |r| Ok(Value::Number(get_pdt(r)?.days_in_week() as f64)));
+    install_getter(&mut proto, "daysInMonth", move |r| Ok(Value::Number(get_pdt(r)?.days_in_month() as f64)));
+    install_getter(&mut proto, "daysInYear", move |r| Ok(Value::Number(get_pdt(r)?.days_in_year() as f64)));
+    install_getter(&mut proto, "monthsInYear", move |r| Ok(Value::Number(get_pdt(r)?.months_in_year() as f64)));
+    install_getter(&mut proto, "inLeapYear", move |r| Ok(Value::Bool(get_pdt(r)?.in_leap_year())));
     install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_pdt(r)?.hour() as f64)));
     install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_pdt(r)?.minute() as f64)));
     install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_pdt(r)?.second() as f64)));
@@ -936,6 +949,10 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
         let s = pdt.to_ixdtf_string(ts, cal).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_pdt(r)?.to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toJSON", 0));
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pdt(r)? == to_plain_dt(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
@@ -1024,15 +1041,18 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDateTime requires 'new'"))); }
+        let arg = |i: usize| -> JsResult<i64> {
+            if i >= args.len() || matches!(args[i], Value::Undefined) { Ok(0) } else { i64_from_val(&args[i]) }
+        };
         let y = i64_from_val(&argument(args, 0))? as i32;
         let m = i64_from_val(&argument(args, 1))? as u8;
         let d = i64_from_val(&argument(args, 2))? as u8;
-        let h = if args.len() < 4 { 0 } else { i64_from_val(&args[3])? as u8 };
-        let min = if args.len() < 5 { 0 } else { i64_from_val(&args[4])? as u8 };
-        let s = if args.len() < 6 { 0 } else { i64_from_val(&args[5])? as u8 };
-        let ms = if args.len() < 7 { 0 } else { i64_from_val(&args[6])? as u16 };
-        let us = if args.len() < 8 { 0 } else { i64_from_val(&args[7])? as u16 };
-        let ns = if args.len() < 9 { 0 } else { i64_from_val(&args[8])? as u16 };
+        let h = arg(3)? as u8;
+        let min = arg(4)? as u8;
+        let s = arg(5)? as u8;
+        let ms = arg(6)? as u16;
+        let us = arg(7)? as u16;
+        let ns = arg(8)? as u16;
         let cal = if args.len() < 10 { Calendar::ISO } else { parse_calendar(&args[9])? };
         let pdt = PlainDateTime::new_with_overflow(y, m, d, h, min, s, ms, us, ns, cal, Overflow::Reject).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
@@ -1078,10 +1098,23 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
     });
     install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_zdt(r)?.year() as f64)));
     install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_zdt(r)?.month() as f64)));
+    install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_zdt(r)?.month_code().as_str().encode_utf16().collect())));
     install_getter(&mut proto, "day", move |r| Ok(Value::Number(get_zdt(r)?.day() as f64)));
+    install_getter(&mut proto, "dayOfWeek", move |r| Ok(Value::Number(get_zdt(r)?.day_of_week() as f64)));
+    install_getter(&mut proto, "dayOfYear", move |r| Ok(Value::Number(get_zdt(r)?.day_of_year() as f64)));
+    install_getter(&mut proto, "weekOfYear", move |r| Ok(get_zdt(r)?.week_of_year().map_or(Value::Undefined, |w| Value::Number(w as f64))));
+    install_getter(&mut proto, "yearOfWeek", move |r| Ok(get_zdt(r)?.year_of_week().map_or(Value::Undefined, |y| Value::Number(y as f64))));
+    install_getter(&mut proto, "daysInWeek", move |r| Ok(Value::Number(get_zdt(r)?.days_in_week() as f64)));
+    install_getter(&mut proto, "daysInMonth", move |r| Ok(Value::Number(get_zdt(r)?.days_in_month() as f64)));
+    install_getter(&mut proto, "daysInYear", move |r| Ok(Value::Number(get_zdt(r)?.days_in_year() as f64)));
+    install_getter(&mut proto, "monthsInYear", move |r| Ok(Value::Number(get_zdt(r)?.months_in_year() as f64)));
+    install_getter(&mut proto, "inLeapYear", move |r| Ok(Value::Bool(get_zdt(r)?.in_leap_year())));
     install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_zdt(r)?.hour() as f64)));
     install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_zdt(r)?.minute() as f64)));
     install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_zdt(r)?.second() as f64)));
+    install_getter(&mut proto, "millisecond", move |r| Ok(Value::Number(get_zdt(r)?.millisecond() as f64)));
+    install_getter(&mut proto, "microsecond", move |r| Ok(Value::Number(get_zdt(r)?.microsecond() as f64)));
+    install_getter(&mut proto, "nanosecond", move |r| Ok(Value::Number(get_zdt(r)?.nanosecond() as f64)));
     proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
         let zdt = get_zdt(r)?;
         let (ts, cal, offset, tz) = parse_to_string_options(&argument(args, 0))?;
