@@ -2475,7 +2475,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         }).with_builtin_signature("call", 1);
         properties.insert_hidden(JsText::Static(&[99, 97, 108, 108]), call);
         let apply = Value::compiled_function(false, |receiver, _, args| {
-            if !matches!(receiver, Value::Function(_)) {
+            if !receiver.is_callable() {
                 return Err(JsError::Thrown(Value::error("TypeError", "apply requires a callable receiver")));
             }
             let this = args.first().cloned().unwrap_or(Value::Undefined);
@@ -2486,8 +2486,7 @@ fn make_function_intrinsics() -> (Value, Value) {
             if !supplied.is_object() {
                 return Err(JsError::Thrown(Value::error("TypeError", "apply arguments must be an object")));
             }
-            let length = get(&supplied, &Value::static_text(&[108, 101, 110, 103, 116, 104]))?
-                .number()?.max(0.0).floor().min(9_007_199_254_740_991.0) as usize;
+            let length = to_length(&get(&supplied, &Value::static_text(LENGTH_KEY))?)? as usize;
             let mut values = Vec::new();
             values.try_reserve_exact(length).map_err(|_| JsError::Thrown(Value::error("RangeError", "too many apply arguments")))?;
             for index in 0..length {
@@ -2497,14 +2496,22 @@ fn make_function_intrinsics() -> (Value, Value) {
         }).with_builtin_signature("apply", 2);
         properties.insert_hidden(JsText::Static(&[97, 112, 112, 108, 121]), apply);
         let bind = Value::compiled_function(false, |receiver, _, args| {
-            let Value::Function(target) = &receiver else {
+            if !receiver.is_callable() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Bind must be called on a function")));
-            };
+            }
             let bound_this = args.first().cloned().unwrap_or(Value::Undefined);
             let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
-            let target_val = receiver.clone();
-            let constructable = target.constructable;
-            Ok(Value::Function(Rc::new(Callable {
+            let constructable = receiver.is_constructor();
+            let target_len = get(&receiver, &Value::static_text(LENGTH_KEY))?
+                .number().ok().map_or(0usize, |n| if n.is_nan() || n <= 0.0 { 0 } else { n.trunc() as usize });
+            let bound_len = target_len.saturating_sub(bound_args.len());
+            let target_name = match get(&receiver, &Value::static_text(NAME_KEY))? {
+                Value::Text(t) => String::from_utf16_lossy(&t),
+                _ => String::new(),
+            };
+            let parent = get_prototype_of(receiver.clone()).ok();
+            let target_val = receiver;
+            let bound = Value::Function(Rc::new(Callable {
                 body: Box::new(move |_, new_target, call_args| {
                     let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
                     combined.extend_from_slice(&bound_args);
@@ -2517,12 +2524,45 @@ fn make_function_intrinsics() -> (Value, Value) {
                 }),
                 properties: RefCell::default(),
                 constructable,
-                parent: None,
+                parent,
                 fixed_prototype: false,
                 no_prototype: true,
-            })))
+            }));
+            Ok(bound
+                .with_function_length(bound_len)
+                .with_function_name(Value::text_vec(format!("bound {target_name}").encode_utf16().collect())))
         }).with_builtin_signature("bind", 1);
         properties.insert_hidden(JsText::Owned(Rc::new("bind".encode_utf16().collect())), bind);
+        let to_string_fn = Value::compiled_function(false, |receiver, _, _| {
+            if !receiver.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Function.prototype.toString requires that 'this' be a Function")));
+            }
+            Ok(Value::text_vec("function () { [native code] }".encode_utf16().collect()))
+        }).with_builtin_signature("toString", 0);
+        properties.insert_hidden(JsText::Owned(Rc::new("toString".encode_utf16().collect())), to_string_fn);
+        let has_instance = Value::compiled_function(false, |receiver, _, args| {
+            let v = argument(args, 0);
+            if !receiver.is_callable() || !v.is_object() {
+                return Ok(Value::Bool(false));
+            }
+            let proto = get(&receiver, &Value::static_text(PROTOTYPE_KEY))?;
+            if !proto.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Function has non-object prototype in instanceof check")));
+            }
+            let mut cur = get_prototype_of(v)?;
+            while cur.is_object() {
+                if same_value(&cur, &proto) {
+                    return Ok(Value::Bool(true));
+                }
+                cur = get_prototype_of(cur)?;
+            }
+            Ok(Value::Bool(false))
+        }).with_builtin_signature("[Symbol.hasInstance]", 1);
+        properties.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_HAS_INSTANCE,
+            has_instance,
+            PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
     }
     (constructor, prototype)
 }
