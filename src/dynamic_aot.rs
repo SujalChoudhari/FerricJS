@@ -3485,6 +3485,7 @@ impl<'a> Compiler<'a> {
                         Some("isNaN") => "Value::function(runtime::date::global_is_nan)".into(),
                         Some("isFinite") => "Value::function(runtime::date::global_is_finite)".into(),
                         Some("parseFloat") => "Value::function(runtime::date::global_parse_float)".into(),
+                        Some("parseInt") => "runtime::parse_int_function()".into(),
                         Some("ArrayBuffer") => "runtime::typed_array::array_buffer_function()".into(),
                         Some("SharedArrayBuffer") => "runtime::typed_array::shared_array_buffer_function()".into(),
                         Some("DataView") => "runtime::typed_array::data_view_function()".into(),

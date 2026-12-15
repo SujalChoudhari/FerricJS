@@ -3386,6 +3386,22 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             Value::TypedArray(ta) => Ok(ta.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::DataView(dv) => Ok(dv.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::RegExp(re) => Ok(re.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Map(m) => Ok(m.borrow().properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Set(st) => Ok(st.borrow().properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::WeakMap(wm) => Ok(wm.borrow().properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::WeakSet(ws) => Ok(ws.borrow().properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Date(d) => Ok(d.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Promise(p) => Ok(p.0.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Temporal(t) => Ok(t.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
+            Value::Proxy(proxy) => {
+                let (target, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
+                if let Some(trap) = trap {
+                    let desc = trap.call_with_receiver(handler, &[target, Value::Symbol(id)])?;
+                    Ok(!matches!(desc, Value::Undefined))
+                } else {
+                    owns_prop_key(&target, key)
+                }
+            }
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(false),
         },
@@ -3421,9 +3437,25 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().get(key).is_some()),
             Value::DataView(dv) => Ok(dv.properties.borrow().get(key).is_some()),
             Value::RegExp(re) => Ok(re.properties.borrow().get(key).is_some()),
+            Value::Map(m) => Ok(m.borrow().properties.borrow().get(key).is_some()),
+            Value::Set(st) => Ok(st.borrow().properties.borrow().get(key).is_some()),
+            Value::WeakMap(wm) => Ok(wm.borrow().properties.borrow().get(key).is_some()),
+            Value::WeakSet(ws) => Ok(ws.borrow().properties.borrow().get(key).is_some()),
+            Value::Date(d) => Ok(d.properties.borrow().get(key).is_some()),
+            Value::Promise(p) => Ok(p.0.properties.borrow().get(key).is_some()),
+            Value::Temporal(t) => Ok(t.properties.borrow().get(key).is_some()),
+            Value::Proxy(proxy) => {
+                let (target, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
+                if let Some(trap) = trap {
+                    let desc = trap.call_with_receiver(handler, &[target, Value::text(key)])?;
+                    Ok(!matches!(desc, Value::Undefined))
+                } else {
+                    owns_prop_key(&target, PropKey::Text(key))
+                }
+            }
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
-            Value::Number(_) | Value::Bool(_) | Value::BigInt(_) | Value::Symbol(_) | Value::Promise(_) => Ok(false),
-            _ => Err("own property checks for this value are outside the native subset".into()),
+            Value::Number(_) | Value::Bool(_) | Value::BigInt(_) | Value::Symbol(_) => Ok(false),
+            _ => Ok(false),
         },
     }
 }
@@ -4769,6 +4801,15 @@ pub fn shr(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn ushr(a: f64, b: f64) -> f64 {
     f64::from(to_u32(a).wrapping_shr(to_u32(b) & 31))
+}
+
+pub fn parse_int_function() -> Value {
+    thread_local! {
+        static FN: Value = Value::compiled_function(false, |_, _, args| {
+            Ok(Value::Number(parse_int(argument(args, 0), args.get(1).cloned())?))
+        }).with_builtin_signature("parseInt", 2);
+    }
+    FN.with(Clone::clone)
 }
 
 pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
@@ -7453,6 +7494,10 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
             let dc = if dc.is_nan() || dc <= 0.0 { 0 } else { (dc as usize).min(len - actual_start) };
             (&args[2..], dc)
         };
+        let item_count = insert_items.len();
+        if (len as u64).saturating_add(item_count as u64).saturating_sub(actual_delete as u64) > 9_007_199_254_740_991 {
+            return Err(JsError::Thrown(Value::error("TypeError", "Invalid array length")));
+        }
         let mut removed = Vec::with_capacity(actual_delete);
         for k in 0..actual_delete {
             let key = Value::Number((actual_start + k) as f64);
@@ -7462,7 +7507,6 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
                 removed.push(Value::Hole);
             }
         }
-        let item_count = insert_items.len();
         if item_count < actual_delete {
             for k in actual_start..(len - actual_delete) {
                 let from = Value::Number((k + actual_delete) as f64);
