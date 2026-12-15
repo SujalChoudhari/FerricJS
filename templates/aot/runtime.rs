@@ -550,7 +550,7 @@ thread_local! {
         object.borrow_mut().insert_hidden(JsText::Static(JOIN_KEY),
             Value::compiled_function(false, |receiver, _, args| array_join(receiver, argument(args, 0)))
                 .with_builtin_signature("join", 1));
-        for (name, len) in [("push", 1u8), ("pop", 0), ("slice", 2), ("indexOf", 1), ("includes", 1), ("reverse", 0)] {
+        for (name, len) in [("push", 1u8), ("pop", 0), ("indexOf", 1), ("includes", 1), ("reverse", 0)] {
             object.borrow_mut().insert_hidden(
                 JsText::Owned(Rc::new(name.encode_utf16().collect())),
                 Value::compiled_function(false, move |receiver, _, args| {
@@ -2925,47 +2925,25 @@ fn object_to_string(value: &Value) -> Value {
 }
 
 fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
-    if matches!(receiver, Value::Undefined | Value::Null) {
-        return Err(JsError::Thrown(Value::error("TypeError", "map requires a receiver")));
-    }
-    let receiver = sloppy_receiver(receiver);
-    let length = get(&receiver, &Value::static_text(&[108, 101, 110, 103, 116, 104]))?
-        .number()?.max(0.0).floor();
-    let callback = args.first().cloned().unwrap_or(Value::Undefined);
-    if !matches!(callback, Value::Function(_)) {
+    let receiver = object_receiver(receiver)?;
+    let length = length_of_array_like(&receiver)?;
+    let callback = argument(args, 0);
+    if !callback.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "map callback must be callable")));
     }
-    if length > f64::from(u32::MAX) {
-        return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
-    }
-    let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-    if matches!(&receiver, Value::Array(array) if array.is_sparse()) {
-        let result = ArrayHandle::packed(Vec::new());
-        result.resize(length as usize)?;
-        let mut cursor = 0;
-        while let Some(index) = next_array_iteration_index(&receiver, cursor, length as u64)? {
-            cursor = index + 1;
-            let key = Value::Number(index as f64);
-            if has_property(key.clone(), receiver.clone())?.truthy() {
-                let value = get(&receiver, &key)?;
-                let mapped = callback.clone().call_with_receiver(this_arg.clone(), &[value, key, receiver.clone()])?;
-                result.set(index as usize, mapped)?;
-            }
+    let this_arg = argument(args, 1);
+    let result = array_species_create(&receiver, length)?;
+    let mut cursor = 0;
+    while let Some(index) = next_array_iteration_index(&receiver, cursor, length as u64)? {
+        cursor = index + 1;
+        let key = Value::Number(index as f64);
+        if has_property(key.clone(), receiver.clone())?.truthy() {
+            let value = get(&receiver, &key)?;
+            let mapped = callback.clone().call_with_receiver(this_arg.clone(), &[value, key, receiver.clone()])?;
+            define_data_property_or_throw(&result, index as usize, mapped)?;
         }
-        return Ok(Value::Array(result));
     }
-    let mut result = Vec::new();
-    result.try_reserve_exact(length as usize).map_err(|_| "array length exceeds available memory")?;
-    for index in 0..length as usize {
-        let position = Value::Number(index as f64);
-        result.push(if has_property(position.clone(), receiver.clone())?.truthy() {
-            let value = get(&receiver, &position)?;
-            callback.clone().call_with_receiver(this_arg.clone(), &[value, position, receiver.clone()])?
-        } else {
-            Value::Hole
-        });
-    }
-    Ok(Value::array(result))
+    Ok(result)
 }
 
 fn next_array_iteration_index(target: &Value, start: u64, end: u64) -> JsResult<Option<u64>> {
@@ -3958,6 +3936,16 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
     Ok(target)
 }
 
+fn define_data_property_or_throw(target: &Value, index: usize, value: Value) -> JsResult<()> {
+    apply_property_update(target, property_key(Value::Number(index as f64))?, PropertyUpdate {
+        value: Some(value),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Default::default()
+    })
+}
+
 fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpdate) -> JsResult<()> {
     if !try_apply_property_update(target, key, update)? {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot define property")));
@@ -4495,6 +4483,10 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
 }
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
+    if matches!(target, Value::Array(_)) && matches!(key, "slice" | "splice" | "map" | "filter" | "concat") {
+        let callee = get(&target, &Value::text_vec(key.encode_utf16().collect()))?;
+        return callee.call_with_receiver(target, &args);
+    }
     if let Value::Array(array) = &target
         && (array.has_indexed_metadata() || array.0.length_read_only.get() || array.0.non_extensible.get()
             || array.is_sparse())
@@ -4685,36 +4677,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             }
             Ok(Value::Array(values.clone()))
         }
-        (Value::Array(values), "slice", args) => {
-            let storage = values.0.elements.borrow();
-            let len = storage.len() as isize;
-            let norm = |v: &Value| -> JsResult<isize> {
-                let t = v.number()?.trunc() as isize;
-                Ok(if t < 0 {
-                    (len + t).max(0)
-                } else {
-                    t.min(len)
-                })
-            };
-            let start = match args.first() {
-                None | Some(Value::Undefined) => 0,
-                Some(v) => norm(v)?,
-            };
-            let end = match args.get(1) {
-                None | Some(Value::Undefined) => len,
-                Some(v) => norm(v)?,
-            };
-            if start >= end {
-                return Ok(Value::Array(ArrayHandle::packed(Vec::new())));
-            }
-            let (a, b) = (start as usize, end as usize);
-            match &*storage {
-                ArrayStorage::Packed(nums) => {
-                    Ok(Value::Array(ArrayHandle::packed(nums[a..b].to_vec())))
-                }
-                ArrayStorage::General(vals) => Ok(Value::array(vals[a..b].to_vec())),
-            }
-        }
         (Value::Array(values), "indexOf", args) => {
             let target = args.first().cloned().unwrap_or(Value::Undefined);
             let storage = values.0.elements.borrow();
@@ -4851,30 +4813,17 @@ fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args
             }
             Ok(target)
         }
-        "fill" | "slice" => {
-            let (start, end) = if method == "fill" { (1, 2) } else { (0, 1) };
-            let start = relative_index(&argument(args, start))?;
-            let end = match args.get(end) {
+        "fill" => {
+            let start = relative_index(&argument(args, 1))?;
+            let end = match args.get(2) {
                 None | Some(Value::Undefined) => length,
                 Some(value) => relative_index(value)?,
             };
-            if method == "fill" {
-                let value = argument(args, 0);
-                for index in start..end {
-                    write(index, value.clone())?;
-                }
-                return Ok(target);
+            let value = argument(args, 0);
+            for index in start..end {
+                write(index, value.clone())?;
             }
-            let result = ArrayHandle::packed(Vec::new());
-            result.resize(end.saturating_sub(start).max(0) as usize)?;
-            let mut cursor = start as u64;
-            while let Some(index) = next_array_iteration_index(&target, cursor, end as u64)? {
-                cursor = index + 1;
-                if has(index as i64)? {
-                    result.set(index as usize - start as usize, read(index as i64)?)?;
-                }
-            }
-            Ok(Value::Array(result))
+            Ok(target)
         }
         "indexOf" | "includes" => {
             let needle = argument(args, 0);
@@ -6471,9 +6420,13 @@ impl IteratorRecord {
 
 pub fn get_iterator(target: &Value) -> JsResult<IteratorRecord> {
     let method = get(target, &Value::Symbol(SYM_ITERATOR))?;
-    if !matches!(method, Value::Function(_)) {
+    if !method.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "value is not iterable")));
     }
+    get_iterator_from_method(target, method)
+}
+
+fn get_iterator_from_method(target: &Value, method: Value) -> JsResult<IteratorRecord> {
     let iterator = method.call_with_receiver(target.clone(), &[])?;
     if !iterator.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
@@ -6788,6 +6741,34 @@ pub fn math_object() -> Value {
     MATH_OBJECT.with(Clone::clone)
 }
 
+fn is_array(value: &Value) -> JsResult<bool> {
+    match value {
+        Value::Array(_) => Ok(true),
+        Value::Proxy(proxy) => is_array(&proxy.parts()?.0),
+        _ => Ok(false),
+    }
+}
+
+fn array_species_create(original: &Value, length: usize) -> JsResult<Value> {
+    let length = Value::Number(length as f64);
+    if is_array(original)? {
+        let mut constructor = get(original, &Value::static_text(CONSTRUCTOR_KEY))?;
+        if constructor.is_object() {
+            constructor = get(&constructor, &Value::Symbol(SYM_SPECIES))?;
+            if matches!(constructor, Value::Null) {
+                constructor = Value::Undefined;
+            }
+        }
+        if !matches!(constructor, Value::Undefined) {
+            if !constructor.is_constructor() {
+                return Err(JsError::Thrown(Value::error("TypeError", "array species is not a constructor")));
+            }
+            return constructor.construct(&[length]);
+        }
+    }
+    array_new(vec![length])
+}
+
 fn make_array_constructor() -> Value {
     let mut constructor = Value::compiled_function(true, |_, _, args| {
         array_new(args.to_vec())
@@ -6804,50 +6785,95 @@ fn make_array_constructor() -> Value {
         props.insert_hidden(
             JsText::Owned(Rc::new("isArray".encode_utf16().collect())),
             Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))
+                Ok(Value::Bool(is_array(&argument(args, 0))?))
             }).with_builtin_signature("isArray", 1),
+        );
+        props.symbols.get_or_insert_with(Default::default).define_accessor(
+            SYM_SPECIES,
+            Accessor {
+                getter: Value::compiled_function(false, |receiver, _, _| Ok(receiver))
+                    .with_builtin_signature("get [Symbol.species]", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
         );
         props.insert_hidden(
             JsText::Owned(Rc::new("of".encode_utf16().collect())),
-            Value::compiled_function(false, |_, _, args| {
-                Ok(Value::array(args.to_vec()))
+            Value::compiled_function(false, |receiver, _, args| {
+                let length = Value::Number(args.len() as f64);
+                let result = if receiver.is_constructor() {
+                    receiver.construct(&[length.clone()])?
+                } else {
+                    array_new(vec![length.clone()])?
+                };
+                for (index, item) in args.iter().enumerate() {
+                    define_data_property_or_throw(&result, index, item.clone())?;
+                }
+                set_property(&result, &Value::static_text(LENGTH_KEY), length, true)?;
+                Ok(result)
             }).with_builtin_signature("of", 0),
         );
         props.insert_hidden(
             JsText::Owned(Rc::new("from".encode_utf16().collect())),
-            Value::compiled_function(false, |_, _, args| {
+            Value::compiled_function(false, |receiver, _, args| {
                 let items = argument(args, 0);
                 let mapfn = argument(args, 1);
                 let has_map = !matches!(mapfn, Value::Undefined);
-                if has_map && !matches!(mapfn, Value::Function(_)) {
+                if has_map && !mapfn.is_callable() {
                     return Err(JsError::Thrown(Value::error("TypeError", "Array.from mapfn is not callable")));
                 }
                 let this_arg = argument(args, 2);
-                let mut result = Vec::new();
-                if matches!(get(&items, &Value::Symbol(SYM_ITERATOR))?, Value::Function(_)) {
-                    let mut iter = get_iterator(&items)?;
-                    while let Some(v) = iter.step()? {
-                        let mapped = if has_map {
-                            mapfn.clone().call_with_receiver(this_arg.clone(), &[v, Value::Number(result.len() as f64)])?
-                        } else {
-                            v
-                        };
-                        result.push(mapped);
+                let map_value = |value, index: usize| {
+                    if has_map {
+                        mapfn.clone().call_with_receiver(this_arg.clone(), &[value, Value::Number(index as f64)])
+                    } else {
+                        Ok(value)
                     }
-                } else {
+                };
+                let method = get(&items, &Value::Symbol(SYM_ITERATOR))?;
+                let (result, length) = if matches!(method, Value::Undefined | Value::Null) {
                     let obj = object_receiver(items)?;
-                    let len = to_length(&get(&obj, &Value::static_text(LENGTH_KEY))?)?;
-                    for i in 0..len {
-                        let v = get(&obj, &Value::Number(i as f64))?;
-                        let mapped = if has_map {
-                            mapfn.clone().call_with_receiver(this_arg.clone(), &[v, Value::Number(i as f64)])?
-                        } else {
-                            v
-                        };
-                        result.push(mapped);
+                    let length = length_of_array_like(&obj)?;
+                    let length_arg = Value::Number(length as f64);
+                    let result = if receiver.is_constructor() {
+                        receiver.construct(&[length_arg])?
+                    } else {
+                        array_new(vec![length_arg])?
+                    };
+                    for index in 0..length {
+                        let value = get(&obj, &Value::Number(index as f64))?;
+                        define_data_property_or_throw(&result, index, map_value(value, index)?)?;
                     }
-                }
-                Ok(Value::array(result))
+                    (result, length)
+                } else {
+                    if !method.is_callable() {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator is not callable")));
+                    }
+                    let result = if receiver.is_constructor() {
+                        receiver.construct(&[])?
+                    } else {
+                        Value::array(Vec::new())
+                    };
+                    let mut iter = get_iterator_from_method(&items, method)?;
+                    let mut index = 0;
+                    loop {
+                        if index as u64 == 9_007_199_254_740_991 {
+                            let _ = iter.close();
+                            return Err(JsError::Thrown(Value::error("TypeError", "Invalid array length")));
+                        }
+                        let Some(value) = iter.step()? else { break };
+                        if let Err(error) = map_value(value, index)
+                            .and_then(|mapped| define_data_property_or_throw(&result, index, mapped))
+                        {
+                            let _ = iter.close();
+                            return Err(error);
+                        }
+                        index += 1;
+                    }
+                    (result, index)
+                };
+                set_property(&result, &Value::static_text(LENGTH_KEY), Value::Number(length as f64), true)?;
+                Ok(result)
             }).with_builtin_signature("from", 1),
         );
         if let Value::Object(proto_obj) = &proto {
@@ -7336,12 +7362,11 @@ fn make_proxy_constructor() -> Value {
 }
 
 fn array_like_len(receiver: &Value) -> JsResult<usize> {
-    let n = to_number(&get(receiver, &Value::static_text(LENGTH_KEY))?)?;
-    if n.is_nan() || n <= 0.0 {
-        Ok(0)
-    } else {
-        Ok(n.trunc().min(4_294_967_295.0) as usize)
-    }
+    Ok(length_of_array_like(receiver)?.min(u32::MAX as usize))
+}
+
+fn length_of_array_like(receiver: &Value) -> JsResult<usize> {
+    to_length(&get(receiver, &Value::static_text(LENGTH_KEY))?)
 }
 
 fn rel_index(raw: &Value, len: usize) -> JsResult<usize> {
@@ -7388,32 +7413,61 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
         }
     }).with_builtin_signature("at", 1));
 
-    p.insert_hidden(js("concat"), Value::compiled_function(false, |r, _, args| {
+    p.insert_hidden(js("slice"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let mut out = Vec::new();
-        let mut items = Vec::with_capacity(1 + args.len());
-        items.push(o);
-        items.extend_from_slice(args);
-        for item in items {
-            let spreadable = if item.is_object() {
-                let s = get(&item, &Value::Symbol(SYM_IS_CONCAT_SPREADABLE))?;
-                if matches!(s, Value::Undefined) { matches!(item, Value::Array(_)) } else { s.truthy() }
-            } else { false };
-            if spreadable {
-                let len = array_like_len(&item)?;
-                for i in 0..len {
-                    let key = Value::Number(i as f64);
-                    if has_property(key.clone(), item.clone())?.truthy() {
-                        out.push(get(&item, &key)?);
-                    } else {
-                        out.push(Value::Hole);
-                    }
-                }
-            } else {
-                out.push(item);
+        let len = length_of_array_like(&o)?;
+        let start = rel_index(&argument(args, 0), len)?;
+        let end = match args.get(1) {
+            None | Some(Value::Undefined) => len,
+            Some(value) => rel_index(value, len)?,
+        };
+        let count = end.saturating_sub(start);
+        let out = array_species_create(&o, count)?;
+        let mut cursor = start as u64;
+        while let Some(index) = next_array_iteration_index(&o, cursor, end as u64)? {
+            cursor = index + 1;
+            let key = Value::Number(index as f64);
+            if has_property(key.clone(), o.clone())?.truthy() {
+                define_data_property_or_throw(&out, index as usize - start, get(&o, &key)?)?;
             }
         }
-        Ok(Value::array(out))
+        set_property(&out, &Value::static_text(LENGTH_KEY), Value::Number(count as f64), true)?;
+        Ok(out)
+    }).with_builtin_signature("slice", 2));
+
+    p.insert_hidden(js("concat"), Value::compiled_function(false, |r, _, args| {
+        let o = object_receiver(r)?;
+        let out = array_species_create(&o, 0)?;
+        let mut next = 0usize;
+        for item in std::iter::once(&o).chain(args) {
+            let spreadable = if item.is_object() {
+                let spread = get(item, &Value::Symbol(SYM_IS_CONCAT_SPREADABLE))?;
+                if matches!(spread, Value::Undefined) { is_array(item)? } else { spread.truthy() }
+            } else { false };
+            if spreadable {
+                let len = length_of_array_like(item)?;
+                if next as u64 + len as u64 > 9_007_199_254_740_991 {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Invalid array length")));
+                }
+                let mut cursor = 0;
+                while let Some(index) = next_array_iteration_index(item, cursor, len as u64)? {
+                    cursor = index + 1;
+                    let key = Value::Number(index as f64);
+                    if has_property(key.clone(), item.clone())?.truthy() {
+                        define_data_property_or_throw(&out, next + index as usize, get(item, &key)?)?;
+                    }
+                }
+                next += len;
+            } else {
+                if next as u64 == 9_007_199_254_740_991 {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Invalid array length")));
+                }
+                define_data_property_or_throw(&out, next, item.clone())?;
+                next += 1;
+            }
+        }
+        set_property(&out, &Value::static_text(LENGTH_KEY), Value::Number(next as f64), true)?;
+        Ok(out)
     }).with_builtin_signature("concat", 1));
 
     p.insert_hidden(js("every"), Value::compiled_function(false, |r, _, args| {
@@ -7454,21 +7508,25 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("filter"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let cb = argument(args, 0);
         if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "filter callback must be callable"))); }
         let this_arg = argument(args, 1);
-        let mut out = Vec::new();
-        for i in 0..len {
-            let key = Value::Number(i as f64);
+        let out = array_species_create(&o, 0)?;
+        let mut next = 0;
+        let mut cursor = 0;
+        while let Some(index) = next_array_iteration_index(&o, cursor, len as u64)? {
+            cursor = index + 1;
+            let key = Value::Number(index as f64);
             if has_property(key.clone(), o.clone())?.truthy() {
                 let v = get(&o, &key)?;
                 if cb.clone().call_with_receiver(this_arg.clone(), &[v.clone(), key, o.clone()])?.truthy() {
-                    out.push(v);
+                    define_data_property_or_throw(&out, next, v)?;
+                    next += 1;
                 }
             }
         }
-        Ok(Value::array(out))
+        Ok(out)
     }).with_builtin_signature("filter", 1));
 
     p.insert_hidden(js("reduce"), Value::compiled_function(false, |r, _, args| {
@@ -7678,7 +7736,7 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("splice"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let actual_start = if args.is_empty() { 0 } else { rel_index(&args[0], len)? };
         let (insert_items, actual_delete) = if args.is_empty() {
             (&[][..], 0)
@@ -7693,15 +7751,16 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
         if (len as u64).saturating_add(item_count as u64).saturating_sub(actual_delete as u64) > 9_007_199_254_740_991 {
             return Err(JsError::Thrown(Value::error("TypeError", "Invalid array length")));
         }
-        let mut removed = Vec::with_capacity(actual_delete);
-        for k in 0..actual_delete {
-            let key = Value::Number((actual_start + k) as f64);
+        let removed = array_species_create(&o, actual_delete)?;
+        let mut cursor = actual_start as u64;
+        while let Some(index) = next_array_iteration_index(&o, cursor, (actual_start + actual_delete) as u64)? {
+            cursor = index + 1;
+            let key = Value::Number(index as f64);
             if has_property(key.clone(), o.clone())?.truthy() {
-                removed.push(get(&o, &key)?);
-            } else {
-                removed.push(Value::Hole);
+                define_data_property_or_throw(&removed, index as usize - actual_start, get(&o, &key)?)?;
             }
         }
+        set_property(&removed, &Value::static_text(LENGTH_KEY), Value::Number(actual_delete as f64), true)?;
         if item_count < actual_delete {
             for k in actual_start..(len - actual_delete) {
                 let from = Value::Number((k + actual_delete) as f64);
@@ -7730,7 +7789,7 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
             set_property(&o, &Value::Number((actual_start + j) as f64), item.clone(), true)?;
         }
         set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number((len - actual_delete + item_count) as f64), true)?;
-        Ok(Value::array(removed))
+        Ok(removed)
     }).with_builtin_signature("splice", 2));
 
     p.insert_hidden(js("copyWithin"), Value::compiled_function(false, |r, _, args| {
