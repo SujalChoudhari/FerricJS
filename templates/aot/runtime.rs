@@ -229,7 +229,7 @@ enum PropKey<'a> {
     Symbol(u64),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum OwnedPropKey {
     Text(JsText),
     Symbol(u64),
@@ -2083,7 +2083,7 @@ impl ArrayHandle {
         !self.0.length_read_only.get() || index < self.len_int() as usize
     }
 
-    fn define_length(&self, update: PropertyUpdate) -> JsResult<()> {
+    fn define_length(&self, update: PropertyUpdate) -> JsResult<bool> {
         let length = update.value.as_ref().map(array_length_number).transpose()?;
         let read_only = self.0.length_read_only.get();
         if update.configurable == Some(true) || update.enumerable == Some(true)
@@ -2091,7 +2091,7 @@ impl ArrayHandle {
             || read_only && (update.writable == Some(true)
                 || length.is_some_and(|length| length != self.len_int() as usize))
         {
-            return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine array length")));
+            return Ok(false);
         }
         let resized = match length {
             Some(length) if !read_only => self.resize(length)?,
@@ -2100,10 +2100,7 @@ impl ArrayHandle {
         if update.writable == Some(false) {
             self.0.length_read_only.set(true);
         }
-        if !resized {
-            return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a non-configurable array element")));
-        }
-        Ok(())
+        Ok(resized)
     }
 
     fn delete_index(&self, index: usize) -> bool {
@@ -3110,7 +3107,7 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
         ("hasOwn", 2, |args| has_own(argument(args, 0), argument(args, 1))),
         ("is", 2, |args| Ok(Value::Bool(same_value(&argument(args, 0), &argument(args, 1))))),
         ("preventExtensions", 1, |args| prevent_extensions(argument(args, 0))),
-        ("isExtensible", 1, |args| Ok(Value::Bool(is_extensible(&argument(args, 0))))),
+        ("isExtensible", 1, |args| is_extensible(&argument(args, 0)).map(Value::Bool)),
         ("seal", 1, |args| set_integrity_level(argument(args, 0), false)),
         ("freeze", 1, |args| set_integrity_level(argument(args, 0), true)),
         ("isSealed", 1, |args| test_integrity_level(argument(args, 0), false).map(Value::Bool)),
@@ -3147,59 +3144,78 @@ fn ordinary_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
         Value::Date(d) => Some(&d.properties),
         Value::Temporal(t) => Some(&t.properties),
         Value::Promise(p) => Some(&p.0.properties),
-        Value::Map(m) => None, // handled via RefCell borrow below when needed
+        Value::WeakRef(wr) => Some(&wr.properties),
+        Value::FinalizationRegistry(fr) => Some(&fr.properties),
         _ => None,
     }
 }
 
-pub fn is_extensible(target: &Value) -> bool {
+pub fn is_extensible(target: &Value) -> JsResult<bool> {
     if let Value::Proxy(proxy) = target {
-        if let Ok((inner, handler, trap)) = proxy.trap("isExtensible") {
-            if let Some(trap) = trap {
-                return trap.call_with_receiver(handler, &[inner]).is_ok_and(|v| v.truthy());
+        let (inner, handler, trap) = proxy.trap("isExtensible")?;
+        if let Some(trap) = trap {
+            let result = trap.call_with_receiver(handler, &[inner.clone()])?.truthy();
+            if result != is_extensible(&inner)? {
+                return Err(proxy_invariant_error("isExtensible"));
             }
-            return is_extensible(&inner);
+            return Ok(result);
         }
-        return false;
+        return is_extensible(&inner);
     }
     if let Some(storage) = ordinary_storage(target) {
-        return !storage.borrow().non_extensible;
+        return Ok(!storage.borrow().non_extensible);
     }
-    match target {
+    Ok(match target {
         Value::Array(array) => !array.0.non_extensible.get(),
         Value::Map(m) => !m.borrow().properties.borrow().non_extensible,
         Value::Set(s) => !s.borrow().properties.borrow().non_extensible,
-        Value::Promise(_) | Value::WeakMap(_) | Value::WeakSet(_) | Value::WeakRef(_) | Value::FinalizationRegistry(_) => true,
-        _ => false,
-    }
+        Value::WeakMap(m) => !m.borrow().properties.borrow().non_extensible,
+        Value::WeakSet(s) => !s.borrow().properties.borrow().non_extensible,
+        _ => target.is_object() && !matches!(target, Value::Namespace(_)),
+    })
+}
+
+fn proxy_invariant_error(trap: &str) -> JsError {
+    JsError::Thrown(Value::error("TypeError", format!("Proxy {trap} trap invariant violation")))
 }
 
 fn prevent_extensions(target: Value) -> JsResult<Value> {
-    if let Value::Proxy(proxy) = &target {
+    if !try_prevent_extensions(&target)? {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot prevent extensions")));
+    }
+    Ok(target)
+}
+
+fn try_prevent_extensions(target: &Value) -> JsResult<bool> {
+    if let Value::Proxy(proxy) = target {
         let (inner, handler, trap) = proxy.trap("preventExtensions")?;
         if let Some(trap) = trap {
             if !trap.call_with_receiver(handler, &[inner.clone()])?.truthy() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Proxy preventExtensions trap returned falsy")));
+                return Ok(false);
             }
-            if is_extensible(&inner) {
-                return Err(JsError::Thrown(Value::error("TypeError", "Proxy preventExtensions trap invariant violation")));
+            if is_extensible(&inner)? {
+                return Err(proxy_invariant_error("preventExtensions"));
             }
-            return Ok(target);
+            return Ok(true);
         }
-        prevent_extensions(inner)?;
-        return Ok(target);
+        return try_prevent_extensions(&inner);
     }
-    if let Value::Function(function) = &target {
+    if let Value::Function(function) = target {
         function.ensure_prototype();
     }
-    if let Some(storage) = ordinary_storage(&target) {
+    if let Some(storage) = ordinary_storage(target) {
         storage.borrow_mut().non_extensible = true;
-    } else if let Value::Array(array) = &target {
-        array.0.non_extensible.set(true);
-    } else if matches!(target, Value::Promise(_)) {
-        return Err("preventing extensions on this object is outside the native subset".into());
+    } else {
+        match target {
+            Value::Array(array) => array.0.non_extensible.set(true),
+            Value::Map(m) => m.borrow().properties.borrow_mut().non_extensible = true,
+            Value::Set(s) => s.borrow().properties.borrow_mut().non_extensible = true,
+            Value::WeakMap(m) => m.borrow().properties.borrow_mut().non_extensible = true,
+            Value::WeakSet(s) => s.borrow().properties.borrow_mut().non_extensible = true,
+            _ => {}
+        }
     }
-    Ok(target)
+    Ok(true)
 }
 
 fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
@@ -3250,7 +3266,7 @@ fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
 }
 
 fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
-    if is_extensible(&target) {
+    if is_extensible(&target)? {
         return Ok(false);
     }
     if let Value::Array(_) = &target {
@@ -3339,7 +3355,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
             if !proto.is_object() && !matches!(proto, Value::Null) {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy getPrototypeOf trap must return an object or null")));
             }
-            if !is_extensible(&inner) {
+            if !is_extensible(&inner)? {
                 let target_proto = get_prototype_of(inner)?;
                 if !same_value(&proto, &target_proto) {
                     return Err(JsError::Thrown(Value::error("TypeError", "Proxy getPrototypeOf trap invariant violation")));
@@ -3374,58 +3390,49 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
 }
 
 pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
-    if let Value::Proxy(proxy) = &target {
-        if !prototype.is_object() && !matches!(prototype, Value::Null) {
-            return Err(JsError::Thrown(Value::error("TypeError", "prototype must be an object or null")));
-        }
-        let (inner, handler, trap) = proxy.trap("setPrototypeOf")?;
-        if let Some(trap) = trap {
-            if !trap.call_with_receiver(handler, &[inner.clone(), prototype.clone()])?.truthy() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Proxy setPrototypeOf trap returned falsy")));
-            }
-            if !is_extensible(&inner) {
-                let target_proto = get_prototype_of(inner)?;
-                if !same_value(&prototype, &target_proto) {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Proxy setPrototypeOf trap invariant violation")));
-                }
-            }
-            return Ok(target);
-        }
-        set_prototype_of(inner, prototype)?;
-        return Ok(target);
-    }
     if matches!(target, Value::Undefined | Value::Null) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot set prototype of null or undefined")));
     }
-    if !prototype.is_object() && !matches!(prototype, Value::Null) {
-        return Err(JsError::Thrown(Value::error("TypeError", "expected an object or null prototype")));
-    }
-    if !target.is_object() {
-        return Ok(target);
-    }
     let prototype = prototype_value(prototype)?;
+    if target.is_object() && !try_set_prototype_of(&target, prototype)? {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot set prototype")));
+    }
+    Ok(target)
+}
+
+fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bool> {
     let requested = prototype.clone().unwrap_or(Value::Null);
-    if get_prototype_of(target.clone())?.equals(&requested) {
-        return Ok(target);
+    if let Value::Proxy(proxy) = target {
+        let (inner, handler, trap) = proxy.trap("setPrototypeOf")?;
+        if let Some(trap) = trap {
+            if !trap.call_with_receiver(handler, &[inner.clone(), requested.clone()])?.truthy() {
+                return Ok(false);
+            }
+            if !is_extensible(&inner)? && !same_value(&requested, &get_prototype_of(inner)?) {
+                return Err(proxy_invariant_error("setPrototypeOf"));
+            }
+            return Ok(true);
+        }
+        return try_set_prototype_of(&inner, prototype);
     }
-    let (Value::Object(object) | Value::Error(object)) = &target else {
-        return Err(JsError::Thrown(Value::error("TypeError", "expected an ordinary object")));
+    if same_value(&get_prototype_of(target.clone())?, &requested) {
+        return Ok(true);
+    }
+    let (Value::Object(object) | Value::Error(object)) = target else {
+        return Ok(false);
     };
-    if object.borrow().non_extensible {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot change prototype of a non-extensible object")));
+    if object.borrow().non_extensible || OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) {
+        return Ok(false);
     }
-    if OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) && prototype.is_some() {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot change Object.prototype's prototype")));
-    }
-    let mut parent = prototype.clone().unwrap_or(Value::Null);
-    while !matches!(parent, Value::Null) {
-        if parent.equals(&target) {
-            return Err(JsError::Thrown(Value::error("TypeError", "cyclic object prototype")));
+    let mut parent = requested;
+    while !matches!(parent, Value::Null | Value::Proxy(_)) {
+        if same_value(&parent, target) {
+            return Ok(false);
         }
         parent = get_prototype_of(parent)?;
     }
     object.borrow_mut().prototype = prototype;
-    Ok(target)
+    Ok(true)
 }
 
 pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
@@ -3476,15 +3483,7 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             Value::Date(d) => Ok(d.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::Promise(p) => Ok(p.0.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
             Value::Temporal(t) => Ok(t.properties.borrow().symbols.as_ref().is_some_and(|s| s.get(id).is_some())),
-            Value::Proxy(proxy) => {
-                let (target, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
-                if let Some(trap) = trap {
-                    let desc = trap.call_with_receiver(handler, &[target, Value::Symbol(id)])?;
-                    Ok(!matches!(desc, Value::Undefined))
-                } else {
-                    owns_prop_key(&target, key)
-                }
-            }
+            Value::Proxy(_) => Ok(own_property_key(target, key)?.is_some()),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             _ => Ok(false),
         },
@@ -3527,15 +3526,7 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
             Value::Date(d) => Ok(d.properties.borrow().get(key).is_some()),
             Value::Promise(p) => Ok(p.0.properties.borrow().get(key).is_some()),
             Value::Temporal(t) => Ok(t.properties.borrow().get(key).is_some()),
-            Value::Proxy(proxy) => {
-                let (target, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
-                if let Some(trap) = trap {
-                    let desc = trap.call_with_receiver(handler, &[target, Value::text(key)])?;
-                    Ok(!matches!(desc, Value::Undefined))
-                } else {
-                    owns_prop_key(&target, PropKey::Text(key))
-                }
-            }
+            Value::Proxy(_) => Ok(own_property_key(target, PropKey::Text(key))?.is_some()),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
             Value::Number(_) | Value::Bool(_) | Value::BigInt(_) | Value::Symbol(_) => Ok(false),
             _ => Ok(false),
@@ -3638,24 +3629,53 @@ fn own_property(target: &Value, key: &[u16]) -> JsResult<Option<OwnProperty>> {
 }
 
 fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProperty>> {
+    if let Value::Proxy(proxy) = target {
+        let (inner, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
+        let Some(trap) = trap else {
+            return own_property_key(&inner, key);
+        };
+        let key_value = match key {
+            PropKey::Text(text) => Value::text(text),
+            PropKey::Symbol(id) => Value::Symbol(id),
+        };
+        let result = trap.call_with_receiver(handler, &[inner.clone(), key_value])?;
+        if !result.is_object() && !matches!(result, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Proxy getOwnPropertyDescriptor trap must return an object or undefined")));
+        }
+        let current = own_property_key(&inner, key)?;
+        if matches!(result, Value::Undefined) {
+            if property_is_protected(&inner, current.as_ref())? {
+                return Err(proxy_invariant_error("getOwnPropertyDescriptor"));
+            }
+            return Ok(None);
+        }
+        let extensible = is_extensible(&inner)?;
+        let next = PropertyUpdate::read(result)?.complete(None);
+        if !proxy_descriptor_compatible(current.as_ref(), &next, extensible,
+            !next.configurable, next.accessor.is_none() && !next.writable)
+        {
+            return Err(proxy_invariant_error("getOwnPropertyDescriptor"));
+        }
+        return Ok(Some(next));
+    }
     match key {
         PropKey::Symbol(id) => match target {
-            Value::Object(object) | Value::Error(object) => Ok(stored_symbol_property(&object.borrow(), id)),
-            Value::Function(function) => Ok(stored_symbol_property(&function.properties.borrow(), id)),
             Value::Array(array) => Ok(array.0.named.borrow().as_ref().and_then(|s| stored_symbol_property(s, id))),
-            Value::ArrayBuffer(buf) => Ok(stored_symbol_property(&buf.properties.borrow(), id)),
-            Value::TypedArray(ta) => Ok(stored_symbol_property(&ta.properties.borrow(), id)),
-            Value::DataView(dv) => Ok(stored_symbol_property(&dv.properties.borrow(), id)),
-            Value::RegExp(re) => Ok(stored_symbol_property(&re.properties.borrow(), id)),
             Value::Namespace(_) if id == SYM_TO_STRING_TAG => Ok(Some(OwnProperty::new(
                 Value::text_vec("Module".encode_utf16().collect()),
                 false, false, false,
             ))),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
-            _ => Ok(None),
+            Value::Map(m) => Ok(stored_symbol_property(&m.borrow().properties.borrow(), id)),
+            Value::Set(s) => Ok(stored_symbol_property(&s.borrow().properties.borrow(), id)),
+            Value::WeakMap(m) => Ok(stored_symbol_property(&m.borrow().properties.borrow(), id)),
+            Value::WeakSet(s) => Ok(stored_symbol_property(&s.borrow().properties.borrow(), id)),
+            _ => match ordinary_storage(target) {
+                Some(storage) => Ok(stored_symbol_property(&storage.borrow(), id)),
+                None => Ok(None),
+            },
         },
         PropKey::Text(key) => match target {
-            Value::Object(object) | Value::Error(object) => stored_property(&object.borrow(), key),
             Value::Function(function) => {
                 let prototype = function.constructable && !function.no_prototype && key == PROTOTYPE_KEY;
                 if prototype {
@@ -3701,11 +3721,15 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
                 }
                 stored_property(&ta.properties.borrow(), key)
             }
-            Value::ArrayBuffer(buf) => stored_property(&buf.properties.borrow(), key),
-            Value::DataView(dv) => stored_property(&dv.properties.borrow(), key),
-            Value::RegExp(re) => stored_property(&re.properties.borrow(), key),
             Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined"))),
-            _ => Ok(None),
+            Value::Map(m) => stored_property(&m.borrow().properties.borrow(), key),
+            Value::Set(s) => stored_property(&s.borrow().properties.borrow(), key),
+            Value::WeakMap(m) => stored_property(&m.borrow().properties.borrow(), key),
+            Value::WeakSet(s) => stored_property(&s.borrow().properties.borrow(), key),
+            _ => match ordinary_storage(target) {
+                Some(storage) => stored_property(&storage.borrow(), key),
+                None => Ok(None),
+            },
         },
     }
 }
@@ -3715,19 +3739,41 @@ fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
     }
     let key = property_key(key)?;
-    if let Value::Proxy(proxy) = &target {
-        let key_val = key.clone().into_value();
-        let (inner, handler, trap) = proxy.trap("getOwnPropertyDescriptor")?;
-        if let Some(trap) = trap {
-            let desc = trap.call_with_receiver(handler, &[inner, key_val])?;
-            if !desc.is_object() && !matches!(desc, Value::Undefined) {
-                return Err(JsError::Thrown(Value::error("TypeError", "Proxy getOwnPropertyDescriptor trap must return an object or undefined")));
-            }
-            return Ok(desc);
-        }
-        return get_own_property_descriptor(inner, key_val);
-    }
     Ok(own_property_key(&target, key.as_ref())?.map_or(Value::Undefined, OwnProperty::into_object))
+}
+
+fn property_is_protected(target: &Value, current: Option<&OwnProperty>) -> JsResult<bool> {
+    match current {
+        Some(property) => Ok(!property.configurable || !is_extensible(target)?),
+        None => Ok(false),
+    }
+}
+
+fn descriptor_compatible(current: &OwnProperty, next: &OwnProperty) -> bool {
+    if current.configurable {
+        return true;
+    }
+    if next.configurable || next.enumerable != current.enumerable {
+        return false;
+    }
+    match (&current.accessor, &next.accessor) {
+        (Some(current), Some(next)) =>
+            same_value(&current.getter, &next.getter) && same_value(&current.setter, &next.setter),
+        (None, None) => current.writable || (!next.writable && same_value(&current.value, &next.value)),
+        _ => false,
+    }
+}
+
+fn proxy_descriptor_compatible(
+    current: Option<&OwnProperty>, next: &OwnProperty, extensible: bool,
+    setting_non_configurable: bool, setting_non_writable: bool,
+) -> bool {
+    let Some(current) = current else {
+        return extensible && !setting_non_configurable;
+    };
+    descriptor_compatible(current, next)
+        && !(setting_non_configurable && current.configurable)
+        && !(setting_non_writable && !current.configurable && current.accessor.is_none() && current.writable)
 }
 
 #[derive(Default)]
@@ -3758,17 +3804,37 @@ impl PropertyUpdate {
         let value = field("value")?;
         let writable = field("writable")?.map(|value| value.truthy());
         let getter = field("get")?;
-        if getter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined | Value::Function(_))) {
+        if getter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined) && !method.is_callable()) {
             return Err(JsError::Thrown(Value::error("TypeError", "invalid property getter")));
         }
         let setter = field("set")?;
-        if setter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined | Value::Function(_))) {
+        if setter.as_ref().is_some_and(|method| !matches!(method, Value::Undefined) && !method.is_callable()) {
             return Err(JsError::Thrown(Value::error("TypeError", "invalid property setter")));
         }
         if (getter.is_some() || setter.is_some()) && (value.is_some() || writable.is_some()) {
             return Err(JsError::Thrown(Value::error("TypeError", "invalid property descriptor")));
         }
         Ok(Self { value, getter, setter, writable, enumerable, configurable })
+    }
+
+    fn to_object(&self) -> Value {
+        let object = Value::object();
+        if let Value::Object(storage) = &object {
+            let mut storage = storage.borrow_mut();
+            for (name, value) in [
+                ("value", self.value.clone()),
+                ("get", self.getter.clone()),
+                ("set", self.setter.clone()),
+                ("writable", self.writable.map(Value::Bool)),
+                ("enumerable", self.enumerable.map(Value::Bool)),
+                ("configurable", self.configurable.map(Value::Bool)),
+            ] {
+                if let Some(value) = value {
+                    storage.insert(JsText::Owned(Rc::new(name.encode_utf16().collect())), value);
+                }
+            }
+        }
+        object
     }
 
     fn complete(self, current: Option<&OwnProperty>) -> OwnProperty {
@@ -3893,46 +3959,44 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
 }
 
 fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpdate) -> JsResult<()> {
+    if !try_apply_property_update(target, key, update)? {
+        return Err(JsError::Thrown(Value::error("TypeError", "cannot define property")));
+    }
+    Ok(())
+}
+
+fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpdate) -> JsResult<bool> {
     if let Value::Proxy(proxy) = target {
-        let key_val = key.clone().into_value();
         let (inner, handler, trap) = proxy.trap("defineProperty")?;
         if let Some(trap) = trap {
-            let desc = OwnProperty {
-                value: update.value.unwrap_or(Value::Undefined),
-                accessor: (update.getter.is_some() || update.setter.is_some()).then(|| Accessor {
-                    getter: update.getter.unwrap_or(Value::Undefined),
-                    setter: update.setter.unwrap_or(Value::Undefined),
-                }),
-                writable: update.writable.unwrap_or(false),
-                enumerable: update.enumerable.unwrap_or(false),
-                configurable: update.configurable.unwrap_or(false),
-            }.into_object();
-            if !trap.call_with_receiver(handler, &[inner, key_val, desc])?.truthy() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Proxy defineProperty trap returned falsy")));
+            let desc = update.to_object();
+            if !trap.call_with_receiver(handler, &[inner.clone(), key.clone().into_value(), desc])?.truthy() {
+                return Ok(false);
             }
-            return Ok(());
+            let current = own_property_key(&inner, key.as_ref())?;
+            let extensible = is_extensible(&inner)?;
+            let setting_non_configurable = update.configurable == Some(false);
+            let setting_non_writable = update.writable == Some(false);
+            let next = update.complete(current.as_ref());
+            if !proxy_descriptor_compatible(current.as_ref(), &next, extensible,
+                setting_non_configurable, setting_non_writable)
+            {
+                return Err(proxy_invariant_error("defineProperty"));
+            }
+            return Ok(true);
         }
-        return apply_property_update(&inner, key, update);
+        return try_apply_property_update(&inner, key, update);
     }
     if let (Value::Array(array), OwnedPropKey::Text(text)) = (target, &key) && length_key(text) {
-        array.define_length(update)?;
-        return Ok(());
+        return array.define_length(update);
     }
     let current = own_property_key(target, key.as_ref())?;
-    if current.is_none() && !is_extensible(target) {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot add a property to a non-extensible object")));
+    if current.is_none() && !is_extensible(target)? {
+        return Ok(false);
     }
     let next = update.complete(current.as_ref());
-    if let Some(current) = current && !current.configurable {
-        let incompatible = match (&current.accessor, &next.accessor) {
-            (Some(current), Some(next)) =>
-                !same_value(&current.getter, &next.getter) || !same_value(&current.setter, &next.setter),
-            (None, None) => !current.writable && (next.writable || !same_value(&current.value, &next.value)),
-            _ => true,
-        };
-        if next.configurable || next.enumerable != current.enumerable || incompatible {
-            return Err(JsError::Thrown(Value::error("TypeError", "cannot redefine a non-configurable property")));
-        }
+    if current.as_ref().is_some_and(|current| !descriptor_compatible(current, &next)) {
+        return Ok(false);
     }
     let attributes = PropertyAttributes {
         writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
@@ -3993,6 +4057,9 @@ fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpda
         }
         (Value::Array(array), OwnedPropKey::Text(key)) if !length_key(&key) => {
             if let Some(index) = index(&key) {
+                if !array.can_write_index(index) {
+                    return Ok(false);
+                }
                 array.define_index(index, next, attributes)?;
             } else {
                 let mut named = array.0.named.borrow_mut();
@@ -4029,7 +4096,7 @@ fn apply_property_update(target: &Value, key: OwnedPropKey, update: PropertyUpda
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 
@@ -4043,15 +4110,20 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
     if !target.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "in requires an object")));
     }
-    if let Value::Proxy(proxy) = &target {
-        let key_val = key.into_value();
-        let (inner, handler, trap) = proxy.trap("has")?;
-        if let Some(trap) = trap {
-            return Ok(Value::Bool(trap.call_with_receiver(handler, &[inner, key_val])?.truthy()));
-        }
-        return has_property(key_val, inner);
-    }
     while !matches!(target, Value::Null) {
+        if let Value::Proxy(proxy) = &target {
+            let key_val = key.clone().into_value();
+            let (inner, handler, trap) = proxy.trap("has")?;
+            if let Some(trap) = trap {
+                let found = trap.call_with_receiver(handler, &[inner.clone(), key_val])?.truthy();
+                if !found && property_is_protected(&inner, own_property_key(&inner, key.as_ref())?.as_ref())? {
+                    return Err(proxy_invariant_error("has"));
+                }
+                return Ok(Value::Bool(found));
+            }
+            target = inner;
+            continue;
+        }
         let owns = match (&target, key.as_ref()) {
             (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
             (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => true,
@@ -4072,10 +4144,13 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
     }
     let key = property_key(key)?;
     if let Value::Proxy(proxy) = &target {
-        let key_val = key.into_value();
+        let key_val = key.clone().into_value();
         let (inner, handler, trap) = proxy.trap("deleteProperty")?;
         if let Some(trap) = trap {
-            let ok = trap.call_with_receiver(handler, &[inner, key_val])?.truthy();
+            let ok = trap.call_with_receiver(handler, &[inner.clone(), key_val])?.truthy();
+            if ok && property_is_protected(&inner, own_property_key(&inner, key.as_ref())?.as_ref())? {
+                return Err(proxy_invariant_error("deleteProperty"));
+            }
             if !ok && strict {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy deleteProperty trap returned falsy")));
             }
@@ -4221,30 +4296,19 @@ fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value
     if !receiver.is_object() {
         return Ok(Value::Bool(false));
     }
-    if let Some(existing) = own_property_key(receiver, key.as_ref())? {
-        if existing.accessor.is_some() || !existing.writable {
-            return Ok(Value::Bool(false));
-        }
-        return Ok(Value::Bool(apply_property_update(receiver, key, PropertyUpdate {
-            value: Some(value),
-            writable: None,
-            enumerable: None,
-            configurable: None,
-            getter: None,
-            setter: None,
-        }).is_ok()));
-    }
-    if !is_extensible(receiver) {
+    let existing = own_property_key(receiver, key.as_ref())?;
+    if existing.as_ref().is_some_and(|property| property.accessor.is_some() || !property.writable) {
         return Ok(Value::Bool(false));
     }
-    Ok(Value::Bool(apply_property_update(receiver, key, PropertyUpdate {
+    let new_attribute = existing.is_none().then_some(true);
+    try_apply_property_update(receiver, key, PropertyUpdate {
         value: Some(value),
-        writable: Some(true),
-        enumerable: Some(true),
-        configurable: Some(true),
+        writable: new_attribute,
+        enumerable: new_attribute,
+        configurable: new_attribute,
         getter: None,
         setter: None,
-    }).is_ok()))
+    }).map(Value::Bool)
 }
 
 fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
@@ -4283,9 +4347,6 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
             return reject_property_write(value, strict);
         }
     }
-    if !is_extensible(receiver) && !owns_prop_key(receiver, key.as_ref())? {
-        return reject_property_addition(value, strict);
-    }
     if !receiver.equals(target) {
         if !receiver.is_object() {
             return reject_property_write(value, strict);
@@ -4297,15 +4358,20 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
             }
         }
         let is_new = existing.is_none();
-        apply_property_update(receiver, key, PropertyUpdate {
+        if !try_apply_property_update(receiver, key, PropertyUpdate {
             value: Some(value.clone()),
             writable: is_new.then_some(true),
             enumerable: is_new.then_some(true),
             configurable: is_new.then_some(true),
             getter: None,
             setter: None,
-        })?;
+        })? {
+            return reject_property_write(value, strict);
+        }
         return Ok(value);
+    }
+    if !is_extensible(receiver)? && !owns_prop_key(receiver, key.as_ref())? {
+        return reject_property_addition(value, strict);
     }
     match (target, key) {
         (Value::Object(object) | Value::Error(object), OwnedPropKey::Symbol(id)) => {
@@ -4977,14 +5043,16 @@ fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<V
             keys.extend(ta.properties.borrow().keys(include_hidden));
             Ok(keys)
         }
-        Value::Proxy(proxy) => {
-            let (inner, handler, trap) = proxy.trap("ownKeys")?;
-            if let Some(trap) = trap {
-                let list = trap.call_with_receiver(handler, &[inner])?;
-                let keys = create_list_from_array_like(list)?;
-                return Ok(keys.into_iter().filter(|k| matches!(k, Value::Text(_))).collect());
+        Value::Proxy(_) => {
+            let mut keys = Vec::new();
+            for key in collect_all_own_keys(target)? {
+                if let Value::Text(text) = &key
+                    && (include_hidden || own_property(target, text)?.is_some_and(|desc| desc.enumerable))
+                {
+                    keys.push(key);
+                }
             }
-            collect_own_property_keys(&inner, include_hidden)
+            Ok(keys)
         }
         Value::Function(function) => {
             if include_hidden {
@@ -5019,7 +5087,12 @@ fn collect_own_property_keys(target: &Value, include_hidden: bool) -> JsResult<V
             .map(|index| Value::text_vec(index.to_string().encode_utf16().collect()))
             .chain(include_hidden.then(|| Value::static_text(LENGTH_KEY)))
             .collect()),
-        Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Symbol(_) | Value::Promise(_) => Ok(Vec::new()),
+        Value::Map(m) => Ok(m.borrow().properties.borrow().keys(include_hidden)),
+        Value::Set(s) => Ok(s.borrow().properties.borrow().keys(include_hidden)),
+        Value::WeakMap(m) => Ok(m.borrow().properties.borrow().keys(include_hidden)),
+        Value::WeakSet(s) => Ok(s.borrow().properties.borrow().keys(include_hidden)),
+        Value::Bool(_) | Value::Number(_) | Value::BigInt(_) | Value::Symbol(_) => Ok(Vec::new()),
+        other if let Some(storage) = ordinary_storage(other) => Ok(storage.borrow().keys(include_hidden)),
         _ => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
     }
 }
@@ -5033,18 +5106,54 @@ fn collect_own_symbol_keys(target: &Value) -> JsResult<Vec<u64>> {
         Value::TypedArray(ta) => Ok(ta.properties.borrow().symbol_keys(true)),
         Value::DataView(dv) => Ok(dv.properties.borrow().symbol_keys(true)),
         Value::RegExp(re) => Ok(re.properties.borrow().symbol_keys(true)),
-        Value::Proxy(proxy) => {
-            let (inner, handler, trap) = proxy.trap("ownKeys")?;
-            if let Some(trap) = trap {
-                let list = trap.call_with_receiver(handler, &[inner])?;
-                let keys = create_list_from_array_like(list)?;
-                return Ok(keys.into_iter().filter_map(|k| if let Value::Symbol(id) = k { Some(id) } else { None }).collect());
-            }
-            collect_own_symbol_keys(&inner)
-        }
+        Value::Proxy(_) => Ok(collect_all_own_keys(target)?.into_iter()
+            .filter_map(|key| if let Value::Symbol(id) = key { Some(id) } else { None })
+            .collect()),
+        Value::Namespace(_) => Ok(vec![SYM_TO_STRING_TAG]),
         Value::Undefined | Value::Null => Err(JsError::Thrown(Value::error("TypeError", "cannot enumerate null or undefined"))),
-        _ => Ok(Vec::new()),
+        Value::Map(m) => Ok(m.borrow().properties.borrow().symbol_keys(true)),
+        Value::Set(s) => Ok(s.borrow().properties.borrow().symbol_keys(true)),
+        Value::WeakMap(m) => Ok(m.borrow().properties.borrow().symbol_keys(true)),
+        Value::WeakSet(s) => Ok(s.borrow().properties.borrow().symbol_keys(true)),
+        _ => Ok(ordinary_storage(target).map_or_else(Vec::new, |storage| storage.borrow().symbol_keys(true))),
     }
+}
+
+fn collect_all_own_keys(target: &Value) -> JsResult<Vec<Value>> {
+    let Value::Proxy(proxy) = target else {
+        let mut keys = collect_own_property_keys(target, true)?;
+        keys.extend(collect_own_symbol_keys(target)?.into_iter().map(Value::Symbol));
+        return Ok(keys);
+    };
+    let (inner, handler, trap) = proxy.trap("ownKeys")?;
+    let Some(trap) = trap else {
+        return collect_all_own_keys(&inner);
+    };
+    let list = trap.call_with_receiver(handler, &[inner.clone()])?;
+    let keys = create_list_from_array_like_with(list, |key| {
+        if !matches!(key, Value::Text(_) | Value::Symbol(_)) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Proxy ownKeys entries must be strings or symbols")));
+        }
+        property_key(key)
+    })?;
+    let mut unchecked: std::collections::HashSet<_> = keys.iter().cloned().collect();
+    if unchecked.len() != keys.len() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Proxy ownKeys trap returned duplicate keys")));
+    }
+
+    let extensible = is_extensible(&inner)?;
+    let mut missing = false;
+    for key in collect_all_own_keys(&inner)? {
+        let key = property_key(key)?;
+        let desc = own_property_key(&inner, key.as_ref())?;
+        if !unchecked.remove(&key) && (!extensible || desc.is_some_and(|desc| !desc.configurable)) {
+            missing = true;
+        }
+    }
+    if missing || (!extensible && !unchecked.is_empty()) {
+        return Err(proxy_invariant_error("ownKeys"));
+    }
+    Ok(keys.into_iter().map(OwnedPropKey::into_value).collect())
 }
 
 fn own_symbol_keys(target: Value) -> JsResult<Value> {
@@ -5072,15 +5181,9 @@ fn object_assign(args: &[Value]) -> JsResult<Value> {
             continue;
         }
         let source = object_receiver(source.clone())?;
-        for key in collect_own_property_keys(&source, true)? {
-            if own_property(&source, &key.primitive_text()?)?.is_some_and(|property| property.enumerable) {
-                let value = get(&source, &key)?;
-                set_property(&target, &key, value, true)?;
-            }
-        }
-        for sym in collect_own_symbol_keys(&source)? {
-            if own_property_key(&source, PropKey::Symbol(sym))?.is_some_and(|property| property.enumerable) {
-                let key = Value::Symbol(sym);
+        for key in collect_all_own_keys(&source)? {
+            let prop_key = property_key(key.clone())?;
+            if own_property_key(&source, prop_key.as_ref())?.is_some_and(|property| property.enumerable) {
                 let value = get(&source, &key)?;
                 set_property(&target, &key, value, true)?;
             }
@@ -5095,17 +5198,11 @@ fn define_properties(target: Value, descriptors: Value) -> JsResult<Value> {
     }
     let descriptors = object_receiver(descriptors)?;
     let mut updates = Vec::new();
-    for key in collect_own_property_keys(&descriptors, true)? {
-        let Value::Text(name) = key else { unreachable!() };
-        if own_property(&descriptors, &name)?.is_some_and(|property| property.enumerable) {
-            let update = PropertyUpdate::read(get(&descriptors, &Value::Text(name.clone()))?)?;
-            updates.push((OwnedPropKey::Text(name), update));
-        }
-    }
-    for sym in collect_own_symbol_keys(&descriptors)? {
-        if own_property_key(&descriptors, PropKey::Symbol(sym))?.is_some_and(|property| property.enumerable) {
-            let update = PropertyUpdate::read(get(&descriptors, &Value::Symbol(sym))?)?;
-            updates.push((OwnedPropKey::Symbol(sym), update));
+    for key in collect_all_own_keys(&descriptors)? {
+        let prop_key = property_key(key.clone())?;
+        if own_property_key(&descriptors, prop_key.as_ref())?.is_some_and(|property| property.enumerable) {
+            let update = PropertyUpdate::read(get(&descriptors, &key)?)?;
+            updates.push((prop_key, update));
         }
     }
     for (key, update) in updates {
@@ -5118,15 +5215,14 @@ fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
     let target = object_receiver(target)?;
     let result = Value::object();
     let Value::Object(storage) = &result else { unreachable!() };
-    for key in collect_own_property_keys(&target, true)? {
-        let Value::Text(name) = key else { unreachable!() };
-        if let Some(property) = own_property(&target, &name)? {
-            storage.borrow_mut().insert(name, property.into_object());
-        }
-    }
-    for sym in collect_own_symbol_keys(&target)? {
-        if let Some(property) = own_property_key(&target, PropKey::Symbol(sym))? {
-            storage.borrow_mut().symbols.get_or_insert_with(Default::default).insert(sym, property.into_object());
+    for key in collect_all_own_keys(&target)? {
+        let key = property_key(key)?;
+        if let Some(property) = own_property_key(&target, key.as_ref())? {
+            match key {
+                OwnedPropKey::Text(name) => storage.borrow_mut().insert(name, property.into_object()),
+                OwnedPropKey::Symbol(id) =>
+                    storage.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, property.into_object()),
+            }
         }
     }
     Ok(result)
@@ -5670,7 +5766,11 @@ fn json_revive(
 }
 
 fn json_replace_property(holder: &Value, key: JsText, value: Value) -> JsResult<()> {
-    if !own_property(holder, &key)?.map_or_else(|| is_extensible(holder), |property| property.configurable) {
+    let can_replace = match own_property(holder, &key)? {
+        Some(property) => property.configurable,
+        None => is_extensible(holder)?,
+    };
+    if !can_replace {
         return Ok(());
     }
     if let Value::Array(array) = holder && let Some(index) = index(&key) {
@@ -6095,13 +6195,17 @@ fn require_object_arg(value: Value, name: &str) -> JsResult<Value> {
 }
 
 fn create_list_from_array_like(value: Value) -> JsResult<Vec<Value>> {
+    create_list_from_array_like_with(value, Ok)
+}
+
+fn create_list_from_array_like_with<T>(value: Value, convert: impl Fn(Value) -> JsResult<T>) -> JsResult<Vec<T>> {
     if !value.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "CreateListFromArrayLike called on non-object")));
     }
     let len = to_length(&get(&value, &Value::static_text(LENGTH_KEY))?)?;
     let mut out = Vec::with_capacity(len.min(1024));
     for i in 0..len {
-        out.push(get(&value, &Value::Number(i as f64))?);
+        out.push(convert(get(&value, &Value::Number(i as f64))?)?);
     }
     Ok(out)
 }
@@ -6152,7 +6256,7 @@ fn make_reflect_object() -> Value {
                 let target = require_object_arg(argument(args, 0), "Reflect.defineProperty")?;
                 let key = property_key(argument(args, 1))?;
                 let update = PropertyUpdate::read(argument(args, 2))?;
-                Ok(Value::Bool(apply_property_update(&target, key, update).is_ok()))
+                try_apply_property_update(&target, key, update).map(Value::Bool)
             }),
             ("deleteProperty", 2, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.deleteProperty")?;
@@ -6178,27 +6282,15 @@ fn make_reflect_object() -> Value {
             }),
             ("isExtensible", 1, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.isExtensible")?;
-                Ok(Value::Bool(is_extensible(&target)))
+                is_extensible(&target).map(Value::Bool)
             }),
             ("ownKeys", 1, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.ownKeys")?;
-                if let Value::Proxy(proxy) = &target {
-                    let (inner, handler, trap) = proxy.trap("ownKeys")?;
-                    if let Some(trap) = trap {
-                        let list = trap.call_with_receiver(handler, &[inner])?;
-                        return Ok(Value::array(create_list_from_array_like(list)?));
-                    }
-                    let mut keys = collect_own_property_keys(&inner, true)?;
-                    keys.extend(collect_own_symbol_keys(&inner)?.into_iter().map(Value::Symbol));
-                    return Ok(Value::array(keys));
-                }
-                let mut keys = collect_own_property_keys(&target, true)?;
-                keys.extend(collect_own_symbol_keys(&target)?.into_iter().map(Value::Symbol));
-                Ok(Value::array(keys))
+                collect_all_own_keys(&target).map(Value::array)
             }),
             ("preventExtensions", 1, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.preventExtensions")?;
-                Ok(Value::Bool(prevent_extensions(target).is_ok()))
+                try_prevent_extensions(&target).map(Value::Bool)
             }),
             ("set", 3, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.set")?;
@@ -6209,14 +6301,8 @@ fn make_reflect_object() -> Value {
             }),
             ("setPrototypeOf", 2, |args| {
                 let target = require_object_arg(argument(args, 0), "Reflect.setPrototypeOf")?;
-                let proto = argument(args, 1);
-                if !proto.is_object() && !matches!(proto, Value::Null) {
-                    return Err(JsError::Thrown(Value::error("TypeError", "prototype must be an object or null")));
-                }
-                if !is_extensible(&target) {
-                    return Ok(Value::Bool(get_prototype_of(target)?.equals(&proto)));
-                }
-                Ok(Value::Bool(set_prototype_of(target, proto).is_ok()))
+                let proto = prototype_value(argument(args, 1))?;
+                try_set_prototype_of(&target, proto).map(Value::Bool)
             }),
         ];
         for (name, length, method) in methods {
@@ -6417,31 +6503,14 @@ pub fn copy_data_properties(target: &Value, source: &Value, excluded: &[Value]) 
         return Ok(());
     }
     let excluded_keys: Vec<OwnedPropKey> = excluded.iter().cloned().map(property_key).collect::<JsResult<_>>()?;
-    let is_excluded = |key: PropKey<'_>| -> bool {
-        excluded_keys.iter().any(|ex| match (ex.as_ref(), key) {
-            (PropKey::Text(a), PropKey::Text(b)) => a == b,
-            (PropKey::Symbol(a), PropKey::Symbol(b)) => a == b,
-            _ => false,
-        })
-    };
     let source = object_receiver(source.clone())?;
-    for key in collect_own_property_keys(&source, true)? {
+    for key in collect_all_own_keys(&source)? {
         let owned = property_key(key.clone())?;
-        if is_excluded(owned.as_ref()) {
-            continue;
-        }
-        if own_property_key(&source, owned.as_ref())?.is_some_and(|p| p.enumerable) {
+        if !excluded_keys.contains(&owned)
+            && own_property_key(&source, owned.as_ref())?.is_some_and(|property| property.enumerable)
+        {
             let value = get(&source, &key)?;
             define_literal_property(target, owned, value, false)?;
-        }
-    }
-    for sym in collect_own_symbol_keys(&source)? {
-        if is_excluded(PropKey::Symbol(sym)) {
-            continue;
-        }
-        if own_property_key(&source, PropKey::Symbol(sym))?.is_some_and(|p| p.enumerable) {
-            let value = get(&source, &Value::Symbol(sym))?;
-            define_literal_property(target, OwnedPropKey::Symbol(sym), value, false)?;
         }
     }
     Ok(())
