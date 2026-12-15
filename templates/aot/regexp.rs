@@ -2,8 +2,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use super::{
     Accessor, JsError, JsResult, JsText, ObjectHandle, ObjectStorage, PropertyAttributes,
-    SYM_MATCH, SYM_REPLACE, SYM_SEARCH, SYM_SPLIT, Value, argument, get, object_prototype,
-    set_property, to_number, to_string,
+    SYM_ITERATOR, SYM_MATCH, SYM_MATCH_ALL, SYM_REPLACE, SYM_SEARCH, SYM_SPLIT, Value, argument,
+    get, iter_result, object_prototype, set_property, to_number, to_string,
 };
 
 pub struct RegExpData {
@@ -235,16 +235,88 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
         SYM_SPLIT,
         Value::compiled_function(false, |r, _, args| {
             let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+            let limit_arg = argument(args, 1);
+            let lim: usize = if matches!(limit_arg, Value::Undefined) {
+                usize::MAX
+            } else {
+                let n = to_number(&limit_arg)?;
+                if n.is_nan() || n.is_infinite() || n == 0.0 {
+                    0
+                } else {
+                    (n.trunc().rem_euclid(4294967296.0)) as usize
+                }
+            };
             let Value::RegExp(re) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "requires RegExp"))); };
+            if lim == 0 {
+                return Ok(Value::array(Vec::new()));
+            }
             let mut parts = Vec::new();
             let mut last_end = 0usize;
             for m in re.regex.find_iter(&s) {
+                if parts.len() >= lim { break; }
                 parts.push(Value::text_vec(s[last_end..m.start()].encode_utf16().collect()));
                 last_end = m.end();
+                if parts.len() >= lim { break; }
             }
-            parts.push(Value::text_vec(s[last_end..].encode_utf16().collect()));
+            if parts.len() < lim {
+                parts.push(Value::text_vec(s[last_end..].encode_utf16().collect()));
+            }
             Ok(Value::array(parts))
         }).with_builtin_signature("[Symbol.split]", 2),
+        PropertyAttributes { writable: true, enumerable: false, configurable: true },
+    );
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_MATCH_ALL,
+        Value::compiled_function(false, |r, _, args| {
+            if !r.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "RegExp.prototype[Symbol.matchAll] requires an object")));
+            }
+            let s_val = to_string(argument(args, 0))?;
+            let (pat, flags, last_idx) = if let Value::RegExp(re) = &r {
+                (re.pattern.clone(), re.flags.clone(), get(&r, &Value::text_vec("lastIndex".encode_utf16().collect()))?)
+            } else {
+                let src = String::from_utf16_lossy(&to_string(get(&r, &Value::text_vec("source".encode_utf16().collect()))?)?.primitive_text()?);
+                let fl = String::from_utf16_lossy(&to_string(get(&r, &Value::text_vec("flags".encode_utf16().collect()))?)?.primitive_text()?);
+                (src, fl, get(&r, &Value::text_vec("lastIndex".encode_utf16().collect()))?)
+            };
+            let global = flags.contains('g');
+            let matcher = make_regexp(&pat, &flags)?;
+            let _ = set_property(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()), last_idx, true);
+            let done = Rc::new(std::cell::Cell::new(false));
+            let iter = Value::object();
+            let next_fn = Value::compiled_function(false, move |_, _, _| {
+                if done.get() {
+                    return Ok(iter_result(Value::Undefined, true));
+                }
+                let exec_fn = get(&matcher, &Value::text_vec("exec".encode_utf16().collect()))?;
+                let res = exec_fn.call_with_receiver(matcher.clone(), &[s_val.clone()])?;
+                if matches!(res, Value::Null) {
+                    done.set(true);
+                    return Ok(iter_result(Value::Undefined, true));
+                }
+                if !global {
+                    done.set(true);
+                } else {
+                    let match_str = to_string(get(&res, &Value::Number(0.0))?)?.primitive_text()?;
+                    if match_str.is_empty() {
+                        let li = to_number(&get(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()))?)?;
+                        let _ = set_property(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(li + 1.0), true);
+                    }
+                }
+                Ok(iter_result(res, false))
+            }).with_builtin_signature("next", 0);
+            if let Value::Object(st) = &iter {
+                let mut st = st.borrow_mut();
+                st.prototype = Some(super::extras::iterator_prototype());
+                st.insert_hidden(JsText::Owned(Rc::new("next".encode_utf16().collect())), next_fn);
+                st.symbols.get_or_insert_with(Default::default).define_data(
+                    SYM_ITERATOR,
+                    Value::compiled_function(false, |r, _, _| Ok(r)),
+                    PropertyAttributes { writable: true, enumerable: false, configurable: true },
+                );
+            }
+            Ok(iter)
+        }).with_builtin_signature("[Symbol.matchAll]", 1),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
 

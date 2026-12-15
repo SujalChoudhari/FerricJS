@@ -4461,12 +4461,12 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
         }
         (Value::Text(text), "indexOf", args) => {
             let sub = match args.first() {
-                Some(v) => v.primitive_text()?,
+                Some(v) => to_string(v.clone())?.primitive_text()?,
                 None => "undefined".encode_utf16().collect(),
             };
             let from = match args.get(1) {
                 None | Some(Value::Undefined) => 0usize,
-                Some(v) => (v.number()?.trunc().max(0.0) as usize).min(text.len()),
+                Some(v) => (to_number(v)?.trunc().max(0.0) as usize).min(text.len()),
             };
             if sub.is_empty() {
                 return Ok(Value::Number(from as f64));
@@ -4479,21 +4479,21 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
         }
         (Value::Text(text), "startsWith", args) => {
             let sub = match args.first() {
-                Some(v) => v.primitive_text()?,
+                Some(v) => to_string(v.clone())?.primitive_text()?,
                 None => "undefined".encode_utf16().collect(),
             };
             Ok(Value::Bool(text.starts_with(&sub)))
         }
         (Value::Text(text), "endsWith", args) => {
             let sub = match args.first() {
-                Some(v) => v.primitive_text()?,
+                Some(v) => to_string(v.clone())?.primitive_text()?,
                 None => "undefined".encode_utf16().collect(),
             };
             Ok(Value::Bool(text.ends_with(&sub)))
         }
         (Value::Text(text), "includes", args) => {
             let sub = match args.first() {
-                Some(v) => v.primitive_text()?,
+                Some(v) => to_string(v.clone())?.primitive_text()?,
                 None => "undefined".encode_utf16().collect(),
             };
             if sub.is_empty() {
@@ -4504,8 +4504,8 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             ))
         }
         (Value::Text(text), "replaceAll", [from, to]) => {
-            let a = from.primitive_text()?;
-            let b = to.primitive_text()?;
+            let a = to_string(from.clone())?.primitive_text()?;
+            let b = to_string(to.clone())?.primitive_text()?;
             if a.is_empty() {
                 return Ok(Value::Text(text));
             }
@@ -7729,7 +7729,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         to_string(r)?.primitive_text()
     };
 
-    for (name, len) in [("charAt", 1u8), ("charCodeAt", 1), ("indexOf", 1), ("lastIndexOf", 1), ("startsWith", 1), ("endsWith", 1), ("includes", 1), ("replaceAll", 2), ("slice", 2), ("split", 2), ("substring", 2), ("trim", 0)] {
+    for (name, len) in [("charAt", 1u8), ("charCodeAt", 1), ("indexOf", 1), ("lastIndexOf", 1), ("startsWith", 1), ("endsWith", 1), ("includes", 1), ("slice", 2), ("substring", 2), ("trim", 0)] {
         p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
             let s = str_this(r)?;
             MethodCall::Intrinsic { receiver: Value::text(&s), name }.invoke(args.to_vec())
@@ -7878,9 +7878,12 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {
         let s = str_this(r)?;
         let re_arg = argument(args, 0);
-        if let Value::RegExp(_) = &re_arg {
+        if !matches!(re_arg, Value::Undefined | Value::Null) && re_arg.is_object() {
             let sym_match = get(&re_arg, &Value::Symbol(SYM_MATCH))?;
-            if sym_match.is_callable() {
+            if !matches!(sym_match, Value::Undefined | Value::Null) {
+                if !sym_match.is_callable() {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Symbol.match is not callable")));
+                }
                 return sym_match.call_with_receiver(re_arg, &[Value::text(&s)]);
             }
         }
@@ -7889,6 +7892,143 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         let sym_match = get(&re, &Value::Symbol(SYM_MATCH))?;
         sym_match.call_with_receiver(re, &[Value::text(&s)])
     }).with_builtin_signature("match", 1));
+
+    p.insert_hidden(js("matchAll"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let re_arg = argument(args, 0);
+        if !matches!(re_arg, Value::Undefined | Value::Null) {
+            if let Value::RegExp(re) = &re_arg {
+                if !re.flags.contains('g') {
+                    return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")));
+                }
+            }
+            if re_arg.is_object() {
+                let sym_ma = get(&re_arg, &Value::Symbol(SYM_MATCH_ALL))?;
+                if !matches!(sym_ma, Value::Undefined | Value::Null) {
+                    if !sym_ma.is_callable() {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.matchAll is not callable")));
+                    }
+                    return sym_ma.call_with_receiver(re_arg, &[Value::text(&s)]);
+                }
+            }
+        }
+        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
+        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect()), Value::text_vec("g".encode_utf16().collect())])?;
+        let sym_ma = get(&re, &Value::Symbol(SYM_MATCH_ALL))?;
+        sym_ma.call_with_receiver(re, &[Value::text(&s)])
+    }).with_builtin_signature("matchAll", 1));
+
+    p.insert_hidden(js("split"), Value::compiled_function(false, move |r, _, args| {
+        if matches!(r, Value::Undefined | Value::Null) {
+            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.split called on null or undefined")));
+        }
+        let sep = argument(args, 0);
+        let limit_arg = argument(args, 1);
+        if !matches!(sep, Value::Undefined | Value::Null) && sep.is_object() {
+            let splitter = get(&sep, &Value::Symbol(SYM_SPLIT))?;
+            if !matches!(splitter, Value::Undefined | Value::Null) {
+                if !splitter.is_callable() {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Symbol.split is not callable")));
+                }
+                return splitter.call_with_receiver(sep, &[r, limit_arg]);
+            }
+        }
+        let s = to_string(r)?.primitive_text()?;
+        let lim: usize = if matches!(limit_arg, Value::Undefined) {
+            usize::MAX
+        } else {
+            let n = to_number(&limit_arg)?;
+            if n.is_nan() || n.is_infinite() || n == 0.0 {
+                0
+            } else {
+                (n.trunc().rem_euclid(4294967296.0)) as usize
+            }
+        };
+        if lim == 0 {
+            return Ok(Value::array(Vec::new()));
+        }
+        if matches!(sep, Value::Undefined) {
+            return Ok(Value::array(vec![Value::text(&s)]));
+        }
+        let pat = to_string(sep)?.primitive_text()?;
+        if pat.is_empty() {
+            let parts: Vec<Value> = s.iter().take(lim).map(|u| Value::text(&[*u])).collect();
+            return Ok(Value::array(parts));
+        }
+        let mut parts = Vec::new();
+        let mut pos = 0usize;
+        while parts.len() + 1 < lim && pos + pat.len() <= s.len() {
+            if let Some(rel) = s[pos..].windows(pat.len()).position(|w| w == pat.as_slice()) {
+                parts.push(Value::text(&s[pos..pos + rel]));
+                pos += rel + pat.len();
+            } else {
+                break;
+            }
+        }
+        if parts.len() < lim {
+            parts.push(Value::text(&s[pos..]));
+        }
+        Ok(Value::array(parts))
+    }).with_builtin_signature("split", 2));
+
+    p.insert_hidden(js("replaceAll"), Value::compiled_function(false, move |r, _, args| {
+        if matches!(r, Value::Undefined | Value::Null) {
+            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called on null or undefined")));
+        }
+        let search = argument(args, 0);
+        let replace_val = argument(args, 1);
+        if !matches!(search, Value::Undefined | Value::Null) {
+            if let Value::RegExp(re) = &search {
+                if !re.flags.contains('g') {
+                    return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")));
+                }
+            }
+            if search.is_object() {
+                let replacer = get(&search, &Value::Symbol(SYM_REPLACE))?;
+                if !matches!(replacer, Value::Undefined | Value::Null) {
+                    if !replacer.is_callable() {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.replace is not callable")));
+                    }
+                    return replacer.call_with_receiver(search, &[r, replace_val]);
+                }
+            }
+        }
+        let s = to_string(r)?.primitive_text()?;
+        let pat = to_string(search)?.primitive_text()?;
+        let fn_rep = replace_val.is_callable();
+        let rep_str = if fn_rep { Vec::new() } else { to_string(replace_val.clone())?.primitive_text()? };
+        let mut out = Vec::new();
+        if pat.is_empty() {
+            for i in 0..=s.len() {
+                if fn_rep {
+                    let r_val = replace_val.clone().call(&[Value::text(&[]), Value::Number(i as f64), Value::text(&s)])?;
+                    out.extend_from_slice(&to_string(r_val)?.primitive_text()?);
+                } else {
+                    out.extend_from_slice(&rep_str);
+                }
+                if i < s.len() { out.push(s[i]); }
+            }
+            return Ok(Value::text(&out));
+        }
+        let mut pos = 0usize;
+        while pos + pat.len() <= s.len() {
+            if let Some(rel) = s[pos..].windows(pat.len()).position(|w| w == pat.as_slice()) {
+                out.extend_from_slice(&s[pos..pos + rel]);
+                let m_pos = pos + rel;
+                if fn_rep {
+                    let r_val = replace_val.clone().call(&[Value::text(&pat), Value::Number(m_pos as f64), Value::text(&s)])?;
+                    out.extend_from_slice(&to_string(r_val)?.primitive_text()?);
+                } else {
+                    out.extend_from_slice(&rep_str);
+                }
+                pos = m_pos + pat.len();
+            } else {
+                break;
+            }
+        }
+        out.extend_from_slice(&s[pos..]);
+        Ok(Value::text(&out))
+    }).with_builtin_signature("replaceAll", 2));
 
     p.insert_hidden(js("search"), Value::compiled_function(false, move |r, _, args| {
         let s = str_this(r)?;
