@@ -348,10 +348,9 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
     for script in &scripts {
         let mut declarations = Locals::new();
         for name in var_declared_names(script).into_iter().chain(lexically_declared_names(script)) {
-            if locals.contains_key(&name) || compiler.reserved(name) {
-                return Err("redeclaring a prior binding or shadowing a native built-in is outside the native subset".into());
+            if !locals.contains_key(&name) {
+                declarations.insert(name, true);
             }
-            declarations.insert(name, true);
         }
         for item in script.statements().statements() {
             if let StatementListItem::Declaration(declaration) = item
@@ -669,8 +668,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn binding(&self, locals: &mut Locals, name: Sym, mutable: bool) -> Result<()> {
-        if self.reserved(name)
-            || self.functions.contains_key(&name)
+        if (!self.shared_bindings && (self.reserved(name) || self.functions.contains_key(&name)))
             || locals.insert(name, mutable).is_some()
         {
             return Err("shadowed or reserved binding is outside the native subset".into());
@@ -1035,9 +1033,6 @@ impl<'a> Compiler<'a> {
         for symbol in names.into_iter().collect::<BTreeSet<_>>() {
             if parameters.contains_key(&symbol) || functions.contains(&symbol) {
                 continue;
-            }
-            if self.reserved(symbol) {
-                return Err("var binding shadows a native built-in".into());
             }
             locals.insert(symbol, true);
             writeln!(out, "let v{} = runtime::Binding::new(Value::Undefined);", symbol.get())
@@ -1629,7 +1624,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(parameter) = parameter {
             for symbol in bound_names(parameter) {
-                if self.reserved(symbol) || self.functions.contains_key(&symbol) {
+                if !self.shared_bindings && (self.reserved(symbol) || self.functions.contains_key(&symbol)) {
                     return Err("catch binding shadows a native function or built-in".into());
                 }
                 scope.insert(symbol, true);
@@ -4559,7 +4554,7 @@ impl<'a> Compiler<'a> {
                             args.join(", "),
                         )
                     }
-                    Expression::Identifier(name) => {
+                    Expression::Identifier(name) if !locals.contains_key(&name.sym()) && !self.functions.contains_key(&name.sym()) => {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
                             (Some("print"), [value]) if self.test_host => format!("runtime::log({value})?"),
@@ -4671,7 +4666,10 @@ impl<'a> Compiler<'a> {
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
-                        } else if target_name == Some("Math") && let Some(fast) = math_call(method, &args) {
+                        } else if target_name == Some("Math")
+                            && !matches!(unwrap_parens_expr(property.target()), Expression::Identifier(id) if locals.contains_key(&id.sym()))
+                            && let Some(fast) = math_call(method, &args)
+                        {
                             fast
                         } else if self.specialize
                             && method == "fill"
@@ -5019,7 +5017,7 @@ impl<'a> Compiler<'a> {
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
         if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
             for sym in bound_names(binding) {
-                if self.reserved(sym) || self.functions.contains_key(&sym) {
+                if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
                     return Err("shadowed or reserved binding is outside the native subset".into());
                 }
                 scope.insert(sym, mutable);
@@ -5066,7 +5064,7 @@ impl<'a> Compiler<'a> {
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
         if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
             for sym in bound_names(binding) {
-                if self.reserved(sym) || self.functions.contains_key(&sym) {
+                if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
                     return Err("shadowed or reserved binding is outside the native subset".into());
                 }
                 scope.insert(sym, mutable);
@@ -5220,7 +5218,7 @@ impl<'a> Compiler<'a> {
         }
         let mut init_clones = String::new();
         for sym in &init_refs.bindings {
-            if locals.contains_key(sym) && !self.reserved(*sym) && !self.functions.contains_key(sym) {
+            if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
                 writeln!(init_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
         }
@@ -5275,7 +5273,7 @@ impl<'a> Compiler<'a> {
             let _ = ctor_expr.body().visit_with(&mut ctor_refs);
             let mut ctor_clones = String::new();
             for sym in &ctor_refs.bindings {
-                if locals.contains_key(sym) && !self.reserved(*sym) && !self.functions.contains_key(sym) {
+                if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
                     writeln!(ctor_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
                 }
             }
