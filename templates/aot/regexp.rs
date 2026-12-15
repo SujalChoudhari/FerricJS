@@ -199,6 +199,53 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
         }).with_builtin_signature("[Symbol.search]", 1),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
+fn expand_replacement(
+    rs: &str,
+    s: &str,
+    m_start: usize,
+    m_end: usize,
+    captures: &[Option<std::ops::Range<usize>>],
+) -> String {
+    let mut out = String::with_capacity(rs.len());
+    let bytes = rs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => { out.push('$'); i += 2; continue; }
+                b'&' => { out.push_str(&s[m_start..m_end]); i += 2; continue; }
+                b'`' => { out.push_str(&s[..m_start]); i += 2; continue; }
+                b'\'' => { out.push_str(&s[m_end..]); i += 2; continue; }
+                d @ b'0'..=b'9' => {
+                    let d1 = (d - b'0') as usize;
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
+                        if d2 >= 1 && d2 <= captures.len() {
+                            if let Some(Some(r)) = captures.get(d2 - 1) {
+                                out.push_str(&s[r.clone()]);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if d1 >= 1 && d1 <= captures.len() {
+                        if let Some(Some(r)) = captures.get(d1 - 1) {
+                            out.push_str(&s[r.clone()]);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = rs[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_REPLACE,
         Value::compiled_function(false, |r, _, args| {
@@ -212,7 +259,7 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
             for m in re.regex.find_iter(&s) {
                 out.push_str(&s[last_end..m.start()]);
                 if let Some(ref rs) = repl_str {
-                    out.push_str(rs);
+                    out.push_str(&expand_replacement(rs, &s, m.start(), m.end(), &m.captures));
                 } else {
                     let mut cb_args = vec![Value::text_vec(s[m.range()].encode_utf16().collect())];
                     for g in &m.captures {
@@ -250,12 +297,23 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
             if lim == 0 {
                 return Ok(Value::array(Vec::new()));
             }
+            if s.is_empty() {
+                return Ok(Value::array(if re.regex.find(&s).is_some() { Vec::new() } else { vec![Value::text(&[])] }));
+            }
             let mut parts = Vec::new();
             let mut last_end = 0usize;
             for m in re.regex.find_iter(&s) {
+                if m.start() == m.end() && m.end() == last_end {
+                    continue;
+                }
                 if parts.len() >= lim { break; }
                 parts.push(Value::text_vec(s[last_end..m.start()].encode_utf16().collect()));
                 last_end = m.end();
+                if parts.len() >= lim { break; }
+                for g in &m.captures {
+                    parts.push(g.as_ref().map_or(Value::Undefined, |gr| Value::text_vec(s[gr.clone()].encode_utf16().collect())));
+                    if parts.len() >= lim { break; }
+                }
                 if parts.len() >= lim { break; }
             }
             if parts.len() < lim {

@@ -7091,6 +7091,41 @@ pub fn test262_object() -> Value {
             Ok(Value::Undefined)
         }));
         s.insert_hidden(js("global"), global_this());
+        s.insert_hidden(js("createRealm"), Value::compiled_function(false, |_, _, _| {
+            let g = Value::object();
+            if let Value::Object(gs) = &g {
+                let mut gs = gs.borrow_mut();
+                let js_k = |k: &str| JsText::Owned(Rc::new(k.encode_utf16().collect()));
+                gs.insert_hidden(js_k("globalThis"), g.clone());
+                gs.insert_hidden(js_k("Object"), object_function());
+                gs.insert_hidden(js_k("Array"), array_function());
+                gs.insert_hidden(js_k("Function"), function_constructor());
+                gs.insert_hidden(js_k("Proxy"), proxy_function());
+                gs.insert_hidden(js_k("Reflect"), reflect_object());
+                gs.insert_hidden(js_k("Number"), number_function());
+                gs.insert_hidden(js_k("String"), string_function());
+                gs.insert_hidden(js_k("Boolean"), boolean_function());
+                gs.insert_hidden(js_k("Symbol"), symbol_function());
+                gs.insert_hidden(js_k("BigInt"), bigint_function());
+                gs.insert_hidden(js_k("Math"), math_object());
+                gs.insert_hidden(js_k("JSON"), json_object());
+                gs.insert_hidden(js_k("Map"), collections::map_function());
+                gs.insert_hidden(js_k("Set"), collections::set_function());
+                gs.insert_hidden(js_k("Promise"), promise::promise_function());
+                gs.insert_hidden(js_k("RegExp"), regexp::regexp_function());
+                gs.insert_hidden(js_k("Date"), date::date_function());
+                gs.insert_hidden(js_k("Iterator"), extras::iterator_function());
+                gs.insert_hidden(js_k("Temporal"), temporal::temporal_object());
+                for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"] {
+                    gs.insert_hidden(js_k(err_name), error_constructor(err_name));
+                }
+            }
+            let realm = Value::object();
+            if let Value::Object(rs) = &realm {
+                rs.borrow_mut().insert_hidden(JsText::Owned(Rc::new("global".encode_utf16().collect())), g);
+            }
+            Ok(realm)
+        }));
     }
     obj
 }
