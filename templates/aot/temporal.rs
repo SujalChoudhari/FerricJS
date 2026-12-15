@@ -165,6 +165,23 @@ fn opt_str_prop(obj: &Value, key: &str) -> JsResult<Option<String>> {
     if matches!(v, Value::Undefined) { Ok(None) } else { Ok(Some(str_arg(&v)?)) }
 }
 
+fn opt_string_only_prop(obj: &Value, key: &str) -> JsResult<Option<String>> {
+    let v = get(obj, &Value::text_vec(key.encode_utf16().collect()))?;
+    if matches!(v, Value::Undefined) { Ok(None) } else { Ok(Some(string_only_arg(&v)?)) }
+}
+
+fn parse_disambiguation(opts: &Option<Value>) -> JsResult<Disambiguation> {
+    let Some(o) = opts else { return Ok(Disambiguation::Compatible); };
+    let Some(s) = opt_str_prop(o, "disambiguation")? else { return Ok(Disambiguation::Compatible); };
+    s.parse::<Disambiguation>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid disambiguation option")))
+}
+
+fn parse_offset_disambiguation(opts: &Option<Value>) -> JsResult<OffsetDisambiguation> {
+    let Some(o) = opts else { return Ok(OffsetDisambiguation::Reject); };
+    let Some(s) = opt_str_prop(o, "offset")? else { return Ok(OffsetDisambiguation::Reject); };
+    s.parse::<OffsetDisambiguation>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid offset option")))
+}
+
 fn parse_overflow(opts: &Option<Value>) -> JsResult<Option<Overflow>> {
     let Some(o) = opts else { return Ok(None); };
     let Some(s) = opt_str_prop(o, "overflow")? else { return Ok(None); };
@@ -583,7 +600,7 @@ fn to_plain_date_opts(v: &Value, overflow: Option<Overflow>) -> JsResult<PlainDa
     if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.to_plain_date()); }
     if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(zdt) = &t.kind { return Ok(zdt.to_plain_date()); }
     if v.is_object() {
-        let cal = match opt_str_prop(v, "calendar")? {
+        let cal = match opt_string_only_prop(v, "calendar")? {
             Some(c) => Calendar::try_from_utf8(c.as_bytes()).map_err(map_temporal_err)?,
             None => Calendar::ISO,
         };
@@ -628,7 +645,7 @@ fn to_plain_dt_opts(v: &Value, overflow: Option<Overflow>) -> JsResult<PlainDate
     if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.clone()); }
     if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(zdt) = &t.kind { return Ok(zdt.to_plain_date_time()); }
     if v.is_object() {
-        let cal = match opt_str_prop(v, "calendar")? {
+        let cal = match opt_string_only_prop(v, "calendar")? {
             Some(c) => Calendar::try_from_utf8(c.as_bytes()).map_err(map_temporal_err)?,
             None => Calendar::ISO,
         };
@@ -1231,6 +1248,8 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
             let arg0 = argument(args, 0);
             let opts = opt_obj(&argument(args, 1))?;
+            let disambig = parse_disambiguation(&opts)?;
+            let offset_disambig = parse_offset_disambiguation(&opts)?;
             let overflow = parse_overflow(&opts)?;
             let zdt = if let Value::Temporal(t) = &arg0 && let TemporalKind::ZonedDateTime(z) = &t.kind {
                 z.clone()
@@ -1238,10 +1257,10 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
                 let tz_v = get(&arg0, &Value::text_vec("timeZone".encode_utf16().collect()))?;
                 let tz = parse_tz(&tz_v)?;
                 let pdt = to_plain_dt_opts(&arg0, overflow)?;
-                pdt.to_zoned_date_time_with_provider(tz, Disambiguation::Compatible, &tz_provider()).map_err(map_temporal_err)?
+                pdt.to_zoned_date_time_with_provider(tz, disambig, &tz_provider()).map_err(map_temporal_err)?
             } else {
                 let s = string_only_arg(&arg0)?;
-                ZonedDateTime::from_utf8_with_provider(s.as_bytes(), Disambiguation::Compatible, OffsetDisambiguation::Reject, &tz_provider()).map_err(map_temporal_err)?
+                ZonedDateTime::from_utf8_with_provider(s.as_bytes(), disambig, offset_disambig, &tz_provider()).map_err(map_temporal_err)?
             };
             Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
@@ -1483,8 +1502,21 @@ fn make_plain_md_intrinsics() -> (ObjectHandle, Value) {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let s = str_arg(&argument(args, 0))?;
-            let md = PlainMonthDay::from_utf8(s.as_bytes()).map_err(map_temporal_err)?;
+            let arg0 = argument(args, 0);
+            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+            let md = if let Value::Temporal(t) = &arg0 && let TemporalKind::PlainMonthDay(m) = &t.kind {
+                m.clone()
+            } else if arg0.is_object() {
+                let cal = match opt_string_only_prop(&arg0, "calendar")? {
+                    Some(c) => Calendar::try_from_utf8(c.as_bytes()).map_err(map_temporal_err)?,
+                    None => Calendar::ISO,
+                };
+                let fields = parse_calendar_fields(&arg0)?;
+                PlainMonthDay::from_partial(PartialDate { calendar_fields: fields, calendar: cal }, overflow).map_err(map_temporal_err)?
+            } else {
+                let s = string_only_arg(&arg0)?;
+                PlainMonthDay::from_utf8(s.as_bytes()).map_err(map_temporal_err)?
+            };
             Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
     }
