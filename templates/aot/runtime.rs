@@ -2368,10 +2368,21 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsResult<Value> {
     if let Value::Proxy(proxy) = target {
         let key_owned = property_key(key.clone())?;
-        let key_val = key_owned.into_value();
+        let key_val = key_owned.clone().into_value();
         let (inner_target, handler, trap) = proxy.trap("get")?;
         if let Some(trap) = trap {
-            return trap.call_with_receiver(handler, &[inner_target, key_val, receiver.clone()]);
+            let res = trap.call_with_receiver(handler, &[inner_target.clone(), key_val, receiver.clone()])?;
+            if let Some(target_desc) = own_property_key(&inner_target, key_owned.as_ref())? {
+                if !target_desc.configurable {
+                    if target_desc.accessor.is_none() && !target_desc.writable && !same_value(&res, &target_desc.value) {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Proxy get trap invariant violation")));
+                    }
+                    if let Some(acc) = &target_desc.accessor && matches!(acc.getter, Value::Undefined) && !matches!(res, Value::Undefined) {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Proxy get trap invariant violation")));
+                    }
+                }
+            }
+            return Ok(res);
         }
         return get_with_receiver(&inner_target, &key_val, receiver);
     }
@@ -3117,8 +3128,11 @@ fn prevent_extensions(target: Value) -> JsResult<Value> {
     if let Value::Proxy(proxy) = &target {
         let (inner, handler, trap) = proxy.trap("preventExtensions")?;
         if let Some(trap) = trap {
-            if !trap.call_with_receiver(handler, &[inner])?.truthy() {
+            if !trap.call_with_receiver(handler, &[inner.clone()])?.truthy() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy preventExtensions trap returned falsy")));
+            }
+            if is_extensible(&inner) {
+                return Err(JsError::Thrown(Value::error("TypeError", "Proxy preventExtensions trap invariant violation")));
             }
             return Ok(target);
         }
@@ -3271,9 +3285,15 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
     if let Value::Proxy(proxy) = &value {
         let (inner, handler, trap) = proxy.trap("getPrototypeOf")?;
         if let Some(trap) = trap {
-            let proto = trap.call_with_receiver(handler, &[inner])?;
+            let proto = trap.call_with_receiver(handler, &[inner.clone()])?;
             if !proto.is_object() && !matches!(proto, Value::Null) {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy getPrototypeOf trap must return an object or null")));
+            }
+            if !is_extensible(&inner) {
+                let target_proto = get_prototype_of(inner)?;
+                if !same_value(&proto, &target_proto) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Proxy getPrototypeOf trap invariant violation")));
+                }
             }
             return Ok(proto);
         }
@@ -3310,8 +3330,14 @@ pub fn set_prototype_of(target: Value, prototype: Value) -> JsResult<Value> {
         }
         let (inner, handler, trap) = proxy.trap("setPrototypeOf")?;
         if let Some(trap) = trap {
-            if !trap.call_with_receiver(handler, &[inner, prototype])?.truthy() {
+            if !trap.call_with_receiver(handler, &[inner.clone(), prototype.clone()])?.truthy() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy setPrototypeOf trap returned falsy")));
+            }
+            if !is_extensible(&inner) {
+                let target_proto = get_prototype_of(inner)?;
+                if !same_value(&prototype, &target_proto) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Proxy setPrototypeOf trap invariant violation")));
+                }
             }
             return Ok(target);
         }
@@ -4173,10 +4199,18 @@ fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value
 
 fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
     if let Value::Proxy(proxy) = target {
-        let key_val = key.into_value();
+        let key_val = key.clone().into_value();
         let (inner, handler, trap) = proxy.trap("set")?;
         if let Some(trap) = trap {
-            let ok = trap.call_with_receiver(handler, &[inner, key_val, value.clone(), receiver.clone()])?.truthy();
+            let ok = trap.call_with_receiver(handler, &[inner.clone(), key_val, value.clone(), receiver.clone()])?.truthy();
+            if ok && let Some(target_desc) = own_property_key(&inner, key.as_ref())? && !target_desc.configurable {
+                if target_desc.accessor.is_none() && !target_desc.writable && !same_value(&value, &target_desc.value) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Proxy set trap invariant violation")));
+                }
+                if let Some(acc) = &target_desc.accessor && matches!(acc.setter, Value::Undefined) {
+                    return Err(JsError::Thrown(Value::error("TypeError", "Proxy set trap invariant violation")));
+                }
+            }
             if !ok && strict {
                 return Err(JsError::Thrown(Value::error("TypeError", "Proxy set trap returned falsy")));
             }
