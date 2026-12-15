@@ -1214,6 +1214,13 @@ impl Value {
         self
     }
 
+    pub fn with_function_length(self, length: usize) -> Self {
+        if let Self::Function(function) = &self {
+            function.properties.borrow_mut().insert_read_only(JsText::Static(LENGTH_KEY), Self::Number(length as f64));
+        }
+        self
+    }
+
     pub fn call(self, args: &[Value]) -> JsResult<Value> {
         self.call_with_receiver(Self::Undefined, args)
     }

@@ -531,6 +531,7 @@ struct Compiler<'a> {
     completion_boundary: Option<usize>,
     shared_bindings: bool,
     asynchronous: bool,
+    in_async_generator: bool,
     strict: bool,
     receiver: &'static str,
     new_target: &'static str,
@@ -604,6 +605,7 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             shared_bindings,
             asynchronous: false,
+            in_async_generator: false,
             strict: false,
             receiver: "runtime::global_this()",
             new_target: "Value::Undefined",
@@ -3641,7 +3643,13 @@ impl<'a> Compiler<'a> {
                     .transpose()?
                     .unwrap_or_else(|| "Value::Undefined".into());
                 if yield_expr.delegate() {
-                    format!("{{ let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
+                    if self.in_async_generator {
+                        format!("{{ let mut iter = runtime::get_async_iterator(&({target}))?; while let Some(v) = iter.step_async().await? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
+                    } else {
+                        format!("{{ let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
+                    }
+                } else if self.in_async_generator {
+                    format!("{{ let __y = runtime::promise::await_value({target}).await?; runtime::generator::yield_value(__gen_ch_body.clone(), __y).await? }}")
                 } else {
                     format!("runtime::generator::yield_value(__gen_ch_body.clone(), {target}).await?")
                 }
@@ -3741,7 +3749,8 @@ impl<'a> Compiler<'a> {
                                     | MethodDefinitionKind::Get | MethodDefinitionKind::Set
                             ) =>
                         {
-                            let value = self.closure_gen(
+                            let mc = self.clone_for_body(self.receiver, Some("home_object"), self.super_ctor);
+                            let value = mc.closure_gen(
                                 method.parameters(),
                                 method.body(),
                                 locals,
@@ -3749,6 +3758,7 @@ impl<'a> Compiler<'a> {
                                 matches!(method.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
                                 FunctionKind::Method,
                             )?;
+                            let value = format!("{{ let home_object = object.clone(); {value} }}");
                             let accessor = match method.kind() {
                                 MethodDefinitionKind::Get => Some(true),
                                 MethodDefinitionKind::Set => Some(false),
@@ -5387,6 +5397,7 @@ impl<'a> Compiler<'a> {
             specialize: false,
             shared_bindings: true,
             asynchronous: false,
+            in_async_generator: false,
             strict: true,
             receiver,
             new_target: self.new_target,
@@ -5466,6 +5477,7 @@ impl<'a> Compiler<'a> {
             specialize: false,
             shared_bindings: true,
             asynchronous: async_body,
+            in_async_generator: asynchronous && generator,
             strict: self.strict || body.strict(),
             receiver: "js_this.clone()",
             new_target: "js_new_target.clone()",
@@ -5547,6 +5559,9 @@ impl<'a> Compiler<'a> {
             for id in &captured {
                 writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
             }
+            if self.home_object == Some("home_object") {
+                writeln!(expression, "let home_object = home_object.clone();").unwrap();
+            }
         }
         let mut declared = Locals::new();
         for (index, parameter) in parameters.as_ref().iter().enumerate() {
@@ -5605,6 +5620,9 @@ impl<'a> Compiler<'a> {
             expression.push_str("let __gen_ch_body = __gen_ch.clone();\n");
             let spawn_fn = if asynchronous { "spawn_async_generator" } else { "spawn_generator" };
             writeln!(expression, "Ok(runtime::generator::{spawn_fn}(__gen_ch, async move {{").unwrap();
+            if self.home_object == Some("home_object") {
+                writeln!(expression, "let home_object = home_object.clone();").unwrap();
+            }
             for sym in declared.keys() {
                 writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
@@ -5643,7 +5661,8 @@ impl<'a> Compiler<'a> {
         if async_body {
             expression.push_str("}))\n");
         }
-        expression.push_str("})\n}");
+        let expected_len = parameters.as_ref().iter().take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
+        writeln!(expression, "}}).with_function_length({expected_len})\n}}").unwrap();
         if compiler.uses_ferric_vm.get() {
             self.uses_ferric_vm.set(true);
         }
