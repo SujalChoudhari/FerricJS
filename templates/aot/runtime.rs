@@ -1223,6 +1223,24 @@ impl Value {
         self
     }
 
+    pub fn with_function_name_for_key(self, key: &OwnedPropKey, prefix: Option<&str>) -> Self {
+        let mut units: Vec<u16> = Vec::new();
+        if let Some(p) = prefix {
+            units.extend(p.encode_utf16());
+        }
+        match key {
+            OwnedPropKey::Text(s) => units.extend_from_slice(s),
+            OwnedPropKey::Symbol(id) => {
+                if let Some(desc) = symbol_description(*id) {
+                    units.push(b'[' as u16);
+                    units.extend_from_slice(&desc);
+                    units.push(b']' as u16);
+                }
+            }
+        }
+        self.with_function_name(Value::text(&units))
+    }
+
     pub fn with_function_length(self, length: usize) -> Self {
         if let Self::Function(function) = &self {
             function.properties.borrow_mut().insert_read_only(JsText::Static(LENGTH_KEY), Self::Number(length as f64));
@@ -6416,6 +6434,25 @@ impl IteratorRecord {
         let ret = get(&self.iterator, &ret_key)?;
         if !matches!(ret, Value::Undefined | Value::Null) {
             let res = ret.call_with_receiver(self.iterator.clone(), &[])?;
+            if !res.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator return() did not return an object")));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn close_async(&mut self) -> JsResult<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        let ret_key = Value::text(&[114, 101, 116, 117, 114, 110]); // "return"
+        let ret = get(&self.iterator, &ret_key)?;
+        if !matches!(ret, Value::Undefined | Value::Null) {
+            let mut res = ret.call_with_receiver(self.iterator.clone(), &[])?;
+            if matches!(res, Value::Promise(_)) {
+                res = promise::await_value(res).await?;
+            }
             if !res.is_object() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Iterator return() did not return an object")));
             }

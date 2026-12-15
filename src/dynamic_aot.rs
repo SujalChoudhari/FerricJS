@@ -3870,10 +3870,10 @@ impl<'a> Compiler<'a> {
                         write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, false)?;").unwrap();
                         continue;
                     }
-                    let (name, value, prototype_setter, accessor) = match property {
+                    let (name, value, prototype_setter, accessor, is_method) = match property {
                         PropertyDefinition::Property(name, value) => {
                             (name, self.expression(value, locals)?,
-                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")), None)
+                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")), None, false)
                         }
                         PropertyDefinition::MethodDefinition(method)
                             if self.shared_bindings && matches!(
@@ -3898,7 +3898,7 @@ impl<'a> Compiler<'a> {
                                 MethodDefinitionKind::Set => Some(false),
                                 _ => None,
                             };
-                            (method.name(), value, false, accessor)
+                            (method.name(), value, false, accessor, true)
                         }
                         _ => return Err(at(expr, "object literal requires data properties or ordinary methods")),
                     };
@@ -3907,7 +3907,10 @@ impl<'a> Compiler<'a> {
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
                     if let Some(getter) = accessor {
-                        write!(code, "runtime::define_literal_accessor(&object, runtime::property_key({key})?, {value}, {getter});").unwrap();
+                        let prefix = if getter { "Some(\"get \")" } else { "Some(\"set \")" };
+                        write!(code, "{{ let __k = runtime::property_key({key})?; let __v = ({value}).with_function_name_for_key(&__k, {prefix}); runtime::define_literal_accessor(&object, __k, __v, {getter}); }}").unwrap();
+                    } else if is_method {
+                        write!(code, "{{ let __k = runtime::property_key({key})?; let __v = ({value}).with_function_name_for_key(&__k, None); runtime::define_literal_property(&object, __k, __v, {prototype_setter})?; }}").unwrap();
                     } else {
                         write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, {prototype_setter})?;").unwrap();
                     }
