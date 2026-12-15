@@ -58,27 +58,32 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn make_date_from_parts(parts: [f64; 7]) -> f64 {
+    if !parts.iter().all(|v| v.is_finite()) {
+        return f64::NAN;
+    }
+    let [year, month, date, hour, minute, second, millisecond] = parts.map(f64::trunc);
+    let year = year + (month / 12.0).floor();
+    // Keep the civil calendar calculation within its integer arithmetic range.
+    if year.abs() >= (i64::MAX / 366) as f64 {
+        return f64::NAN;
+    }
+    let month = month.rem_euclid(12.0) as i64 + 1;
+    let day = days_from_civil(year as i64, month, 1) as f64 + date - 1.0;
+    let time = hour * 3_600_000.0 + minute * 60_000.0 + second * 1000.0 + millisecond;
+    time_clip(day * MS_PER_DAY + time)
+}
+
 fn make_date_utc(args: &[Value]) -> JsResult<f64> {
-    let y = to_number(&argument(args, 0))?;
-    let m = if args.len() >= 2 { to_number(&args[1])? } else { 0.0 };
-    let dt = if args.len() >= 3 { to_number(&args[2])? } else { 1.0 };
-    let h = if args.len() >= 4 { to_number(&args[3])? } else { 0.0 };
-    let min = if args.len() >= 5 { to_number(&args[4])? } else { 0.0 };
-    let s = if args.len() >= 6 { to_number(&args[5])? } else { 0.0 };
-    let ms = if args.len() >= 7 { to_number(&args[6])? } else { 0.0 };
-    if ![y, m, dt, h, min, s, ms].iter().all(|v| v.is_finite()) {
-        return Ok(f64::NAN);
+    let mut parts = [to_number(&argument(args, 0))?, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    for (part, arg) in parts[1..].iter_mut().zip(args.iter().skip(1)) {
+        *part = to_number(arg)?;
     }
-    let mut yr = y.trunc() as i64;
-    if (0..=99).contains(&yr) {
-        yr += 1900;
+    let year = parts[0].trunc();
+    if (0.0..=99.0).contains(&year) {
+        parts[0] = 1900.0 + year;
     }
-    let mo = m.trunc() as i64;
-    let adj_y = yr + mo.div_euclid(12);
-    let adj_m = mo.rem_euclid(12) + 1;
-    let day = days_from_civil(adj_y, adj_m, 1) as f64 + (dt.trunc() - 1.0);
-    let t = day * MS_PER_DAY + h.trunc() * 3_600_000.0 + min.trunc() * 60_000.0 + s.trunc() * 1000.0 + ms.trunc();
-    Ok(time_clip(t))
+    Ok(make_date_from_parts(parts))
 }
 
 fn decompose_utc(t: f64) -> Option<(i64, u32, u32, u32, u32, u32, u32, u32)> {
@@ -111,41 +116,69 @@ fn format_iso(t: f64) -> JsResult<String> {
 }
 
 fn parse_date_string(s: &str) -> f64 {
-    let s = s.trim();
-    // Handle ISO-8601 YYYY-MM-DD(THH:mm:ss(.sss)?(Z|+-HH:mm)?)?
-    let (date_part, time_part) = s.split_once('T').unwrap_or((s, ""));
-    let parts: Vec<&str> = date_part.split('-').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return f64::NAN;
-    }
-    let Ok(y) = parts[0].parse::<i64>() else { return f64::NAN; };
-    let m = if parts.len() >= 2 { parts[1].parse::<i64>().unwrap_or(-1) } else { 1 };
-    let d = if parts.len() >= 3 { parts[2].parse::<i64>().unwrap_or(-1) } else { 1 };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return f64::NAN;
-    }
-    let mut hr = 0.0;
-    let mut min = 0.0;
-    let mut sec = 0.0;
-    let mut ms = 0.0;
-    if !time_part.is_empty() {
-        let tp = time_part.strip_suffix('Z').unwrap_or(time_part);
-        let tparts: Vec<&str> = tp.split(':').collect();
-        if tparts.len() >= 2 {
-            hr = tparts[0].parse::<f64>().unwrap_or(f64::NAN);
-            min = tparts[1].parse::<f64>().unwrap_or(f64::NAN);
-            if tparts.len() >= 3 {
-                let (sp, msp) = tparts[2].split_once('.').unwrap_or((tparts[2], "0"));
-                sec = sp.parse::<f64>().unwrap_or(f64::NAN);
-                ms = msp.parse::<f64>().unwrap_or(f64::NAN);
-            }
+    parse_iso_date(s.trim()).unwrap_or(f64::NAN)
+}
+
+fn parse_iso_date(s: &str) -> Option<f64> {
+    fn digits(s: &str, width: usize) -> Option<i64> {
+        if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        s.parse().ok()
     }
-    if ![hr, min, sec, ms].iter().all(|v| v.is_finite()) {
-        return f64::NAN;
+
+    let (date, time) = s.split_once('T').map_or((s, None), |(date, time)| (date, Some(time)));
+    let (date, sign, year_width) = match date.as_bytes().first() {
+        Some(b'+') => (&date[1..], 1, 6),
+        Some(b'-') => (&date[1..], -1, 6),
+        _ => (date, 1, 4),
+    };
+    let mut fields = date.split('-');
+    let year = digits(fields.next()?, year_width)? * sign;
+    let month = digits(fields.next().unwrap_or("01"), 2)?;
+    let day = digits(fields.next().unwrap_or("01"), 2)?;
+    if (year == 0 && sign == -1) || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day) || fields.next().is_some()
+    {
+        return None;
     }
-    let day = days_from_civil(y, m, d) as f64;
-    time_clip(day * MS_PER_DAY + hr * 3_600_000.0 + min * 60_000.0 + sec * 1000.0 + ms)
+    let date_ms = days_from_civil(year, month, day) as f64 * MS_PER_DAY;
+    let Some(time) = time else {
+        return Some(time_clip(date_ms));
+    };
+
+    let (clock, offset_minutes) = if let Some(clock) = time.strip_suffix('Z') {
+        (clock, 0)
+    } else if let Some(index) = time.find(['+', '-']) {
+        let (offset_hour, offset_minute) = time[index + 1..].split_once(':')?;
+        let offset_hour = digits(offset_hour, 2)?;
+        let offset_minute = digits(offset_minute, 2)?;
+        if offset_hour > 23 || offset_minute > 59 {
+            return None;
+        }
+        let sign = if time.as_bytes()[index] == b'-' { -1 } else { 1 };
+        (&time[..index], sign * (offset_hour * 60 + offset_minute))
+    } else {
+        (time, 0)
+    };
+
+    let mut fields = clock.splitn(3, ':');
+    let hour = digits(fields.next()?, 2)?;
+    let minute = digits(fields.next()?, 2)?;
+    let (second, millisecond) = match fields.next() {
+        Some(field) => match field.split_once('.') {
+            Some((second, fraction)) => (digits(second, 2)?, digits(fraction, 3)?),
+            None => (digits(field, 2)?, 0),
+        },
+        None => (0, 0),
+    };
+    if hour > 24 || minute > 59 || second > 59
+        || (hour == 24 && (minute != 0 || second != 0 || millisecond != 0))
+    {
+        return None;
+    }
+    let time_ms = ((hour * 60 + minute - offset_minutes) * 60 + second) * 1000 + millisecond;
+    Some(time_clip(date_ms + time_ms as f64))
 }
 
 thread_local! {
@@ -180,8 +213,10 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::text_vec(format_iso(this_date_time(&r)?)?.encode_utf16().collect()))
     }).with_builtin_signature("toISOString", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, |r, _, _| {
-        let t = to_number(&r)?;
-        if !t.is_finite() { return Ok(Value::Null); }
+        let r = super::object_receiver(r)?;
+        if matches!(super::to_primitive(r.clone(), Some("number"))?, Value::Number(n) if !n.is_finite()) {
+            return Ok(Value::Null);
+        }
         let iso = get(&r, &Value::text_vec("toISOString".encode_utf16().collect()))?;
         iso.call_with_receiver(r, &[])
     }).with_builtin_signature("toJSON", 1));
@@ -274,47 +309,25 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::Number(decompose_utc(this_date_time(&r)?).map_or(f64::NAN, |x| f64::from(x.7))))
     }).with_builtin_signature("getMilliseconds", 0));
 
-    fn make_date_from_parts(y: f64, m: f64, dt: f64, h: f64, min: f64, s: f64, ms: f64) -> f64 {
-        if ![y, m, dt, h, min, s, ms].iter().all(|v| v.is_finite()) {
-            return f64::NAN;
-        }
-        let yr = y.trunc() as i64;
-        let mo = m.trunc() as i64;
-        let adj_y = yr + mo.div_euclid(12);
-        let adj_m = mo.rem_euclid(12) + 1;
-        let day = days_from_civil(adj_y, adj_m, 1) as f64 + (dt.trunc() - 1.0);
-        time_clip(day * MS_PER_DAY + h.trunc() * 3_600_000.0 + min.trunc() * 60_000.0 + s.trunc() * 1000.0 + ms.trunc())
-    }
-    let set_fields = |r: Value, args: &[Value], start_field: usize, allow_invalid: bool| -> JsResult<Value> {
+    let set_fields = |r: Value, args: &[Value], start_field: usize, len: u8, allow_invalid: bool| -> JsResult<Value> {
         let Value::Date(d) = r else {
             return Err(JsError::Thrown(Value::error("TypeError", "this is not a Date object")));
         };
         let t = d.time.get();
-        let mut parsed = Vec::with_capacity(args.len().max(1));
-        parsed.push(to_number(&argument(args, 0))?);
-        for a in args.iter().skip(1) {
-            parsed.push(to_number(a)?);
+        let mut parsed = [0.0; 4];
+        parsed[0] = to_number(&argument(args, 0))?;
+        let count = args.len().clamp(1, usize::from(len));
+        for (i, arg) in args.iter().enumerate().take(count).skip(1) {
+            parsed[i] = to_number(arg)?;
         }
+
+        let t = if allow_invalid && t.is_nan() { 0.0 } else { t };
         let Some((y, m, dt, _, hr, min, sec, ms)) = decompose_utc(t) else {
-            if !allow_invalid {
-                d.time.set(f64::NAN);
-                return Ok(Value::Number(f64::NAN));
-            }
-            // setFullYear / setUTCFullYear on NaN uses epoch (1970-01-01 00:00:00.000) for omitted args
-            let ny = parsed[0];
-            let nm = parsed.get(1).copied().unwrap_or(0.0);
-            let ndt = parsed.get(2).copied().unwrap_or(1.0);
-            let next = make_date_from_parts(ny, nm, ndt, 0.0, 0.0, 0.0, 0.0);
-            d.time.set(next);
-            return Ok(Value::Number(next));
+            return Ok(Value::Number(f64::NAN));
         };
         let mut fields = [y as f64, (m - 1) as f64, dt as f64, hr as f64, min as f64, sec as f64, ms as f64];
-        for (i, val) in parsed.into_iter().enumerate() {
-            if start_field + i < 7 {
-                fields[start_field + i] = val;
-            }
-        }
-        let next = make_date_from_parts(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]);
+        fields[start_field..start_field + count].copy_from_slice(&parsed[..count]);
+        let next = make_date_from_parts(fields);
         d.time.set(next);
         Ok(Value::Number(next))
     };
@@ -328,7 +341,7 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         ("setFullYear", 0, 3, true), ("setUTCFullYear", 0, 3, true),
     ] {
         proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, args| {
-            set_fields(r, args, start_field, allow_invalid)
+            set_fields(r, args, start_field, len, allow_invalid)
         }).with_builtin_signature(name, len));
     }
 
@@ -359,11 +372,12 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         let t = if args.is_empty() {
             now_ms()
         } else if args.len() == 1 {
-            let v = super::to_primitive(args[0].clone(), None)?;
-            if let Value::Text(s) = v {
-                parse_date_string(&String::from_utf16_lossy(&s))
-            } else {
-                time_clip(to_number(&v)?)
+            match &args[0] {
+                Value::Date(date) => date.time.get(),
+                value => match super::to_primitive(value.clone(), None)? {
+                    Value::Text(s) => parse_date_string(&String::from_utf16_lossy(&s)),
+                    value => time_clip(to_number(&value)?),
+                },
             }
         } else {
             make_date_utc(args)?
