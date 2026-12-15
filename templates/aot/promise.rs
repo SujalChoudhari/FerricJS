@@ -10,6 +10,9 @@ use std::{
 
 use super::{JsError, JsResult, JsText, Value, get};
 
+const THEN: &[u16] = &[116, 104, 101, 110];
+const RESOLVE: &[u16] = &[114, 101, 115, 111, 108, 118, 101];
+
 type Job = Box<dyn FnOnce()>;
 type Frame = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -102,39 +105,28 @@ impl PromiseHandle {
     }
 
     fn resolve(&self, value: Value) {
-        let Value::Promise(other) = value else {
-            if matches!(value, Value::Object(_) | Value::Function(_) | Value::Namespace(_)) {
-                let then = get(&value, &Value::static_text(&[116, 104, 101, 110]));
-                match then {
-                    Ok(then @ Value::Function(_)) => {
-                        let target = self.clone();
-                        enqueue(move || call_executor(&target, then, value));
-                        return;
-                    }
-                    Err(error) => {
-                        self.settle(Err(error));
-                        return;
-                    }
-                    Ok(_) => {}
-                }
-            }
-            self.settle(Ok(value));
-            return;
-        };
-        if self.same(&other) {
+        if matches!(&value, Value::Promise(other) if self.same(other)) {
             self.settle(Err(JsError::Thrown(Value::error(
                 "TypeError",
                 "a promise cannot resolve to itself",
             ))));
-        } else {
-            let target = self.clone();
-            // Resolving with another promise schedules an adoption job.
-            enqueue(move || {
-                other.react(Reaction::Call(Box::new(move |outcome| {
-                    target.settle(outcome);
-                })))
-            });
+            return;
         }
+        if value.is_object() {
+            match get(&value, &Value::static_text(THEN)) {
+                Ok(then) if then.is_callable() => {
+                    let target = self.clone();
+                    enqueue(move || call_executor(&target, then, value));
+                    return;
+                }
+                Err(error) => {
+                    self.settle(Err(error));
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+        self.settle(Ok(value));
     }
 
     pub(super) fn finish(&self, outcome: JsResult<Value>) {
@@ -144,20 +136,21 @@ impl PromiseHandle {
         }
     }
 
-    pub fn then(self, fulfilled: Value, rejected: Value) -> Value {
-        let next = Self::default();
-        let target = next.clone();
-        self.react(Reaction::Call(Box::new(move |outcome| {
+    fn then(self, fulfilled: Value, rejected: Value) -> JsResult<Value> {
+        let ctor = species_constructor(&Value::Promise(self.clone()), promise_function())?;
+        let (promise, resolve, reject) = new_promise_capability(&ctor)?;
+        self.observe(move |outcome| {
             let outcome = match outcome {
-                Ok(value) if matches!(fulfilled, Value::Function(_)) => fulfilled.call(&[value]),
-                Err(JsError::Thrown(value)) if matches!(rejected, Value::Function(_)) => {
-                    rejected.call(&[value])
-                }
+                Ok(value) if fulfilled.is_callable() => fulfilled.call(&[value]),
+                Err(JsError::Thrown(value)) if rejected.is_callable() => rejected.call(&[value]),
                 outcome => outcome,
             };
-            target.finish(outcome);
-        })));
-        Value::Promise(next)
+            let _ = match outcome {
+                Ok(value) => resolve.call(&[value]),
+                Err(error) => reject.call(&[rejection_reason(error)]),
+            };
+        });
+        Ok(promise)
     }
 }
 
@@ -170,20 +163,25 @@ pub fn resolved(value: Value) -> Value {
     Value::Promise(promise)
 }
 
-pub fn rejected(value: Value) -> Value {
-    let promise = PromiseHandle::default();
-    promise.settle(Err(JsError::Thrown(value)));
-    Value::Promise(promise)
-}
-
-pub fn construct(executor: Value) -> JsResult<Value> {
-    if !matches!(executor, Value::Function(_)) {
+fn construct(new_target: Value, executor: Value) -> JsResult<Value> {
+    if matches!(new_target, Value::Undefined) {
+        return Err(JsError::Thrown(Value::error(
+            "TypeError",
+            "Promise constructor cannot be invoked without 'new'",
+        )));
+    }
+    if !executor.is_callable() {
         return Err(JsError::Thrown(Value::error(
             "TypeError",
             "promise executor must be callable",
         )));
     }
+
+    let prototype = get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
     let promise = PromiseHandle::default();
+    if prototype.is_object() {
+        promise.0.properties.borrow_mut().prototype = Some(prototype);
+    }
     call_executor(&promise, executor, Value::Undefined);
     Ok(Value::Promise(promise))
 }
@@ -193,29 +191,27 @@ fn call_executor(promise: &PromiseHandle, executor: Value, receiver: Value) {
     let resolve = {
         let called = called.clone();
         let promise = promise.clone();
-        Value::function(move |values| {
+        Value::compiled_function(false, move |_, _, values| {
             if !called.replace(true) {
                 promise.resolve(values.first().cloned().unwrap_or(Value::Undefined));
             }
             Ok(Value::Undefined)
-        })
+        }).with_builtin_signature("", 1)
     };
     let reject = {
         let called = called.clone();
         let promise = promise.clone();
-        Value::function(move |values| {
+        Value::compiled_function(false, move |_, _, values| {
             if !called.replace(true) {
                 promise.settle(Err(JsError::Thrown(
                     values.first().cloned().unwrap_or(Value::Undefined),
                 )));
             }
             Ok(Value::Undefined)
-        })
+        }).with_builtin_signature("", 1)
     };
-    if let Err(error) = executor.call_with_receiver(receiver, &[resolve, reject])
-        && !called.replace(true)
-    {
-        promise.settle(Err(error));
+    if let Err(error) = executor.call_with_receiver(receiver, &[resolve, reject.clone()]) {
+        let _ = reject.call(&[rejection_reason(error)]);
     }
 }
 
@@ -309,46 +305,24 @@ pub fn promise_prototype() -> Value {
 }
 
 fn new_promise_capability(ctor: &Value) -> JsResult<(Value, Value, Value)> {
-    if same_ctor_or_default(ctor) {
-        let p = PromiseHandle::default();
-        let called = Rc::new(Cell::new(false));
-        let res = {
-            let p = p.clone();
-            let called = called.clone();
-            Value::compiled_function(false, move |_, _, args| {
-                if !called.replace(true) {
-                    p.resolve(args.first().cloned().unwrap_or(Value::Undefined));
-                }
-                Ok(Value::Undefined)
-            }).with_builtin_signature("", 1)
-        };
-        let rej = {
-            let p = p.clone();
-            let called = called.clone();
-            Value::compiled_function(false, move |_, _, args| {
-                if !called.replace(true) {
-                    p.settle(Err(JsError::Thrown(args.first().cloned().unwrap_or(Value::Undefined))));
-                }
-                Ok(Value::Undefined)
-            }).with_builtin_signature("", 1)
-        };
-        return Ok((Value::Promise(p), res, rej));
+    if !ctor.is_constructor() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Promise capability requires a constructor")));
     }
-    let res_slot = Rc::new(RefCell::new(Value::Undefined));
-    let rej_slot = Rc::new(RefCell::new(Value::Undefined));
-    let rs = res_slot.clone();
-    let rjs = rej_slot.clone();
+    let slots = Rc::new(RefCell::new((Value::Undefined, Value::Undefined)));
+    let executor_slots = slots.clone();
     let exec = Value::compiled_function(false, move |_, _, args| {
-        if !matches!(*rs.borrow(), Value::Undefined) || !matches!(*rjs.borrow(), Value::Undefined) {
+        let mut slots = executor_slots.borrow_mut();
+        if !matches!(slots.0, Value::Undefined) || !matches!(slots.1, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Promise capability executor already called")));
         }
-        *rs.borrow_mut() = args.first().cloned().unwrap_or(Value::Undefined);
-        *rjs.borrow_mut() = args.get(1).cloned().unwrap_or(Value::Undefined);
+        *slots = (
+            args.first().cloned().unwrap_or(Value::Undefined),
+            args.get(1).cloned().unwrap_or(Value::Undefined),
+        );
         Ok(Value::Undefined)
     }).with_builtin_signature("", 2);
     let p = ctor.clone().construct(&[exec])?;
-    let res = res_slot.borrow().clone();
-    let rej = rej_slot.borrow().clone();
+    let (res, rej) = slots.borrow().clone();
     if !res.is_callable() || !rej.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "Promise capability resolve/reject must be callable")));
     }
@@ -367,29 +341,175 @@ fn species_constructor(obj: &Value, default_ctor: Value) -> JsResult<Value> {
     if matches!(species, Value::Undefined | Value::Null) {
         return Ok(default_ctor);
     }
-    if !species.is_callable() {
-        return Err(JsError::Thrown(Value::error("TypeError", "Species constructor is not callable")));
+    if !species.is_constructor() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.species is not a constructor")));
     }
     Ok(species)
 }
 
 fn promise_resolve_with_ctor(ctor: &Value, x: Value) -> JsResult<Value> {
+    if matches!(x, Value::Promise(_)) && get(&x, &Value::static_text(super::CONSTRUCTOR_KEY))?.equals(ctor) {
+        return Ok(x);
+    }
     let (p, res, _) = new_promise_capability(ctor)?;
-    let _ = res.call(&[x])?;
+    res.call(&[x])?;
     Ok(p)
 }
 
-fn same_ctor_or_default(ctor: &Value) -> bool {
-    ctor.equals(&promise_function())
+fn rejection_reason(err: JsError) -> Value {
+    match err {
+        JsError::Thrown(value) => value,
+        JsError::Runtime(message) => Value::error("Error", message),
+    }
 }
 
 fn if_abrupt_reject(err: JsError, rej: &Value, cap_p: Value) -> JsResult<Value> {
-    let reason = match err {
-        JsError::Thrown(v) => v,
-        JsError::Runtime(m) => Value::error("Error", m),
-    };
-    let _ = rej.clone().call(&[reason]);
+    let _ = rej.clone().call(&[rejection_reason(err)]);
     Ok(cap_p)
+}
+
+#[derive(Clone, Copy)]
+enum Combinator {
+    All,
+    Race,
+    AllSettled,
+    Any,
+}
+
+fn combine(kind: Combinator, ctor: Value, iterable: Value) -> JsResult<Value> {
+    if !ctor.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Promise combinator called on non-object")));
+    }
+    let (promise, resolve, reject) = new_promise_capability(&ctor)?;
+    let resolve_item = match get(&ctor, &Value::static_text(RESOLVE)) {
+        Ok(value) if value.is_callable() => value,
+        Ok(_) => return if_abrupt_reject(
+            JsError::Thrown(Value::error("TypeError", "Promise.resolve is not callable")),
+            &reject,
+            promise,
+        ),
+        Err(error) => return if_abrupt_reject(error, &reject, promise),
+    };
+    let mut iterator = match super::get_iterator(&iterable) {
+        Ok(iterator) => iterator,
+        Err(error) => return if_abrupt_reject(error, &reject, promise),
+    };
+
+    let results = Rc::new(CombinatorResults {
+        values: RefCell::new(Vec::new()),
+        remaining: Cell::new(1),
+        finish: if matches!(kind, Combinator::Any) { reject.clone() } else { resolve.clone() },
+        kind,
+    });
+    let mut run = || -> JsResult<()> {
+        while let Some(item) = iterator.step()? {
+            let next = resolve_item.clone().call_with_receiver(ctor.clone(), &[item])?;
+            let handlers = match kind {
+                Combinator::Race => [resolve.clone(), reject.clone()],
+                _ => {
+                    let index = results.reserve();
+                    let called = Rc::new(Cell::new(false));
+                    match kind {
+                        Combinator::All => [results.handler(index, called, false), reject.clone()],
+                        Combinator::Any => [resolve.clone(), results.handler(index, called, true)],
+                        Combinator::AllSettled => [
+                            results.handler(index, called.clone(), false),
+                            results.handler(index, called, true),
+                        ],
+                        Combinator::Race => unreachable!(),
+                    }
+                }
+            };
+            get(&next, &Value::static_text(THEN))?.call_with_receiver(next, &handlers)?;
+        }
+        if !matches!(kind, Combinator::Race) {
+            results.complete_one()?;
+        }
+        Ok(())
+    };
+    if let Err(error) = run() {
+        let _ = iterator.close();
+        return if_abrupt_reject(error, &reject, promise);
+    }
+    Ok(promise)
+}
+
+struct CombinatorResults {
+    values: RefCell<Vec<Value>>,
+    remaining: Cell<usize>,
+    finish: Value,
+    kind: Combinator,
+}
+
+impl CombinatorResults {
+    fn reserve(&self) -> usize {
+        let mut values = self.values.borrow_mut();
+        let index = values.len();
+        values.push(Value::Undefined);
+        self.remaining.set(self.remaining.get() + 1);
+        index
+    }
+
+    fn complete_one(&self) -> JsResult<Value> {
+        let remaining = self.remaining.get() - 1;
+        self.remaining.set(remaining);
+        if remaining != 0 {
+            return Ok(Value::Undefined);
+        }
+        let values = Value::array(self.values.borrow().clone());
+        let result = if matches!(self.kind, Combinator::Any) {
+            let error = super::create_error(
+                "AggregateError",
+                Some(Value::text_vec("All promises were rejected".encode_utf16().collect())),
+                None,
+            );
+            let Value::Error(storage) = &error else { unreachable!() };
+            storage.borrow_mut().insert_hidden(
+                JsText::Owned(Rc::new("errors".encode_utf16().collect())),
+                values,
+            );
+            error
+        } else {
+            values
+        };
+        self.finish.clone().call(&[result])?;
+        Ok(Value::Undefined)
+    }
+
+    fn handler(self: &Rc<Self>, index: usize, called: Rc<Cell<bool>>, rejected: bool) -> Value {
+        let results = self.clone();
+        Value::compiled_function(false, move |_, _, args| {
+            if called.replace(true) {
+                return Ok(Value::Undefined);
+            }
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            results.values.borrow_mut()[index] = if matches!(results.kind, Combinator::AllSettled) {
+                settled_result(value, rejected)
+            } else {
+                value
+            };
+            results.complete_one()
+        }).with_builtin_signature("", 1)
+    }
+}
+
+fn settled_result(value: Value, rejected: bool) -> Value {
+    let (status, key) = if rejected { ("rejected", "reason") } else { ("fulfilled", "value") };
+    let result = Value::object();
+    let Value::Object(storage) = &result else { unreachable!() };
+    let mut storage = storage.borrow_mut();
+    storage.define_data(
+        JsText::Owned(Rc::new("status".encode_utf16().collect())),
+        Value::text_vec(status.encode_utf16().collect()),
+        super::PropertyAttributes::default(),
+    );
+    storage.define_data(
+        JsText::Owned(Rc::new(key.encode_utf16().collect())),
+        value,
+        super::PropertyAttributes::default(),
+    );
+    drop(storage);
+    result
 }
 
 fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
@@ -402,11 +522,11 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
         let Value::Promise(p) = r else {
             return Err(JsError::Thrown(Value::error("TypeError", "Promise.prototype.then requires a Promise")));
         };
-        Ok(p.then(args.first().cloned().unwrap_or(Value::Undefined), args.get(1).cloned().unwrap_or(Value::Undefined)))
+        p.then(args.first().cloned().unwrap_or(Value::Undefined), args.get(1).cloned().unwrap_or(Value::Undefined))
     }).with_builtin_signature("then", 2));
     proto.insert_hidden(js("catch"), Value::compiled_function(false, |r, _, args| {
         let on_rej = args.first().cloned().unwrap_or(Value::Undefined);
-        let then_fn = super::get(&r, &Value::text_vec("then".encode_utf16().collect()))?;
+        let then_fn = get(&r, &Value::static_text(THEN))?;
         then_fn.call_with_receiver(r, &[Value::Undefined, on_rej])
     }).with_builtin_signature("catch", 1));
     proto.insert_hidden(js("finally"), Value::compiled_function(false, |r, _, args| {
@@ -425,7 +545,7 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
                 let res = f1.clone().call(&[])?;
                 let p = promise_resolve_with_ctor(&c1, res)?;
                 let ret = Value::compiled_function(false, move |_, _, _| Ok(val.clone()));
-                let then_m = get(&p, &Value::text_vec("then".encode_utf16().collect()))?;
+                let then_m = get(&p, &Value::static_text(THEN))?;
                 then_m.call_with_receiver(p, &[ret])
             });
             let f2 = on_fin;
@@ -435,12 +555,12 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
                 let res = f2.clone().call(&[])?;
                 let p = promise_resolve_with_ctor(&c2, res)?;
                 let ret = Value::compiled_function(false, move |_, _, _| Err(JsError::Thrown(err.clone())));
-                let then_m = get(&p, &Value::text_vec("then".encode_utf16().collect()))?;
+                let then_m = get(&p, &Value::static_text(THEN))?;
                 then_m.call_with_receiver(p, &[ret])
             });
             (tf, cf)
         };
-        let then_m = get(&r, &Value::text_vec("then".encode_utf16().collect()))?;
+        let then_m = get(&r, &Value::static_text(THEN))?;
         then_m.call_with_receiver(r, &[then_fn, catch_fn])
     }).with_builtin_signature("finally", 1));
     proto.symbols.get_or_insert_with(Default::default).define_data(
@@ -451,10 +571,7 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
 
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
-        if matches!(new_target, Value::Undefined) {
-            return Err(JsError::Thrown(Value::error("TypeError", "Promise constructor cannot be invoked without 'new'")));
-        }
-        construct(args.first().cloned().unwrap_or(Value::Undefined))
+        construct(new_target, args.first().cloned().unwrap_or(Value::Undefined))
     }).with_builtin_signature("Promise", 1);
 
     if let Value::Function(f) = &mut ctor {
@@ -482,16 +599,7 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
             if !r.is_object() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Promise.resolve called on non-object")));
             }
-            let x = args.first().cloned().unwrap_or(Value::Undefined);
-            if matches!(x, Value::Promise(_)) {
-                let x_ctor = super::get(&x, &Value::static_text(super::CONSTRUCTOR_KEY))?;
-                if x_ctor.equals(&r) {
-                    return Ok(x);
-                }
-            }
-            let (p, res, _) = new_promise_capability(&r)?;
-            let _ = res.call(&[x])?;
-            Ok(p)
+            promise_resolve_with_ctor(&r, args.first().cloned().unwrap_or(Value::Undefined))
         });
         set_fn("reject", 1, |r, args| {
             if !r.is_object() {
@@ -521,266 +629,17 @@ fn make_promise_intrinsics() -> (super::ObjectHandle, Value) {
             }
             Ok(p)
         });
-        set_fn("all", 1, |r, args| {
-            let (cap_p, res, rej) = new_promise_capability(&r)?;
-            let promise_resolve = match super::get(&r, &Value::text_vec("resolve".encode_utf16().collect())) {
-                Ok(v) if v.is_callable() => v,
-                Ok(_) => return if_abrupt_reject(JsError::Thrown(Value::error("TypeError", "Promise.resolve is not callable")), &rej, cap_p),
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let iterable = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut iter = match super::get_iterator(&iterable) {
-                Ok(it) => it,
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let values = Rc::new(RefCell::new(Vec::<Value>::new()));
-            let remaining = Rc::new(Cell::new(1usize));
-            let mut idx = 0usize;
-            loop {
-                let next = match iter.step() {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-                };
-                values.borrow_mut().push(Value::Undefined);
-                let next_promise = match promise_resolve.clone().call_with_receiver(r.clone(), &[next]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                remaining.set(remaining.get() + 1);
-                let already_called = Rc::new(Cell::new(false));
-                let vals_c = values.clone();
-                let rem_c = remaining.clone();
-                let res_c = res.clone();
-                let on_fulfilled = Value::compiled_function(false, move |_, _, a| {
-                    if !already_called.replace(true) {
-                        vals_c.borrow_mut()[idx] = a.first().cloned().unwrap_or(Value::Undefined);
-                        let left = rem_c.get() - 1;
-                        rem_c.set(left);
-                        if left == 0 {
-                            let arr = Value::array(vals_c.borrow().clone());
-                            let _ = res_c.clone().call(&[arr]);
-                        }
-                    }
-                    Ok(Value::Undefined)
-                }).with_builtin_signature("", 1);
-                let then_fn = match super::get(&next_promise, &Value::text_vec("then".encode_utf16().collect())) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                if let Err(e) = then_fn.call_with_receiver(next_promise, &[on_fulfilled, rej.clone()]) {
-                    let _ = iter.close();
-                    return if_abrupt_reject(e, &rej, cap_p);
-                }
-                idx += 1;
-            }
-            let left = remaining.get() - 1;
-            remaining.set(left);
-            if left == 0 {
-                let arr = Value::array(values.borrow().clone());
-                let _ = res.call(&[arr]);
-            }
-            Ok(cap_p)
+        set_fn("all", 1, |receiver, args| {
+            combine(Combinator::All, receiver, args.first().cloned().unwrap_or(Value::Undefined))
         });
-        set_fn("race", 1, |r, args| {
-            let (cap_p, res, rej) = new_promise_capability(&r)?;
-            let promise_resolve = match super::get(&r, &Value::text_vec("resolve".encode_utf16().collect())) {
-                Ok(v) if v.is_callable() => v,
-                Ok(_) => return if_abrupt_reject(JsError::Thrown(Value::error("TypeError", "Promise.resolve is not callable")), &rej, cap_p),
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let iterable = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut iter = match super::get_iterator(&iterable) {
-                Ok(it) => it,
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            loop {
-                let next = match iter.step() {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-                };
-                let next_promise = match promise_resolve.clone().call_with_receiver(r.clone(), &[next]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                let then_fn = match super::get(&next_promise, &Value::text_vec("then".encode_utf16().collect())) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                if let Err(e) = then_fn.call_with_receiver(next_promise, &[res.clone(), rej.clone()]) {
-                    let _ = iter.close();
-                    return if_abrupt_reject(e, &rej, cap_p);
-                }
-            }
-            Ok(cap_p)
+        set_fn("race", 1, |receiver, args| {
+            combine(Combinator::Race, receiver, args.first().cloned().unwrap_or(Value::Undefined))
         });
-        set_fn("allSettled", 1, |r, args| {
-            let (cap_p, res, rej) = new_promise_capability(&r)?;
-            let promise_resolve = match super::get(&r, &Value::text_vec("resolve".encode_utf16().collect())) {
-                Ok(v) if v.is_callable() => v,
-                Ok(_) => return if_abrupt_reject(JsError::Thrown(Value::error("TypeError", "Promise.resolve is not callable")), &rej, cap_p),
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let iterable = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut iter = match super::get_iterator(&iterable) {
-                Ok(it) => it,
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let values = Rc::new(RefCell::new(Vec::<Value>::new()));
-            let remaining = Rc::new(Cell::new(1usize));
-            let mut idx = 0usize;
-            loop {
-                let next = match iter.step() {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-                };
-                values.borrow_mut().push(Value::Undefined);
-                let next_promise = match promise_resolve.clone().call_with_receiver(r.clone(), &[next]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                remaining.set(remaining.get() + 1);
-                let already_called = Rc::new(Cell::new(false));
-                let ac2 = already_called.clone();
-                let vals_f = values.clone();
-                let rem_f = remaining.clone();
-                let res_f = res.clone();
-                let on_fulfilled = Value::compiled_function(false, move |_, _, a| {
-                    if !already_called.replace(true) {
-                        let entry = Value::object();
-                        let _ = super::set_property(&entry, &Value::text_vec("status".encode_utf16().collect()), Value::text_vec("fulfilled".encode_utf16().collect()), false);
-                        let _ = super::set_property(&entry, &Value::text_vec("value".encode_utf16().collect()), a.first().cloned().unwrap_or(Value::Undefined), false);
-                        vals_f.borrow_mut()[idx] = entry;
-                        let left = rem_f.get() - 1;
-                        rem_f.set(left);
-                        if left == 0 {
-                            let _ = res_f.clone().call(&[Value::array(vals_f.borrow().clone())]);
-                        }
-                    }
-                    Ok(Value::Undefined)
-                }).with_builtin_signature("", 1);
-                let vals_r = values.clone();
-                let rem_r = remaining.clone();
-                let res_r = res.clone();
-                let on_rejected = Value::compiled_function(false, move |_, _, a| {
-                    if !ac2.replace(true) {
-                        let entry = Value::object();
-                        let _ = super::set_property(&entry, &Value::text_vec("status".encode_utf16().collect()), Value::text_vec("rejected".encode_utf16().collect()), false);
-                        let _ = super::set_property(&entry, &Value::text_vec("reason".encode_utf16().collect()), a.first().cloned().unwrap_or(Value::Undefined), false);
-                        vals_r.borrow_mut()[idx] = entry;
-                        let left = rem_r.get() - 1;
-                        rem_r.set(left);
-                        if left == 0 {
-                            let _ = res_r.clone().call(&[Value::array(vals_r.borrow().clone())]);
-                        }
-                    }
-                    Ok(Value::Undefined)
-                }).with_builtin_signature("", 1);
-                let then_fn = match super::get(&next_promise, &Value::text_vec("then".encode_utf16().collect())) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                if let Err(e) = then_fn.call_with_receiver(next_promise, &[on_fulfilled, on_rejected]) {
-                    let _ = iter.close();
-                    return if_abrupt_reject(e, &rej, cap_p);
-                }
-                idx += 1;
-            }
-            let left = remaining.get() - 1;
-            remaining.set(left);
-            if left == 0 {
-                let _ = res.call(&[Value::array(values.borrow().clone())]);
-            }
-            Ok(cap_p)
+        set_fn("allSettled", 1, |receiver, args| {
+            combine(Combinator::AllSettled, receiver, args.first().cloned().unwrap_or(Value::Undefined))
         });
-        set_fn("any", 1, |r, args| {
-            let (cap_p, res, rej) = new_promise_capability(&r)?;
-            let promise_resolve = match super::get(&r, &Value::text_vec("resolve".encode_utf16().collect())) {
-                Ok(v) if v.is_callable() => v,
-                Ok(_) => return if_abrupt_reject(JsError::Thrown(Value::error("TypeError", "Promise.resolve is not callable")), &rej, cap_p),
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let iterable = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut iter = match super::get_iterator(&iterable) {
-                Ok(it) => it,
-                Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-            };
-            let errors = Rc::new(RefCell::new(Vec::<Value>::new()));
-            let remaining = Rc::new(Cell::new(1usize));
-            let mut idx = 0usize;
-            loop {
-                let next = match iter.step() {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(e) => return if_abrupt_reject(e, &rej, cap_p),
-                };
-                errors.borrow_mut().push(Value::Undefined);
-                let next_promise = match promise_resolve.clone().call_with_receiver(r.clone(), &[next]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                remaining.set(remaining.get() + 1);
-                let already_called = Rc::new(Cell::new(false));
-                let err_c = errors.clone();
-                let rem_c = remaining.clone();
-                let rej_c = rej.clone();
-                let on_rejected = Value::compiled_function(false, move |_, _, a| {
-                    if !already_called.replace(true) {
-                        err_c.borrow_mut()[idx] = a.first().cloned().unwrap_or(Value::Undefined);
-                        let left = rem_c.get() - 1;
-                        rem_c.set(left);
-                        if left == 0 {
-                            let err = super::create_error("AggregateError", Some(Value::text_vec("All promises were rejected".encode_utf16().collect())), None);
-                            let _ = super::set_property(&err, &Value::text_vec("errors".encode_utf16().collect()), Value::array(err_c.borrow().clone()), false);
-                            let _ = rej_c.clone().call(&[err]);
-                        }
-                    }
-                    Ok(Value::Undefined)
-                }).with_builtin_signature("", 1);
-                let then_fn = match super::get(&next_promise, &Value::text_vec("then".encode_utf16().collect())) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = iter.close();
-                        return if_abrupt_reject(e, &rej, cap_p);
-                    }
-                };
-                if let Err(e) = then_fn.call_with_receiver(next_promise, &[res.clone(), on_rejected]) {
-                    let _ = iter.close();
-                    return if_abrupt_reject(e, &rej, cap_p);
-                }
-                idx += 1;
-            }
-            let left = remaining.get() - 1;
-            remaining.set(left);
-            if left == 0 {
-                let err = super::create_error("AggregateError", Some(Value::text_vec("All promises were rejected".encode_utf16().collect())), None);
-                let _ = super::set_property(&err, &Value::text_vec("errors".encode_utf16().collect()), Value::array(errors.borrow().clone()), false);
-                let _ = rej.call(&[err]);
-            }
-            Ok(cap_p)
+        set_fn("any", 1, |receiver, args| {
+            combine(Combinator::Any, receiver, args.first().cloned().unwrap_or(Value::Undefined))
         });
         set_fn("allKeyed", 1, |r, args| {
             let (cap_p, res, rej) = new_promise_capability(&r)?;

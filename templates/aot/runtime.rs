@@ -581,15 +581,6 @@ thread_local! {
     };
     static ARRAYS_JOINING: RefCell<Vec<ArrayHandle>> = const { RefCell::new(Vec::new()) };
     static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
-    static PROMISE_THEN: Value = Value::compiled_function(false, |receiver, _, args| {
-        let Value::Promise(promise) = receiver else {
-            return Err(JsError::Thrown(Value::error("TypeError", "Promise.prototype.then requires a Promise")));
-        };
-        Ok(promise.then(
-            args.first().cloned().unwrap_or(Value::Undefined),
-            args.get(1).cloned().unwrap_or(Value::Undefined),
-        ))
-    }).with_builtin_signature("then", 2);
     static NUMBER_FUNCTION: Value = {
         let constructor = primitive_constructor("Number", Value::Number(0.0), |value| {
             let prim = to_primitive(value.clone(), Some("number"))?;
@@ -1287,6 +1278,10 @@ impl Value {
         };
         if !function.constructable {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
+        }
+        // Promise validates its executor before reading newTarget.prototype.
+        if self.equals(&promise::promise_function()) {
+            return (function.body)(Self::Undefined, new_target.clone(), args);
         }
         let prototype = get(new_target, &Self::static_text(PROTOTYPE_KEY))?;
         let receiver = if prototype.is_object() {
@@ -2430,10 +2425,7 @@ fn lookup_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnP
 }
 
 fn lookup_prototype(target: &Value) -> JsResult<Value> {
-    match target {
-        Value::Promise(_) => Ok(promise::promise_prototype()),
-        _ => get_prototype_of(target.clone()),
-    }
+    get_prototype_of(target.clone())
 }
 
 pub fn function_constructor() -> Value {
@@ -4115,7 +4107,6 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
         let owns = match (&target, key.as_ref()) {
             (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
             (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => true,
-            (Value::Promise(_), PropKey::Text(text)) => text == [116, 104, 101, 110],
             _ => owns_prop_key(&target, key.as_ref())?,
         };
         if owns {
@@ -4435,6 +4426,12 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
                 ta.properties.borrow_mut().insert(key, value.clone());
             }
         }
+        (Value::Promise(promise), OwnedPropKey::Text(key)) => {
+            promise.0.properties.borrow_mut().insert(key, value.clone());
+        }
+        (Value::Promise(promise), OwnedPropKey::Symbol(id)) => {
+            promise.0.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
+        }
         (Value::ArrayBuffer(buf), OwnedPropKey::Text(key)) => {
             buf.properties.borrow_mut().insert(key, value.clone());
         }
@@ -4521,13 +4518,9 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
     {
         return described_array_method(array, target.clone(), key, &args);
     }
-    if let Value::Promise(promise) = target {
-        let first = args.first().cloned().unwrap_or(Value::Undefined);
-        return match key {
-            "then" => Ok(promise.then(first, args.get(1).cloned().unwrap_or(Value::Undefined))),
-            "catch" => Ok(promise.then(Value::Undefined, first)),
-            _ => Err(JsError::Thrown(Value::error("TypeError", "unsupported Promise method"))),
-        };
+    if matches!(target, Value::Promise(_)) {
+        let callee = get(&target, &Value::text_vec(key.encode_utf16().collect()))?;
+        return callee.call_with_receiver(target, &args);
     }
     match (target, key, args.as_slice()) {
         (Value::Array(values), "push", args) => Ok(values.push(args)),

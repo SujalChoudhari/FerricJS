@@ -4769,6 +4769,7 @@ impl<'a> Compiler<'a> {
                             (Some("Object"), _) => format!("runtime::object_function().call(&[{}])?", args.join(", ")),
                             (Some("BigInt"), _) => format!("runtime::bigint_function().call(&[{}])?", args.join(", ")),
                             (Some("Symbol"), _) => format!("runtime::symbol_function().call(&[{}])?", args.join(", ")),
+                            (Some("Promise"), _) => format!("runtime::promise::promise_function().call(&[{}])?", args.join(", ")),
                             (Some("String"), _) => format!("runtime::string_function().call(&[{}])?", args.join(", ")),
                             (Some("parseInt"), [arg]) => {
                                 format!("Value::Number(runtime::parse_int({arg}, None)?)")
@@ -4999,19 +5000,8 @@ impl<'a> Compiler<'a> {
                         .map(|arg| self.expression(arg, locals))
                         .collect::<Result<Vec<_>>>()?;
                     format!("runtime::array_new(vec![{}])?", args.join(", "))
-                } else if let Expression::Identifier(name) = call.function()
-                    && self.with_objects(name.sym()).is_empty()
-                    && self.name(name.sym()) == Some("Promise")
-                    && !locals.contains_key(&name.sym())
-                {
-                    let args = call.args().iter().map(|arg| self.expression(arg, locals))
-                        .collect::<Result<Vec<_>>>()?;
-                    format!(
-                        "runtime::promise::construct([{}].first().cloned().unwrap_or(Value::Undefined))?",
-                        args.join(", ")
-                    )
                 } else if self.shared_bindings || matches!(unwrap_parens_expr(call.function()),
-                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "BigInt" | "Boolean" | "String" | "Object" | "Symbol")))
+                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "BigInt" | "Boolean" | "String" | "Object" | "Symbol" | "Promise")))
                 {
                     let target = self.expression(call.function(), locals)?;
                     if call.args().iter().any(|arg| matches!(arg, Expression::Spread(_))) {

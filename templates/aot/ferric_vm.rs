@@ -589,20 +589,7 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
         "ReferenceError" => Some(runtime::error_constructor("ReferenceError")),
         "SyntaxError" => Some(runtime::error_constructor("SyntaxError")),
         "RangeError" => Some(runtime::error_constructor("RangeError")),
-        "Promise" => {
-            let ctor = Value::compiled_function(true, |_, _, args| {
-                runtime::promise::construct(args.first().cloned().unwrap_or(Value::Undefined))
-            });
-            let resolve_fn = Value::compiled_function(false, |_, _, args| {
-                Ok(runtime::promise::resolved(args.first().cloned().unwrap_or(Value::Undefined)))
-            });
-            let reject_fn = Value::compiled_function(false, |_, _, args| {
-                Ok(runtime::promise::rejected(args.first().cloned().unwrap_or(Value::Undefined)))
-            });
-            let _ = runtime::set(&ctor, &Value::text(&"resolve".encode_utf16().collect::<Vec<_>>()), resolve_fn);
-            let _ = runtime::set(&ctor, &Value::text(&"reject".encode_utf16().collect::<Vec<_>>()), reject_fn);
-            Some(ctor)
-        }
+        "Promise" => Some(runtime::promise::promise_function()),
         "parseInt" => Some(Value::compiled_function(false, |_, _, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
             let r = args.get(1).cloned();
