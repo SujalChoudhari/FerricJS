@@ -4126,6 +4126,34 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
     Ok(Value::Bool(false))
 }
 
+pub fn to_with_object(value: Value) -> JsResult<Value> {
+    Ok(sloppy_receiver(require_object_coercible(value)?))
+}
+
+pub fn resolve_with<'a>(key: &Value, objects: &[&'a Value]) -> JsResult<Option<&'a Value>> {
+    for &object in objects {
+        if !has_property(key.clone(), object.clone())?.truthy() {
+            continue;
+        }
+        let unscopables = get(object, &Value::Symbol(SYM_UNSCOPABLES))?;
+        if !unscopables.is_object() || !get(&unscopables, key)?.truthy() {
+            return Ok(Some(object));
+        }
+    }
+    Ok(None)
+}
+
+pub fn with_update_values(value: Value, delta: f64) -> JsResult<(Value, Value)> {
+    let primitive = to_primitive(value, Some("number"))?;
+    if let Value::BigInt(value) = primitive {
+        let new = Value::BigInt(Rc::new(&*value + num_bigint::BigInt::from(delta as i32)));
+        Ok((Value::BigInt(value), new))
+    } else {
+        let old = primitive.number()?;
+        Ok((Value::Number(old), Value::Number(old + delta)))
+    }
+}
+
 pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Value> {
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot delete a property of null or undefined")));

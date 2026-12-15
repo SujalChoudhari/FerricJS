@@ -120,7 +120,7 @@ pub fn lower_module_body_with_vm(
         match item {
             ModuleStatement::Item(item) => {
                 if let Some((symbol, parameters, body, asynchronous, generator)) = general_function(item) {
-                    let value = compiler.closure_gen(parameters, body, &locals, asynchronous, generator, FunctionKind::Ordinary)?;
+                    let value = compiler.closure_gen(parameters, body, &locals, asynchronous, generator, FunctionKind::Ordinary, None)?;
                     let name = if symbol == Sym::DEFAULT_EXPORT {
                         "Value::static_text(&[100, 101, 102, 97, 117, 108, 116])".into()
                     } else {
@@ -149,12 +149,16 @@ pub fn lower_module_body_with_vm(
 }
 
 
-struct TryFinder;
+struct SharedScopeFinder;
 
-impl Visitor<'_> for TryFinder {
+impl Visitor<'_> for SharedScopeFinder {
     type BreakTy = ();
 
     fn visit_try(&mut self, _: &Try) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_with(&mut self, _: &boa_ast::statement::With) -> ControlFlow<()> {
         ControlFlow::Break(())
     }
 }
@@ -280,12 +284,13 @@ pub fn lower_with_vm(
                 let mut f = EvalOrDynamicFinder { eval: Some(gt) };
                 item.visit_with(&mut f).is_break()
             }));
-    // Closures can mutate captured bindings, and unwinding can bypass assignments.
+    // Closures can mutate captured bindings, unwinding can bypass assignments,
+    // and with can resolve identifiers to object properties at runtime.
     // Note: `new Function(...)` only accesses global scope, so it does not require shared_bindings.
     let shared_bindings = force_ferric_vm
         || has_direct_eval
         || items.iter().any(|item| {
-            item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
+            item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut SharedScopeFinder).is_break()
         });
     let lowered = lower_items(
         &script,
@@ -529,6 +534,8 @@ struct Compiler<'a> {
     control_targets: Vec<ControlTarget>,
     completion_boundary: Option<usize>,
     shared_bindings: bool,
+    with_scopes: Vec<String>,
+    with_binding_depths: HashMap<Sym, usize>,
     asynchronous: bool,
     in_async_generator: bool,
     strict: bool,
@@ -603,6 +610,8 @@ impl<'a> Compiler<'a> {
             control_targets: Vec::new(),
             completion_boundary: None,
             shared_bindings,
+            with_scopes: Vec::new(),
+            with_binding_depths: HashMap::new(),
             asynchronous: false,
             in_async_generator: false,
             strict: false,
@@ -965,7 +974,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn declare_shared_scope(
-        &self,
+        &mut self,
         items: &[StatementListItem],
         locals: &mut Locals,
         out: &mut String,
@@ -1008,13 +1017,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        self.record_with_bindings(declarations.keys().copied());
         locals.extend(declarations);
         self.initialize_functions(items, locals, out)
     }
 
     fn initialize_functions(&self, items: &[StatementListItem], locals: &Locals, out: &mut String) -> Result<()> {
         for (symbol, parameters, body, asynchronous, generator) in items.iter().filter_map(general_function) {
-            let value = self.closure_gen(parameters, body, locals, asynchronous, generator, FunctionKind::Ordinary)?;
+            let value = self.closure_gen(parameters, body, locals, asynchronous, generator, FunctionKind::Ordinary, None)?;
             let name = self.text(symbol);
             writeln!(out, "v{}.initialize(({value}).with_function_name({name}));", symbol.get()).unwrap();
         }
@@ -1048,7 +1058,7 @@ impl<'a> Compiler<'a> {
                 Binding::Identifier(name) => {
                     if let Some(initializer) = variable.init() {
                         let value = self.expression(initializer, locals)?;
-                        writeln!(out, "v{}.set({value}, true)?;", name.sym().get()).unwrap();
+                        self.emit_bind_identifier(name.sym(), &value, locals, BindMode::AssignVar, out)?;
                     }
                 }
                 Binding::Pattern(pattern) => {
@@ -1273,8 +1283,33 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
+        let saved_depths = (!self.with_scopes.is_empty()).then(|| self.with_binding_depths.clone());
+        let result = self.statement_inner(statement, locals, in_function, out);
+        if let Some(depths) = saved_depths {
+            self.with_binding_depths = depths;
+        }
+        result
+    }
+
+    fn statement_inner(
+        &mut self,
+        statement: &Statement,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
         match statement {
             Statement::Empty => {}
+            Statement::With(with_stmt) if self.shared_bindings => {
+                let object = self.expression(with_stmt.expression(), locals)?;
+                let name = format!("__with_{}", self.with_scopes.len());
+                writeln!(out, "{{\nlet {name} = runtime::to_with_object({object})?;").unwrap();
+                self.with_scopes.push(name);
+                let result = self.statement(with_stmt.statement(), locals, in_function, out);
+                self.with_scopes.pop();
+                result?;
+                out.push_str("}\n");
+            }
             Statement::Var(declaration) if self.shared_bindings => {
                 self.variable_statement(declaration, locals, out)?;
             }
@@ -1614,6 +1649,20 @@ impl<'a> Compiler<'a> {
         parameter: Option<&Binding>,
         out: &mut String,
     ) -> Result<()> {
+        let saved_depths = self.with_binding_depths.clone();
+        let result = self.completion_block_inner(block, locals, in_function, parameter, out);
+        self.with_binding_depths = saved_depths;
+        result
+    }
+
+    fn completion_block_inner(
+        &mut self,
+        block: &Block,
+        locals: &Locals,
+        in_function: bool,
+        parameter: Option<&Binding>,
+        out: &mut String,
+    ) -> Result<()> {
         if self.asynchronous {
             out.push_str("(async {\n");
         } else {
@@ -1624,6 +1673,7 @@ impl<'a> Compiler<'a> {
             self.declare_shared_scope(block.statement_list().statements(), &mut scope, out)?;
         }
         if let Some(parameter) = parameter {
+            self.record_with_bindings(bound_names(parameter));
             for symbol in bound_names(parameter) {
                 if !self.shared_bindings && (self.reserved(symbol) || self.functions.contains_key(&symbol)) {
                     return Err("catch binding shadows a native function or built-in".into());
@@ -3411,7 +3461,73 @@ impl<'a> Compiler<'a> {
         Ok(None)
     }
 
+    fn record_with_bindings(&mut self, names: impl IntoIterator<Item = Sym>) {
+        if !self.with_scopes.is_empty() {
+            let depth = self.with_scopes.len();
+            self.with_binding_depths.extend(names.into_iter().map(|name| (name, depth)));
+        }
+    }
+
+    fn with_objects(&self, sym: Sym) -> &[String] {
+        &self.with_scopes[self.with_binding_depths.get(&sym).copied().unwrap_or(0)..]
+    }
+
+    fn with_lookup(&self, sym: Sym) -> Option<String> {
+        let objects = self.with_objects(sym);
+        if objects.is_empty() {
+            return None;
+        }
+        let objects = objects.iter().rev().map(|name| format!("&{name}")).collect::<Vec<_>>();
+        Some(format!(
+            "let __key = {}; let __object = runtime::resolve_with(&__key, &[{}])?;",
+            self.text(sym), objects.join(", ")
+        ))
+    }
+
+    fn with_read(&self, name: Identifier, locals: &Locals) -> String {
+        self.expression_inner(&Expression::Identifier(name), locals)
+            .unwrap_or_else(|_| format!("runtime::read_global({}, false)?", self.text(name.sym())))
+    }
+
+    fn with_write(&self, sym: Sym, locals: &Locals, value: &str) -> String {
+        let fallback = match locals.get(&sym) {
+            Some(mutable) => format!("v{}.set(__value, {mutable})?", sym.get()),
+            None => format!("runtime::write_global(__key.clone(), __value, {})?", self.strict),
+        };
+        format!(
+            "{{ let __value = {value}; if let Some(__target) = __object {{
+                runtime::set_property(__target, &__key, __value, {})?
+            }} else {{ {fallback} }} }}", self.strict
+        )
+    }
+
     fn expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        if let Expression::Identifier(name) = expr
+            && let Some(lookup) = self.with_lookup(name.sym())
+        {
+            let fallback = self.with_read(*name, locals);
+            return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                runtime::get(__target, &__key)?
+            }} else {{ {fallback} }} }}"));
+        }
+        if let Expression::Call(call) = expr
+            && let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+            && let Some(lookup) = self.with_lookup(name.sym())
+        {
+            let args = self.build_spread_args(call.args(), locals)?;
+            let fallback = self.expression_inner(expr, locals).unwrap_or_else(|_| {
+                let callee = self.with_read(*name, locals);
+                format!("({callee}).call(&({args}))?")
+            });
+            return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                let __callee = runtime::get(__target, &__key)?;
+                __callee.call_with_receiver(__target.clone(), &({args}))?
+            }} else {{ {fallback} }} }}"));
+        }
+        self.expression_inner(expr, locals)
+    }
+
+    fn expression_inner(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         let unsupported = || at(expr, "expression is outside the native subset");
         Ok(match expr {
             Expression::Literal(literal) => match literal.kind() {
@@ -3554,7 +3670,7 @@ impl<'a> Compiler<'a> {
                 self.closure_named(function.name().map(|n| n.sym()), function.parameters(), function.body(), locals, true, false, FunctionKind::Ordinary)?
             }
             Expression::GeneratorExpression(function)
-                if self.force_ferric_vm && !function.has_binding_identifier() =>
+                if self.force_ferric_vm && self.with_scopes.is_empty() && !function.has_binding_identifier() =>
             {
                 self.uses_ferric_vm.set(true);
                 self.precompile_vm_fn(
@@ -3565,7 +3681,7 @@ impl<'a> Compiler<'a> {
                 )?
             }
             Expression::AsyncGeneratorExpression(function)
-                if self.force_ferric_vm && !function.has_binding_identifier() =>
+                if self.force_ferric_vm && self.with_scopes.is_empty() && !function.has_binding_identifier() =>
             {
                 self.uses_ferric_vm.set(true);
                 self.precompile_vm_fn(
@@ -3764,6 +3880,7 @@ impl<'a> Compiler<'a> {
                                 matches!(method.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
                                 matches!(method.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
                                 FunctionKind::Method,
+                                None,
                             )?;
                             let value = format!("{{ let home_object = object.clone(); {value} }}");
                             let accessor = match method.kind() {
@@ -3834,6 +3951,7 @@ impl<'a> Compiler<'a> {
                 }
                 if let PropertyAccess::Simple(property) = property
                     && let Expression::Identifier(object) = property.target()
+                    && self.with_objects(object.sym()).is_empty()
                     && matches!(self.name(object.sym()), Some("Object" | "Array"))
                     && let PropertyAccessField::Const(name) = property.field()
                     && self.name(name.sym()) == Some("prototype")
@@ -3918,6 +4036,31 @@ impl<'a> Compiler<'a> {
                 format!("runtime::get({target}, {key})?")
             }
             Expression::Assign(assign) => {
+                if let AssignTarget::Identifier(name) = assign.lhs()
+                    && let Some(lookup) = self.with_lookup(name.sym())
+                {
+                    let sym = name.sym();
+                    let rhs = self.expression(assign.rhs(), locals)?;
+                    let operation = match assign.op() {
+                        AssignOp::Assign => self.with_write(sym, locals, &rhs),
+                        op => {
+                            let fallback = self.with_read(*name, locals);
+                            let read = format!("if let Some(__target) = __object {{
+                                runtime::get(__target, &__key)?
+                            }} else {{ {fallback} }}");
+                            let binary = compound_to_binary(op).ok_or_else(unsupported)?;
+                            let result = if matches!(binary, BinaryOp::Logical(_)) {
+                                let write = self.with_write(sym, locals, &rhs);
+                                binary_code(binary, "__old", &write).ok_or_else(unsupported)?
+                            } else {
+                                let value = binary_code(binary, "__old", &rhs).ok_or_else(unsupported)?;
+                                self.with_write(sym, locals, &value)
+                            };
+                            format!("let __old = {read}; {result}")
+                        }
+                    };
+                    return Ok(format!("{{ {lookup} {operation} }}"));
+                }
                 if assign.op() == AssignOp::Assign {
                     match assign.lhs() {
                         AssignTarget::Identifier(name)
@@ -4241,6 +4384,21 @@ impl<'a> Compiler<'a> {
                     UpdateOp::IncrementPost | UpdateOp::DecrementPost
                 );
                 match update.target() {
+                    UpdateTarget::Identifier(name) if !self.with_objects(name.sym()).is_empty() => {
+                        let sym = name.sym();
+                        let lookup = self.with_lookup(sym).unwrap();
+                        let fallback = self.with_read(*name, locals);
+                        let write = self.with_write(sym, locals, "__new.clone()");
+                        let result = if is_post { "__old" } else { "__new" };
+                        format!("{{ {lookup}
+                            let __value = if let Some(__target) = __object {{
+                                runtime::get(__target, &__key)?
+                            }} else {{ {fallback} }};
+                            let (__old, __new) = runtime::with_update_values(__value, {delta})?;
+                            let _ = {write};
+                            {result}
+                        }}")
+                    }
                     UpdateTarget::Identifier(name) if self.can_assign_binding(locals, name.sym()) => {
                         let sym = name.sym();
                         let id = sym.get();
@@ -4362,6 +4520,36 @@ impl<'a> Compiler<'a> {
                 format!("(if {c} {{ {t} }} else {{ {f} }})")
             }
             Expression::Unary(unary) => {
+                if matches!(unary.op(), UnaryOp::Delete | UnaryOp::TypeOf)
+                    && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
+                    && let Some(lookup) = self.with_lookup(name.sym())
+                {
+                    let (property, fallback) = if unary.op() == UnaryOp::Delete {
+                        let fallback = if locals.contains_key(&name.sym()) || matches!(
+                            self.name(name.sym()), Some("undefined" | "NaN" | "Infinity")
+                        ) {
+                            "Value::Bool(false)"
+                        } else {
+                            "runtime::delete_property(runtime::global_this(), __key, false)?"
+                        };
+                        ("runtime::delete_property(__target.clone(), __key, false)?", fallback.into())
+                    } else {
+                        let fallback = if locals.contains_key(&name.sym()) {
+                            format!("v{}.type_of()?", name.sym().get())
+                        } else if self.can_resolve_global_property(name.sym()) {
+                            "runtime::read_global(__key, true)?.type_of()".into()
+                        } else {
+                            match self.expression_inner(&Expression::Identifier(*name), locals) {
+                                Ok(read) => format!("({read}).type_of()"),
+                                Err(_) => "Value::Undefined.type_of()".into(),
+                            }
+                        };
+                        ("runtime::get(__target, &__key)?.type_of()", fallback)
+                    };
+                    return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                        {property}
+                    }} else {{ {fallback} }} }}"));
+                }
                 if unary.op() == UnaryOp::Delete {
                     return match unwrap_parens_expr(unary.target()) {
                         Expression::PropertyAccess(PropertyAccess::Super(_)) => {
@@ -4504,7 +4692,13 @@ impl<'a> Compiler<'a> {
                             format!("{{ let spread_args = {args_vec}; v{}.get()?.call(&spread_args)? }}", name.sym().get())
                         }
                         function if self.shared_bindings => {
-                            let target = self.expression(function, locals)?;
+                            let target = if let Expression::Identifier(name) = function
+                                && !self.with_objects(name.sym()).is_empty()
+                            {
+                                self.with_read(*name, locals)
+                            } else {
+                                self.expression(function, locals)?
+                            };
                             format!("{{ let callee = {target}; let spread_args = {args_vec}; callee.call(&spread_args)? }}")
                         }
                         _ => return Err(unsupported()),
@@ -4637,17 +4831,33 @@ impl<'a> Compiler<'a> {
                             return Err(unsupported());
                         };
                         let method = self.name(name.sym()).ok_or_else(unsupported)?;
-                        let target_name = match property.target() {
-                            Expression::Identifier(id) => self.name(id.sym()),
+                        let receiver_id = match property.target() {
+                            Expression::Identifier(id) => Some(id.sym()),
                             _ => None,
                         };
-                        if target_name == Some("console") && method == "log" && args.len() == 1 {
-                            format!("runtime::log({})?", args[0])
-                        } else if target_name == Some("performance")
-                            && method == "now"
-                            && args.is_empty()
-                        {
-                            "runtime::monotonic_millis()".into()
+                        let target_name = receiver_id.and_then(|id| self.name(id));
+                        let shortcut = match (target_name, method, args.as_slice()) {
+                            (Some("console"), "log", [value]) => Some(format!("runtime::log({value})?")),
+                            (Some("performance"), "now", []) => Some("runtime::monotonic_millis()".into()),
+                            (Some("String"), "fromCharCode", [value]) => {
+                                Some(format!("Value::text(&[runtime::to_u32(({value}).number()?) as u16])"))
+                            }
+                            (Some("Math"), _, _) if receiver_id.is_some_and(|id| !locals.contains_key(&id)) => {
+                                math_call(method, &args)
+                            }
+                            _ => None,
+                        };
+                        if let Some(fallback) = shortcut {
+                            if let Some(lookup) = receiver_id.and_then(|id| self.with_lookup(id)) {
+                                let key = self.text(name.sym());
+                                format!("{{ {lookup} if let Some(__target) = __object {{
+                                    let receiver = runtime::get(__target, &__key)?;
+                                    let callee = runtime::get(&receiver, &({key}))?;
+                                    callee.call_with_receiver(receiver, &[{}])?
+                                }} else {{ {fallback} }} }}", args.join(", "))
+                            } else {
+                                fallback
+                            }
                         } else if matches!(target_name, Some(
                             "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy"
                             | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Temporal" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
@@ -4662,14 +4872,6 @@ impl<'a> Compiler<'a> {
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
-                        } else if target_name == Some("String")
-                            && method == "fromCharCode"
-                            && args.len() == 1
-                        {
-                            format!(
-                                "Value::text(&[runtime::to_u32(({}).number()?) as u16])",
-                                args[0]
-                            )
                         } else if target_name == Some("Promise")
                             && matches!(method, "resolve" | "reject" | "all" | "race" | "allSettled" | "any" | "withResolvers" | "try")
                         {
@@ -4678,11 +4880,6 @@ impl<'a> Compiler<'a> {
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
-                        } else if target_name == Some("Math")
-                            && !matches!(unwrap_parens_expr(property.target()), Expression::Identifier(id) if locals.contains_key(&id.sym()))
-                            && let Some(fast) = math_call(method, &args)
-                        {
-                            fast
                         } else if self.specialize
                             && method == "fill"
                             && let [val_arg] = call.args()
@@ -4772,6 +4969,7 @@ impl<'a> Compiler<'a> {
                 let call = new_expr.call();
                 if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
                     && !locals.contains_key(&name.sym())
+                    && self.with_objects(name.sym()).is_empty()
                     && let Some(kind) = self.name(name.sym()).and_then(dynamic_function_kind)
                 {
                     if self.allow_ferric_vm {
@@ -4792,6 +4990,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if let Expression::Identifier(name) = call.function()
+                    && self.with_objects(name.sym()).is_empty()
                     && self.name(name.sym()) == Some("Array")
                 {
                     let args = call
@@ -4801,6 +5000,7 @@ impl<'a> Compiler<'a> {
                         .collect::<Result<Vec<_>>>()?;
                     format!("runtime::array_new(vec![{}])?", args.join(", "))
                 } else if let Expression::Identifier(name) = call.function()
+                    && self.with_objects(name.sym()).is_empty()
                     && self.name(name.sym()) == Some("Promise")
                     && !locals.contains_key(&name.sym())
                 {
@@ -4861,6 +5061,13 @@ impl<'a> Compiler<'a> {
 
     fn emit_bind_identifier(&self, sym: Sym, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
         if self.shared_bindings {
+            if matches!(mode, BindMode::AssignExpr | BindMode::AssignVar)
+                && let Some(lookup) = self.with_lookup(sym)
+            {
+                let write = self.with_write(sym, locals, val_expr);
+                writeln!(out, "{{ {lookup} let _ = {write}; }}").unwrap();
+                return Ok(());
+            }
             match mode {
                 BindMode::Initialize => writeln!(out, "v{}.initialize({val_expr});", sym.get()).unwrap(),
                 BindMode::AssignVar => writeln!(out, "v{}.set({val_expr}, true)?;", sym.get()).unwrap(),
@@ -5028,6 +5235,7 @@ impl<'a> Compiler<'a> {
         let mut scope = locals.clone();
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
         if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
+            self.record_with_bindings(bound_names(binding));
             for sym in bound_names(binding) {
                 if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
                     return Err("shadowed or reserved binding is outside the native subset".into());
@@ -5078,6 +5286,7 @@ impl<'a> Compiler<'a> {
         let mut scope = locals.clone();
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
         if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
+            self.record_with_bindings(bound_names(binding));
             for sym in bound_names(binding) {
                 if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
                     return Err("shadowed or reserved binding is outside the native subset".into());
@@ -5200,6 +5409,7 @@ impl<'a> Compiler<'a> {
                     matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
                     matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
                     FunctionKind::Method,
+                    None,
                 )?;
                 match m.kind() {
                     MethodDefinitionKind::Get => {
@@ -5236,6 +5446,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut init_clones = String::new();
+        for object in &self.with_scopes {
+            writeln!(init_clones, "let {object} = {object}.clone();").unwrap();
+        }
         for sym in &init_refs.bindings {
             if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
                 writeln!(init_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
@@ -5258,6 +5471,8 @@ impl<'a> Compiler<'a> {
             } else {
                 body_code.push_str("__init_fields(&receiver)?;\n");
             }
+            cc.record_with_bindings(ctor_expr.parameters().as_ref().iter()
+                .flat_map(|parameter| bound_names(parameter.variable().binding())));
             for (index, parameter) in ctor_expr.parameters().as_ref().iter().enumerate() {
                 for sym in bound_names(parameter.variable().binding()) {
                     cc.binding(&mut scope, sym, true)?;
@@ -5291,6 +5506,9 @@ impl<'a> Compiler<'a> {
             let _ = ctor_expr.parameters().visit_with(&mut ctor_refs);
             let _ = ctor_expr.body().visit_with(&mut ctor_refs);
             let mut ctor_clones = String::new();
+            for object in &self.with_scopes {
+                writeln!(ctor_clones, "let {object} = {object}.clone();").unwrap();
+            }
             for sym in &ctor_refs.bindings {
                 if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
                     writeln!(ctor_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
@@ -5336,6 +5554,7 @@ impl<'a> Compiler<'a> {
                         matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
                         matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
                         FunctionKind::Method,
+                        None,
                     )?;
                     let accessor = match m.kind() {
                         MethodDefinitionKind::Get => "Some(true)",
@@ -5413,6 +5632,8 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
+            with_scopes: self.with_scopes.clone(),
+            with_binding_depths: self.with_binding_depths.clone(),
             asynchronous: false,
             in_async_generator: false,
             strict: true,
@@ -5443,11 +5664,11 @@ impl<'a> Compiler<'a> {
         kind: FunctionKind,
     ) -> Result<String> {
         let Some(sym) = name else {
-            return self.closure_gen(parameters, body, captures, asynchronous, generator, kind);
+            return self.closure_gen(parameters, body, captures, asynchronous, generator, kind, None);
         };
         let mut inner_captures = captures.clone();
         inner_captures.insert(sym, false);
-        let fn_expr = self.closure_gen(parameters, body, &inner_captures, asynchronous, generator, kind)?;
+        let fn_expr = self.closure_gen(parameters, body, &inner_captures, asynchronous, generator, kind, Some(sym))?;
         let text = self.text(sym);
         Ok(format!(
             "{{ let v{id} = runtime::Binding::uninitialized(); let fn_val = ({fn_expr}).with_function_name({text}); v{id}.initialize(fn_val.clone()); fn_val }}",
@@ -5463,7 +5684,7 @@ impl<'a> Compiler<'a> {
         asynchronous: bool,
         kind: FunctionKind,
     ) -> Result<String> {
-        self.closure_gen(parameters, body, captures, asynchronous, false, kind)
+        self.closure_gen(parameters, body, captures, asynchronous, false, kind, None)
     }
 
     fn closure_gen(
@@ -5474,6 +5695,7 @@ impl<'a> Compiler<'a> {
         asynchronous: bool,
         generator: bool,
         kind: FunctionKind,
+        name: Option<Sym>,
     ) -> Result<String> {
         let async_body = asynchronous || generator;
         let mut compiler = Self {
@@ -5493,6 +5715,8 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
+            with_scopes: self.with_scopes.clone(),
+            with_binding_depths: self.with_binding_depths.clone(),
             asynchronous: async_body,
             in_async_generator: asynchronous && generator,
             strict: self.strict || body.strict(),
@@ -5550,6 +5774,9 @@ impl<'a> Compiler<'a> {
         for id in &captured {
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
+        for object in &compiler.with_scopes {
+            writeln!(expression, "let {object} = {object}.clone();").unwrap();
+        }
         if arrow && names.receiver {
             writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
         }
@@ -5573,12 +5800,19 @@ impl<'a> Compiler<'a> {
             writeln!(expression, "let js_new_target = {target};").unwrap();
         }
         if async_body {
+            for object in &compiler.with_scopes {
+                writeln!(expression, "let {object} = {object}.clone();").unwrap();
+            }
             for id in &captured {
                 writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
             }
             if self.home_object == Some("home_object") {
                 writeln!(expression, "let home_object = home_object.clone();").unwrap();
             }
+        }
+        compiler.record_with_bindings(param_bound_names.iter().copied().chain(name));
+        if needs_arguments {
+            compiler.record_with_bindings(arguments_sym);
         }
         let mut declared = Locals::new();
         for (index, parameter) in parameters.as_ref().iter().enumerate() {
@@ -5666,6 +5900,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        compiler.record_with_bindings(var_names.iter().copied().chain(lex_names));
         compiler.declare_var_scope(
             var_names,
             body.statements(),
