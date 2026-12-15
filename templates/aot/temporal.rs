@@ -13,6 +13,7 @@ use temporal_rs::{
         OffsetDisambiguation, Overflow, RelativeTo, RoundingIncrement, RoundingMode,
         RoundingOptions, ToStringRoundingOptions, Unit,
     },
+    parsers::Precision,
     partial::{PartialDate, PartialDateTime, PartialDuration, PartialTime},
     provider::{
         CandidateEpochNanoseconds, TransitionDirection, UtcOffsetSeconds,
@@ -250,6 +251,47 @@ fn wrap_duration(d: Duration) -> Value {
     wrap_temporal(TemporalKind::Duration(d), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone())))
 }
 
+fn parse_to_string_options(arg: &Value) -> JsResult<(ToStringRoundingOptions, DisplayCalendar, DisplayOffset, DisplayTimeZone)> {
+    let Some(o) = opt_obj(arg)? else {
+        return Ok((ToStringRoundingOptions::default(), DisplayCalendar::Auto, DisplayOffset::Auto, DisplayTimeZone::Auto));
+    };
+    let cal = match opt_str_prop(&o, "calendarName")? {
+        Some(s) => s.parse::<DisplayCalendar>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid calendarName")))?,
+        None => DisplayCalendar::Auto,
+    };
+    let mut ts = ToStringRoundingOptions::default();
+    let fsd = get(&o, &Value::text_vec("fractionalSecondDigits".encode_utf16().collect()))?;
+    if !matches!(fsd, Value::Undefined) {
+        if let Value::Number(n) = fsd {
+            if n.is_nan() || n < 0.0 || n >= 10.0 {
+                return Err(JsError::Thrown(Value::error("RangeError", "Invalid fractionalSecondDigits")));
+            }
+            ts.precision = Precision::Digit(n.floor() as u8);
+        } else {
+            let s = str_arg(&fsd)?;
+            if s != "auto" {
+                return Err(JsError::Thrown(Value::error("RangeError", "Invalid fractionalSecondDigits")));
+            }
+            ts.precision = Precision::Auto;
+        }
+    }
+    let offset = match opt_str_prop(&o, "offset")? {
+        Some(s) => s.parse::<DisplayOffset>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid offset option")))?,
+        None => DisplayOffset::Auto,
+    };
+    if let Some(s) = opt_str_prop(&o, "roundingMode")? {
+        ts.rounding_mode = Some(s.parse::<RoundingMode>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid roundingMode")))?);
+    }
+    if let Some(s) = opt_str_prop(&o, "smallestUnit")? {
+        ts.smallest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid smallestUnit")))?);
+    }
+    let tz = match opt_str_prop(&o, "timeZoneName")? {
+        Some(s) => s.parse::<DisplayTimeZone>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid timeZoneName")))?,
+        None => DisplayTimeZone::Auto,
+    };
+    Ok((ts, cal, offset, tz))
+}
+
 fn i128_from_val(v: &Value) -> JsResult<i128> {
     match v {
         Value::BigInt(b) => b.to_string().parse::<i128>().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt out of i128 range"))),
@@ -397,8 +439,10 @@ fn make_instant_intrinsics() -> (ObjectHandle, Value) {
         let ns = get_inst(r)?.epoch_nanoseconds().as_i128();
         Ok(Value::BigInt(Rc::new(ns.to_string().parse().unwrap())))
     });
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_inst(r)?.to_ixdtf_string_with_provider(None, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let inst = get_inst(r)?;
+        let (ts, _, _, _) = parse_to_string_options(&argument(args, 0))?;
+        let s = inst.to_ixdtf_string_with_provider(None, ts, &tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
@@ -634,8 +678,10 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "daysInYear", move |r| Ok(Value::Number(get_pd(r)?.days_in_year() as f64)));
     install_getter(&mut proto, "monthsInYear", move |r| Ok(Value::Number(get_pd(r)?.months_in_year() as f64)));
     install_getter(&mut proto, "inLeapYear", move |r| Ok(Value::Bool(get_pd(r)?.in_leap_year())));
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pd(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
+        let (_, cal, _, _) = parse_to_string_options(&argument(args, 0))?;
+        let s = pd.to_ixdtf_string(cal);
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
@@ -770,8 +816,10 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "millisecond", move |r| Ok(Value::Number(get_pt(r)?.millisecond() as f64)));
     install_getter(&mut proto, "microsecond", move |r| Ok(Value::Number(get_pt(r)?.microsecond() as f64)));
     install_getter(&mut proto, "nanosecond", move |r| Ok(Value::Number(get_pt(r)?.nanosecond() as f64)));
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pt(r)?.to_ixdtf_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let pt = get_pt(r)?;
+        let (ts, _, _, _) = parse_to_string_options(&argument(args, 0))?;
+        let s = pt.to_ixdtf_string(ts).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
@@ -831,12 +879,15 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainTime requires 'new'"))); }
-        let h = if args.is_empty() { 0 } else { i64_from_val(&args[0])? as u8 };
-        let m = if args.len() < 2 { 0 } else { i64_from_val(&args[1])? as u8 };
-        let s = if args.len() < 3 { 0 } else { i64_from_val(&args[2])? as u8 };
-        let ms = if args.len() < 4 { 0 } else { i64_from_val(&args[3])? as u16 };
-        let us = if args.len() < 5 { 0 } else { i64_from_val(&args[4])? as u16 };
-        let ns = if args.len() < 6 { 0 } else { i64_from_val(&args[5])? as u16 };
+        let arg = |i: usize| -> JsResult<i64> {
+            if i >= args.len() || matches!(args[i], Value::Undefined) { Ok(0) } else { i64_from_val(&args[i]) }
+        };
+        let h = arg(0)? as u8;
+        let m = arg(1)? as u8;
+        let s = arg(2)? as u8;
+        let ms = arg(3)? as u16;
+        let us = arg(4)? as u16;
+        let ns = arg(5)? as u16;
         let pt = PlainTime::new_with_overflow(h, m, s, ms, us, ns, Overflow::Reject).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
     }).with_builtin_signature("PlainTime", 0);
@@ -879,8 +930,10 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "millisecond", move |r| Ok(Value::Number(get_pdt(r)?.millisecond() as f64)));
     install_getter(&mut proto, "microsecond", move |r| Ok(Value::Number(get_pdt(r)?.microsecond() as f64)));
     install_getter(&mut proto, "nanosecond", move |r| Ok(Value::Number(get_pdt(r)?.nanosecond() as f64)));
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pdt(r)?.to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto).map_err(map_temporal_err)?;
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let (ts, cal, _, _) = parse_to_string_options(&argument(args, 0))?;
+        let s = pdt.to_ixdtf_string(ts, cal).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
@@ -1029,8 +1082,10 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "hour", move |r| Ok(Value::Number(get_zdt(r)?.hour() as f64)));
     install_getter(&mut proto, "minute", move |r| Ok(Value::Number(get_zdt(r)?.minute() as f64)));
     install_getter(&mut proto, "second", move |r| Ok(Value::Number(get_zdt(r)?.second() as f64)));
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_zdt(r)?.to_ixdtf_string_with_provider(DisplayOffset::Auto, DisplayTimeZone::Auto, DisplayCalendar::Auto, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let zdt = get_zdt(r)?;
+        let (ts, cal, offset, tz) = parse_to_string_options(&argument(args, 0))?;
+        let s = zdt.to_ixdtf_string_with_provider(offset, tz, cal, ts, &tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
@@ -1316,8 +1371,10 @@ fn make_duration_intrinsics() -> (ObjectHandle, Value) {
     install_getter(&mut proto, "nanoseconds", move |r| Ok(Value::Number(get_dur(r)?.nanoseconds() as f64)));
     install_getter(&mut proto, "sign", move |r| Ok(Value::Number(get_dur(r)?.sign() as i8 as f64)));
     install_getter(&mut proto, "blank", move |r| Ok(Value::Bool(get_dur(r)?.is_zero())));
-    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_dur(r)?.as_temporal_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+    proto.insert_hidden(js_text("toString"), Value::compiled_function(false, move |r, _, args| {
+        let dur = get_dur(r)?;
+        let (ts, _, _, _) = parse_to_string_options(&argument(args, 0))?;
+        let s = dur.as_temporal_string(ts).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("negated"), Value::compiled_function(false, move |r, _, _| {

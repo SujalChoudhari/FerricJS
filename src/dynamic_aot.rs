@@ -668,11 +668,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn binding(&self, locals: &mut Locals, name: Sym, mutable: bool) -> Result<()> {
-        if (!self.shared_bindings && (self.reserved(name) || self.functions.contains_key(&name)))
-            || locals.insert(name, mutable).is_some()
+        if !self.shared_bindings
+            && (self.reserved(name) || self.functions.contains_key(&name) || locals.contains_key(&name))
         {
             return Err("shadowed or reserved binding is outside the native subset".into());
         }
+        locals.insert(name, mutable);
         Ok(())
     }
 
