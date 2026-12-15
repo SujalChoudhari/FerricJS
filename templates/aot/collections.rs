@@ -654,19 +654,25 @@ fn make_set_intrinsics() -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor Set requires 'new'")));
         }
+        let nt_proto = super::get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+        let proto = if nt_proto.is_object() { nt_proto } else { set_prototype() };
         let set = Rc::new(RefCell::new(SetData {
             entries: Vec::new(),
-            properties: RefCell::new(ObjectStorage { prototype: Some(set_prototype()), ..ObjectStorage::default() }),
+            properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
         }));
         gc::register_set(&set);
         let set_val = Value::Set(set.clone());
         let init = argument(args, 0);
         if !matches!(init, Value::Undefined | Value::Null) {
+            let adder = super::get(&set_val, &Value::text_vec("add".encode_utf16().collect()))?;
+            if !adder.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Set.prototype.add is not callable")));
+            }
             let mut iter = get_iterator(&init)?;
             while let Some(v) = iter.step()? {
-                let mut s = set.borrow_mut();
-                if !s.entries.iter().any(|ev| same_value_zero(ev, &v)) {
-                    s.entries.push(v);
+                if let Err(e) = adder.clone().call_with_receiver(set_val.clone(), &[v]) {
+                    let _ = iter.close();
+                    return Err(e);
                 }
             }
         }
@@ -675,6 +681,14 @@ fn make_set_intrinsics() -> (ObjectHandle, Value) {
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.symbols.get_or_insert_with(Default::default).define_accessor(
+            SYM_SPECIES,
+            Accessor {
+                getter: Value::compiled_function(false, |r, _, _| Ok(r)).with_builtin_signature("get [Symbol.species]", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
         props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
             let items = argument(args, 0);
             let cb = argument(args, 1);
