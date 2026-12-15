@@ -4661,8 +4661,8 @@ impl<'a> Compiler<'a> {
                                 "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
-                        } else if target_name == Some("Math") {
-                            math_call(method, &args).ok_or_else(unsupported)?
+                        } else if target_name == Some("Math") && let Some(fast) = math_call(method, &args) {
+                            fast
                         } else if self.specialize
                             && method == "fill"
                             && let [val_arg] = call.args()

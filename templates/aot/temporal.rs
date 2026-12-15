@@ -10,8 +10,8 @@ use temporal_rs::{
     fields::{CalendarFields, DateTimeFields},
     options::{
         DifferenceSettings, Disambiguation, DisplayCalendar, DisplayOffset, DisplayTimeZone,
-        OffsetDisambiguation, Overflow, RoundingIncrement, RoundingMode, RoundingOptions,
-        ToStringRoundingOptions, Unit,
+        OffsetDisambiguation, Overflow, RelativeTo, RoundingIncrement, RoundingMode,
+        RoundingOptions, ToStringRoundingOptions, Unit,
     },
     partial::{PartialDate, PartialDateTime, PartialDuration, PartialTime},
     provider::{
@@ -202,6 +202,9 @@ fn parse_round_options(arg: &Value) -> JsResult<RoundingOptions> {
         return Err(JsError::Thrown(Value::error("TypeError", "round requires options")));
     };
     let mut ro = RoundingOptions::default();
+    if let Some(s) = opt_str_prop(&o, "largestUnit")? {
+        ro.largest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid largestUnit")))?);
+    }
     if let Some(n) = f64_opt_prop(&o, "roundingIncrement")? {
         if !n.is_finite() || n < 1.0 || n > 1e9 {
             return Err(JsError::Thrown(Value::error("RangeError", "Invalid roundingIncrement")));
@@ -215,6 +218,32 @@ fn parse_round_options(arg: &Value) -> JsResult<RoundingOptions> {
         ro.smallest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid smallestUnit")))?);
     }
     Ok(ro)
+}
+
+fn parse_relative_to(opts: &Option<Value>) -> JsResult<Option<RelativeTo>> {
+    let Some(o) = opts else { return Ok(None); };
+    let v = get(o, &Value::text_vec("relativeTo".encode_utf16().collect()))?;
+    if matches!(v, Value::Undefined) { return Ok(None); }
+    if let Value::Temporal(t) = &v {
+        match &t.kind {
+            TemporalKind::PlainDate(pd) => return Ok(Some(RelativeTo::PlainDate(pd.clone()))),
+            TemporalKind::ZonedDateTime(zdt) => return Ok(Some(RelativeTo::ZonedDateTime(zdt.clone()))),
+            TemporalKind::PlainDateTime(pdt) => return Ok(Some(RelativeTo::PlainDate(pdt.to_plain_date()))),
+            _ => return Err(JsError::Thrown(Value::error("TypeError", "Invalid relativeTo Temporal type"))),
+        }
+    }
+    if v.is_object() {
+        let tz_v = get(&v, &Value::text_vec("timeZone".encode_utf16().collect()))?;
+        if !matches!(tz_v, Value::Undefined) {
+            let tz = parse_tz(&tz_v)?;
+            let pdt = to_plain_dt(&v)?;
+            let zdt = pdt.to_zoned_date_time_with_provider(tz, Disambiguation::Compatible, &tz_provider()).map_err(map_temporal_err)?;
+            return Ok(Some(RelativeTo::ZonedDateTime(zdt)));
+        }
+        return Ok(Some(RelativeTo::PlainDate(to_plain_date(&v)?)));
+    }
+    let s = string_only_arg(&v)?;
+    Ok(Some(RelativeTo::try_from_str_with_provider(&s, &tz_provider()).map_err(map_temporal_err)?))
 }
 
 fn wrap_duration(d: Duration) -> Value {
@@ -1326,24 +1355,27 @@ fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         Ok(wrap_duration(Duration::from_partial_duration(p).map_err(map_temporal_err)?))
     }).with_builtin_signature("with", 1));
     proto.insert_hidden(js_text("round"), Value::compiled_function(false, move |r, _, args| {
-        let ro = parse_round_options(&argument(args, 0))?;
-        let next = get_dur(r)?.round_with_provider(ro, None, &tz_provider()).map_err(map_temporal_err)?;
+        let arg0 = argument(args, 0);
+        let ro = parse_round_options(&arg0)?;
+        let rel = if matches!(arg0, Value::Text(_)) { None } else { parse_relative_to(&opt_obj(&arg0)?)? };
+        let next = get_dur(r)?.round_with_provider(ro, rel, &tz_provider()).map_err(map_temporal_err)?;
         Ok(wrap_duration(next))
     }).with_builtin_signature("round", 1));
     proto.insert_hidden(js_text("total"), Value::compiled_function(false, move |r, _, args| {
         let arg0 = argument(args, 0);
-        let unit = if matches!(arg0, Value::Text(_)) {
-            string_only_arg(&arg0)?.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid unit")))?
+        let (unit, rel) = if matches!(arg0, Value::Text(_)) {
+            (string_only_arg(&arg0)?.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid unit")))?, None)
         } else {
             let Some(o) = opt_obj(&arg0)? else {
                 return Err(JsError::Thrown(Value::error("TypeError", "Duration.prototype.total requires options")));
             };
+            let rel = parse_relative_to(&Some(o.clone()))?;
             let Some(u) = opt_str_prop(&o, "unit")? else {
                 return Err(JsError::Thrown(Value::error("RangeError", "unit option is required")));
             };
-            u.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid unit")))?
+            (u.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid unit")))?, rel)
         };
-        let total = get_dur(r)?.total_with_provider(unit, None, &tz_provider()).map_err(map_temporal_err)?;
+        let total = get_dur(r)?.total_with_provider(unit, rel, &tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::Number(total.as_inner()))
     }).with_builtin_signature("total", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
