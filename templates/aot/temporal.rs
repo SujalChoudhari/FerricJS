@@ -7,10 +7,11 @@ use std::{
 use temporal_rs::{
     Calendar, Duration, Instant, PlainDate, PlainDateTime, PlainMonthDay, PlainTime,
     PlainYearMonth, TemporalError, TimeZone, ZonedDateTime,
-    fields::{CalendarFields, DateTimeFields},
+    fields::{CalendarFields, DateTimeFields, YearMonthCalendarFields},
     options::{
-        Disambiguation, DisplayCalendar, DisplayOffset, DisplayTimeZone,
-        OffsetDisambiguation, Overflow, ToStringRoundingOptions,
+        DifferenceSettings, Disambiguation, DisplayCalendar, DisplayOffset, DisplayTimeZone,
+        OffsetDisambiguation, Overflow, RoundingIncrement, RoundingMode, RoundingOptions,
+        ToStringRoundingOptions, Unit,
     },
     partial::{PartialDate, PartialDateTime, PartialDuration, PartialTime},
     provider::{
@@ -141,6 +142,85 @@ fn str_arg(v: &Value) -> JsResult<String> {
     Ok(String::from_utf16_lossy(&u16s))
 }
 
+fn string_only_arg(v: &Value) -> JsResult<String> {
+    let Value::Text(u16s) = v else {
+        return Err(JsError::Thrown(Value::error("TypeError", "Expected a string or Temporal object")));
+    };
+    Ok(String::from_utf16_lossy(u16s))
+}
+
+fn opt_obj(v: &Value) -> JsResult<Option<Value>> {
+    if matches!(v, Value::Undefined) {
+        Ok(None)
+    } else if v.is_object() {
+        Ok(Some(v.clone()))
+    } else {
+        Err(JsError::Thrown(Value::error("TypeError", "Options must be an object")))
+    }
+}
+
+fn opt_str_prop(obj: &Value, key: &str) -> JsResult<Option<String>> {
+    let v = get(obj, &Value::text_vec(key.encode_utf16().collect()))?;
+    if matches!(v, Value::Undefined) { Ok(None) } else { Ok(Some(str_arg(&v)?)) }
+}
+
+fn parse_overflow(opts: &Option<Value>) -> JsResult<Option<Overflow>> {
+    let Some(o) = opts else { return Ok(None); };
+    let Some(s) = opt_str_prop(o, "overflow")? else { return Ok(None); };
+    s.parse::<Overflow>().map(Some).map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid overflow option")))
+}
+
+fn parse_diff_settings(opts: &Option<Value>) -> JsResult<DifferenceSettings> {
+    let Some(o) = opts else { return Ok(DifferenceSettings::default()); };
+    let mut ds = DifferenceSettings::default();
+    if let Some(s) = opt_str_prop(o, "largestUnit")? {
+        ds.largest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid largestUnit")))?);
+    }
+    if let Some(n) = f64_opt_prop(o, "roundingIncrement")? {
+        if !n.is_finite() || n < 1.0 || n > 1e9 {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid roundingIncrement")));
+        }
+        ds.increment = Some(RoundingIncrement::try_new(n.trunc() as u32).map_err(map_temporal_err)?);
+    }
+    if let Some(s) = opt_str_prop(o, "roundingMode")? {
+        ds.rounding_mode = Some(s.parse::<RoundingMode>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid roundingMode")))?);
+    }
+    if let Some(s) = opt_str_prop(o, "smallestUnit")? {
+        ds.smallest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid smallestUnit")))?);
+    }
+    Ok(ds)
+}
+
+fn parse_round_options(arg: &Value) -> JsResult<RoundingOptions> {
+    if matches!(arg, Value::Text(_)) {
+        let s = string_only_arg(arg)?;
+        let mut ro = RoundingOptions::default();
+        ro.smallest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid smallestUnit")))?);
+        return Ok(ro);
+    }
+    let Some(o) = opt_obj(arg)? else {
+        return Err(JsError::Thrown(Value::error("TypeError", "round requires options")));
+    };
+    let mut ro = RoundingOptions::default();
+    if let Some(n) = f64_opt_prop(&o, "roundingIncrement")? {
+        if !n.is_finite() || n < 1.0 || n > 1e9 {
+            return Err(JsError::Thrown(Value::error("RangeError", "Invalid roundingIncrement")));
+        }
+        ro.increment = Some(RoundingIncrement::try_new(n.trunc() as u32).map_err(map_temporal_err)?);
+    }
+    if let Some(s) = opt_str_prop(&o, "roundingMode")? {
+        ro.rounding_mode = Some(s.parse::<RoundingMode>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid roundingMode")))?);
+    }
+    if let Some(s) = opt_str_prop(&o, "smallestUnit")? {
+        ro.smallest_unit = Some(s.parse::<Unit>().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid smallestUnit")))?);
+    }
+    Ok(ro)
+}
+
+fn wrap_duration(d: Duration) -> Value {
+    wrap_temporal(TemporalKind::Duration(d), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone())))
+}
+
 fn i128_from_val(v: &Value) -> JsResult<i128> {
     match v {
         Value::BigInt(b) => b.to_string().parse::<i128>().map_err(|_| JsError::Thrown(Value::error("RangeError", "BigInt out of i128 range"))),
@@ -164,23 +244,43 @@ fn f64_opt_prop(obj: &Value, key: &str) -> JsResult<Option<f64>> {
 }
 
 fn i64_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i64>> {
-    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i64))
+    match f64_opt_prop(obj, key)? {
+        None => Ok(None),
+        Some(n) if !n.is_finite() => Err(JsError::Thrown(Value::error("RangeError", "Temporal field must be finite"))),
+        Some(n) => Ok(Some(n.trunc() as i64)),
+    }
 }
 
 fn i128_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i128>> {
-    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i128))
+    match f64_opt_prop(obj, key)? {
+        None => Ok(None),
+        Some(n) if !n.is_finite() => Err(JsError::Thrown(Value::error("RangeError", "Temporal field must be finite"))),
+        Some(n) => Ok(Some(n.trunc() as i128)),
+    }
 }
 
 fn i32_opt_prop(obj: &Value, key: &str) -> JsResult<Option<i32>> {
-    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as i32))
+    match f64_opt_prop(obj, key)? {
+        None => Ok(None),
+        Some(n) if !n.is_finite() => Err(JsError::Thrown(Value::error("RangeError", "Temporal field must be finite"))),
+        Some(n) => Ok(Some(n.trunc() as i32)),
+    }
 }
 
 fn u8_opt_prop(obj: &Value, key: &str) -> JsResult<Option<u8>> {
-    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as u8))
+    match f64_opt_prop(obj, key)? {
+        None => Ok(None),
+        Some(n) if !n.is_finite() => Err(JsError::Thrown(Value::error("RangeError", "Temporal field must be finite"))),
+        Some(n) => Ok(Some(n.trunc() as u8)),
+    }
 }
 
 fn u16_opt_prop(obj: &Value, key: &str) -> JsResult<Option<u16>> {
-    Ok(f64_opt_prop(obj, key)?.map(|n| n.trunc() as u16))
+    match f64_opt_prop(obj, key)? {
+        None => Ok(None),
+        Some(n) if !n.is_finite() => Err(JsError::Thrown(Value::error("RangeError", "Temporal field must be finite"))),
+        Some(n) => Ok(Some(n.trunc() as u16)),
+    }
 }
 
 fn parse_calendar(v: &Value) -> JsResult<Calendar> {
@@ -293,6 +393,32 @@ fn make_instant_intrinsics() -> (ObjectHandle, Value) {
         let next = a.subtract(&d).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::Instant(next), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
     }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("until"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let b = to_instant(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        let dur = a.until(&b, ds).map_err(map_temporal_err)?;
+        Ok(wrap_duration(dur))
+    }).with_builtin_signature("until", 1));
+    proto.insert_hidden(js_text("since"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let b = to_instant(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        let dur = a.since(&b, ds).map_err(map_temporal_err)?;
+        Ok(wrap_duration(dur))
+    }).with_builtin_signature("since", 1));
+    proto.insert_hidden(js_text("round"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let ro = parse_round_options(&argument(args, 0))?;
+        let next = a.round(ro).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Instant(next), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("round", 1));
+    proto.insert_hidden(js_text("toZonedDateTimeISO"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_inst(r)?;
+        let tz = parse_tz(&argument(args, 0))?;
+        let zdt = a.to_zoned_date_time_iso_with_provider(tz, &tz_provider()).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toZonedDateTimeISO", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.Instant cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
@@ -365,32 +491,47 @@ fn to_duration(v: &Value) -> JsResult<Duration> {
         };
         return Duration::from_partial_duration(p).map_err(map_temporal_err);
     }
-    let s = str_arg(v)?;
+    let s = string_only_arg(v)?;
     Duration::from_utf8(s.as_bytes()).map_err(map_temporal_err)
 }
 
-fn to_plain_date(v: &Value) -> JsResult<PlainDate> {
+fn parse_calendar_fields(v: &Value) -> JsResult<CalendarFields> {
+    let day = u8_opt_prop(v, "day")?;
+    let month = u8_opt_prop(v, "month")?;
+    let month_code = opt_str_prop(v, "monthCode")?
+        .map(|s| s.parse().map_err(|_| JsError::Thrown(Value::error("RangeError", "Invalid monthCode"))))
+        .transpose()?;
+    let year = i32_opt_prop(v, "year")?;
+    Ok(CalendarFields { year, month, month_code, day, era: None, era_year: None })
+}
+
+fn to_plain_date_opts(v: &Value, overflow: Option<Overflow>) -> JsResult<PlainDate> {
     if let Value::Temporal(t) = v && let TemporalKind::PlainDate(d) = &t.kind { return Ok(d.clone()); }
+    if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.to_plain_date()); }
+    if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(zdt) = &t.kind { return Ok(zdt.to_plain_date()); }
     if v.is_object() {
-        let p = PartialDate {
-            calendar_fields: CalendarFields {
-                year: i32_opt_prop(v, "year")?,
-                month: u8_opt_prop(v, "month")?,
-                month_code: None,
-                day: u8_opt_prop(v, "day")?,
-                era: None,
-                era_year: None,
-            },
-            calendar: Calendar::ISO,
+        let cal = match opt_str_prop(v, "calendar")? {
+            Some(c) => Calendar::try_from_utf8(c.as_bytes()).map_err(map_temporal_err)?,
+            None => Calendar::ISO,
         };
-        return PlainDate::from_partial(p, None).map_err(map_temporal_err);
+        let p = PartialDate {
+            calendar_fields: parse_calendar_fields(v)?,
+            calendar: cal,
+        };
+        return PlainDate::from_partial(p, overflow).map_err(map_temporal_err);
     }
-    let s = str_arg(v)?;
+    let s = string_only_arg(v)?;
     PlainDate::from_utf8(s.as_bytes()).map_err(map_temporal_err)
 }
 
-fn to_plain_time(v: &Value) -> JsResult<PlainTime> {
+fn to_plain_date(v: &Value) -> JsResult<PlainDate> {
+    to_plain_date_opts(v, None)
+}
+
+fn to_plain_time_opts(v: &Value, overflow: Option<Overflow>) -> JsResult<PlainTime> {
     if let Value::Temporal(t) = v && let TemporalKind::PlainTime(pt) = &t.kind { return Ok(*pt); }
+    if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.to_plain_time()); }
+    if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(zdt) = &t.kind { return Ok(zdt.to_plain_time()); }
     if v.is_object() {
         let p = PartialTime {
             hour: u8_opt_prop(v, "hour")?,
@@ -400,25 +541,27 @@ fn to_plain_time(v: &Value) -> JsResult<PlainTime> {
             microsecond: u16_opt_prop(v, "microsecond")?,
             nanosecond: u16_opt_prop(v, "nanosecond")?,
         };
-        return PlainTime::from_partial(p, None).map_err(map_temporal_err);
+        return PlainTime::from_partial(p, overflow).map_err(map_temporal_err);
     }
-    let s = str_arg(v)?;
+    let s = string_only_arg(v)?;
     PlainTime::from_utf8(s.as_bytes()).map_err(map_temporal_err)
 }
 
-fn to_plain_dt(v: &Value) -> JsResult<PlainDateTime> {
+fn to_plain_time(v: &Value) -> JsResult<PlainTime> {
+    to_plain_time_opts(v, None)
+}
+
+fn to_plain_dt_opts(v: &Value, overflow: Option<Overflow>) -> JsResult<PlainDateTime> {
     if let Value::Temporal(t) = v && let TemporalKind::PlainDateTime(pdt) = &t.kind { return Ok(pdt.clone()); }
+    if let Value::Temporal(t) = v && let TemporalKind::ZonedDateTime(zdt) = &t.kind { return Ok(zdt.to_plain_date_time()); }
     if v.is_object() {
+        let cal = match opt_str_prop(v, "calendar")? {
+            Some(c) => Calendar::try_from_utf8(c.as_bytes()).map_err(map_temporal_err)?,
+            None => Calendar::ISO,
+        };
         let p = PartialDateTime {
             fields: DateTimeFields {
-                calendar_fields: CalendarFields {
-                    year: i32_opt_prop(v, "year")?,
-                    month: u8_opt_prop(v, "month")?,
-                    month_code: None,
-                    day: u8_opt_prop(v, "day")?,
-                    era: None,
-                    era_year: None,
-                },
+                calendar_fields: parse_calendar_fields(v)?,
                 time: PartialTime {
                     hour: u8_opt_prop(v, "hour")?,
                     minute: u8_opt_prop(v, "minute")?,
@@ -428,12 +571,16 @@ fn to_plain_dt(v: &Value) -> JsResult<PlainDateTime> {
                     nanosecond: u16_opt_prop(v, "nanosecond")?,
                 },
             },
-            calendar: Calendar::ISO,
+            calendar: cal,
         };
-        return PlainDateTime::from_partial(p, None).map_err(map_temporal_err);
+        return PlainDateTime::from_partial(p, overflow).map_err(map_temporal_err);
     }
-    let s = str_arg(v)?;
+    let s = string_only_arg(v)?;
     PlainDateTime::from_utf8(s.as_bytes()).map_err(map_temporal_err)
+}
+
+fn to_plain_dt(v: &Value) -> JsResult<PlainDateTime> {
+    to_plain_dt_opts(v, None)
 }
 
 fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
@@ -469,16 +616,82 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pd(r)? == to_plain_date(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("with"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
+        let item = argument(args, 0);
+        if !item.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "PlainDate.prototype.with requires an object")));
+        }
+        let fields = parse_calendar_fields(&item)?;
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pd.with(fields, overflow).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("with", 1));
+    proto.insert_hidden(js_text("withCalendar"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
+        let cal_arg = argument(args, 0);
+        let s = string_only_arg(&cal_arg)?;
+        let cal = Calendar::try_from_utf8(s.as_bytes()).map_err(map_temporal_err)?;
+        let next = pd.with_calendar(cal);
+        Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("withCalendar", 1));
     proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
         let d = to_duration(&argument(args, 0))?;
-        let next = get_pd(r)?.add(&d, None).map_err(map_temporal_err)?;
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pd.add(&d, overflow).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
     }).with_builtin_signature("add", 1));
     proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
         let d = to_duration(&argument(args, 0))?;
-        let next = get_pd(r)?.subtract(&d, None).map_err(map_temporal_err)?;
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pd.subtract(&d, overflow).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainDate(next), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
     }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("until"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pd(r)?;
+        let b = to_plain_date(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        let dur = a.until(&b, ds).map_err(map_temporal_err)?;
+        Ok(wrap_duration(dur))
+    }).with_builtin_signature("until", 1));
+    proto.insert_hidden(js_text("since"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pd(r)?;
+        let b = to_plain_date(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        let dur = a.since(&b, ds).map_err(map_temporal_err)?;
+        Ok(wrap_duration(dur))
+    }).with_builtin_signature("since", 1));
+    proto.insert_hidden(js_text("toPlainDateTime"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
+        let t = if args.is_empty() || matches!(args[0], Value::Undefined) { None } else { Some(to_plain_time(&args[0])?) };
+        let pdt = pd.to_plain_date_time(t).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toPlainDateTime", 0));
+    proto.insert_hidden(js_text("toPlainYearMonth"), Value::compiled_function(false, move |r, _, _| {
+        let ym = get_pd(r)?.to_plain_year_month().map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toPlainYearMonth", 0));
+    proto.insert_hidden(js_text("toPlainMonthDay"), Value::compiled_function(false, move |r, _, _| {
+        let md = get_pd(r)?.to_plain_month_day().map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toPlainMonthDay", 0));
+    proto.insert_hidden(js_text("toZonedDateTime"), Value::compiled_function(false, move |r, _, args| {
+        let pd = get_pd(r)?;
+        let arg0 = argument(args, 0);
+        let (tz, pt) = if arg0.is_object() && !matches!(arg0, Value::Temporal(_)) {
+            let tz_v = get(&arg0, &Value::text_vec("timeZone".encode_utf16().collect()))?;
+            let tz = parse_tz(&tz_v)?;
+            let pt_v = get(&arg0, &Value::text_vec("plainTime".encode_utf16().collect()))?;
+            let pt = if matches!(pt_v, Value::Undefined) { None } else { Some(to_plain_time(&pt_v)?) };
+            (tz, pt)
+        } else {
+            (parse_tz(&arg0)?, None)
+        };
+        let zdt = pd.to_zoned_date_time_with_provider(tz, pt, &tz_provider()).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toZonedDateTime", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDate cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
@@ -497,7 +710,8 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let pd = to_plain_date(&argument(args, 0))?;
+            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+            let pd = to_plain_date_opts(&argument(args, 0), overflow)?;
             Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
         props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
@@ -538,6 +752,49 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pt(r)? == to_plain_time(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("with"), Value::compiled_function(false, move |r, _, args| {
+        let pt = get_pt(r)?;
+        let item = argument(args, 0);
+        if !item.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "PlainTime.prototype.with requires an object")));
+        }
+        let p = PartialTime {
+            hour: u8_opt_prop(&item, "hour")?,
+            minute: u8_opt_prop(&item, "minute")?,
+            second: u8_opt_prop(&item, "second")?,
+            millisecond: u16_opt_prop(&item, "millisecond")?,
+            microsecond: u16_opt_prop(&item, "microsecond")?,
+            nanosecond: u16_opt_prop(&item, "nanosecond")?,
+        };
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pt.with(p, overflow).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainTime(next), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("with", 1));
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let next = get_pt(r)?.add(&to_duration(&argument(args, 0))?).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainTime(next), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let next = get_pt(r)?.subtract(&to_duration(&argument(args, 0))?).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainTime(next), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("until"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pt(r)?;
+        let b = to_plain_time(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        Ok(wrap_duration(a.until(&b, ds).map_err(map_temporal_err)?))
+    }).with_builtin_signature("until", 1));
+    proto.insert_hidden(js_text("since"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pt(r)?;
+        let b = to_plain_time(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        Ok(wrap_duration(a.since(&b, ds).map_err(map_temporal_err)?))
+    }).with_builtin_signature("since", 1));
+    proto.insert_hidden(js_text("round"), Value::compiled_function(false, move |r, _, args| {
+        let ro = parse_round_options(&argument(args, 0))?;
+        let next = get_pt(r)?.round(ro).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainTime(next), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("round", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainTime cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
@@ -558,7 +815,8 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let pt = to_plain_time(&argument(args, 0))?;
+            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+            let pt = to_plain_time_opts(&argument(args, 0), overflow)?;
             Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
         props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
@@ -599,6 +857,84 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pdt(r)? == to_plain_dt(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
+    proto.insert_hidden(js_text("with"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let item = argument(args, 0);
+        if !item.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "PlainDateTime.prototype.with requires an object")));
+        }
+        let fields = DateTimeFields {
+            calendar_fields: parse_calendar_fields(&item)?,
+            time: PartialTime {
+                hour: u8_opt_prop(&item, "hour")?,
+                minute: u8_opt_prop(&item, "minute")?,
+                second: u8_opt_prop(&item, "second")?,
+                millisecond: u16_opt_prop(&item, "millisecond")?,
+                microsecond: u16_opt_prop(&item, "microsecond")?,
+                nanosecond: u16_opt_prop(&item, "nanosecond")?,
+            },
+        };
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pdt.with(fields, overflow).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("with", 1));
+    proto.insert_hidden(js_text("withPlainTime"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let t = if args.is_empty() || matches!(args[0], Value::Undefined) { None } else { Some(to_plain_time(&args[0])?) };
+        let next = pdt.with_time(t).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("withPlainTime", 0));
+    proto.insert_hidden(js_text("withCalendar"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let s = string_only_arg(&argument(args, 0))?;
+        let cal = Calendar::try_from_utf8(s.as_bytes()).map_err(map_temporal_err)?;
+        let next = pdt.with_calendar(cal);
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("withCalendar", 1));
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let d = to_duration(&argument(args, 0))?;
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pdt.add(&d, overflow).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let pdt = get_pdt(r)?;
+        let d = to_duration(&argument(args, 0))?;
+        let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+        let next = pdt.subtract(&d, overflow).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("until"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pdt(r)?;
+        let b = to_plain_dt(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        Ok(wrap_duration(a.until(&b, ds).map_err(map_temporal_err)?))
+    }).with_builtin_signature("until", 1));
+    proto.insert_hidden(js_text("since"), Value::compiled_function(false, move |r, _, args| {
+        let a = get_pdt(r)?;
+        let b = to_plain_dt(&argument(args, 0))?;
+        let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
+        Ok(wrap_duration(a.since(&b, ds).map_err(map_temporal_err)?))
+    }).with_builtin_signature("since", 1));
+    proto.insert_hidden(js_text("round"), Value::compiled_function(false, move |r, _, args| {
+        let ro = parse_round_options(&argument(args, 0))?;
+        let next = get_pdt(r)?.round(ro).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(next), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("round", 1));
+    proto.insert_hidden(js_text("toPlainDate"), Value::compiled_function(false, move |r, _, _| {
+        let pd = get_pdt(r)?.to_plain_date();
+        Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toPlainDate", 0));
+    proto.insert_hidden(js_text("toPlainTime"), Value::compiled_function(false, move |r, _, _| {
+        let pt = get_pdt(r)?.to_plain_time();
+        Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toPlainTime", 0));
+    proto.insert_hidden(js_text("toZonedDateTime"), Value::compiled_function(false, move |r, _, args| {
+        let tz = parse_tz(&argument(args, 0))?;
+        let zdt = get_pdt(r)?.to_zoned_date_time_with_provider(tz, Disambiguation::Compatible, &tz_provider()).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+    }).with_builtin_signature("toZonedDateTime", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.PlainDateTime cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
@@ -623,7 +959,8 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let pdt = to_plain_dt(&argument(args, 0))?;
+            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
+            let pdt = to_plain_dt_opts(&argument(args, 0), overflow)?;
             Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
         props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
@@ -806,6 +1143,40 @@ fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         let s = get_dur(r)?.as_temporal_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("negated"), Value::compiled_function(false, move |r, _, _| {
+        Ok(wrap_duration(get_dur(r)?.negated()))
+    }).with_builtin_signature("negated", 0));
+    proto.insert_hidden(js_text("abs"), Value::compiled_function(false, move |r, _, _| {
+        Ok(wrap_duration(get_dur(r)?.abs()))
+    }).with_builtin_signature("abs", 0));
+    proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
+        let next = get_dur(r)?.add(&to_duration(&argument(args, 0))?).map_err(map_temporal_err)?;
+        Ok(wrap_duration(next))
+    }).with_builtin_signature("add", 1));
+    proto.insert_hidden(js_text("subtract"), Value::compiled_function(false, move |r, _, args| {
+        let next = get_dur(r)?.subtract(&to_duration(&argument(args, 0))?).map_err(map_temporal_err)?;
+        Ok(wrap_duration(next))
+    }).with_builtin_signature("subtract", 1));
+    proto.insert_hidden(js_text("with"), Value::compiled_function(false, move |r, _, args| {
+        let cur = get_dur(r)?;
+        let item = argument(args, 0);
+        if !item.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Duration.prototype.with requires an object")));
+        }
+        let p = PartialDuration {
+            years: i64_opt_prop(&item, "years")?.or(Some(cur.years())),
+            months: i64_opt_prop(&item, "months")?.or(Some(cur.months())),
+            weeks: i64_opt_prop(&item, "weeks")?.or(Some(cur.weeks())),
+            days: i64_opt_prop(&item, "days")?.or(Some(cur.days())),
+            hours: i64_opt_prop(&item, "hours")?.or(Some(cur.hours())),
+            minutes: i64_opt_prop(&item, "minutes")?.or(Some(cur.minutes())),
+            seconds: i64_opt_prop(&item, "seconds")?.or(Some(cur.seconds())),
+            milliseconds: i64_opt_prop(&item, "milliseconds")?.or(Some(cur.milliseconds())),
+            microseconds: i128_opt_prop(&item, "microseconds")?.or(Some(cur.microseconds())),
+            nanoseconds: i128_opt_prop(&item, "nanoseconds")?.or(Some(cur.nanoseconds())),
+        };
+        Ok(wrap_duration(Duration::from_partial_duration(p).map_err(map_temporal_err)?))
+    }).with_builtin_signature("with", 1));
     proto.insert_hidden(js_text("valueOf"), Value::compiled_function(false, |_, _, _| {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
