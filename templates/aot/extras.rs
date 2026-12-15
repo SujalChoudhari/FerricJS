@@ -1,4 +1,4 @@
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{cell::{Cell, RefCell}, cmp::Ordering, rc::Rc};
 
 use super::{
     JsError, JsResult, JsText, ObjectHandle, ObjectStorage, PropertyAttributes,
@@ -8,6 +8,60 @@ use super::{
 
 fn js_text(s: &str) -> JsText {
     JsText::Owned(Rc::new(s.encode_utf16().collect()))
+}
+
+pub(super) fn array_sort_comparator(value: Value) -> JsResult<Value> {
+    if matches!(value, Value::Undefined) || value.is_callable() {
+        Ok(value)
+    } else {
+        Err(JsError::Thrown(Value::error("TypeError", "sort comparator must be callable")))
+    }
+}
+
+fn compare_array_items(a: &Value, b: &Value, comparator: &Value) -> JsResult<Ordering> {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) => Ok(Ordering::Equal),
+        (Value::Undefined, _) => Ok(Ordering::Greater),
+        (_, Value::Undefined) => Ok(Ordering::Less),
+        _ if matches!(comparator, Value::Undefined) => {
+            let Value::Text(a) = super::to_string(a.clone())? else { unreachable!() };
+            let Value::Text(b) = super::to_string(b.clone())? else { unreachable!() };
+            Ok((*a).cmp(&*b))
+        }
+        _ => {
+            let result = to_number(&comparator.clone().call(&[a.clone(), b.clone()])?)?;
+            Ok(result.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
+        }
+    }
+}
+
+pub(super) fn sort_array_items(items: &mut [Value], comparator: &Value) -> JsResult<()> {
+    // Merge stably and propagate exceptions immediately. JS comparators can
+    // also be inconsistent, so the merge must work without a total order.
+    fn merge_sort(items: &mut [Value], scratch: &mut [Value], comparator: &Value) -> JsResult<()> {
+        if items.len() < 2 {
+            return Ok(());
+        }
+        let mid = items.len() / 2;
+        let (left, right) = items.split_at_mut(mid);
+        merge_sort(left, &mut scratch[..mid], comparator)?;
+        merge_sort(right, &mut scratch[mid..], comparator)?;
+        let mut left = left.iter().peekable();
+        let mut right = right.iter().peekable();
+        for slot in scratch.iter_mut() {
+            let take_right = match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) => compare_array_items(a, b, comparator)? == Ordering::Greater,
+                (None, _) => true,
+                (_, None) => false,
+            };
+            *slot = if take_right { right.next() } else { left.next() }.unwrap().clone();
+        }
+        items.clone_from_slice(scratch);
+        Ok(())
+    }
+
+    let mut scratch = vec![Value::Undefined; items.len()];
+    merge_sort(items, &mut scratch, comparator)
 }
 
 fn make_iterator_helper(

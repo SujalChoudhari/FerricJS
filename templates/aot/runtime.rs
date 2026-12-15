@@ -2422,9 +2422,21 @@ pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsRes
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
-    let Some(property) = lookup_property_key(target, key.as_ref())? else {
-        return Ok(Value::Undefined);
-    };
+    let mut property = own_property_key(target, key.as_ref())?;
+    if property.is_none() {
+        let mut parent = lookup_prototype(target)?;
+        while !matches!(parent, Value::Null) {
+            if matches!(parent, Value::Proxy(_)) {
+                return get_with_receiver(&parent, &key.into_value(), receiver);
+            }
+            property = own_property_key(&parent, key.as_ref())?;
+            if property.is_some() {
+                break;
+            }
+            parent = lookup_prototype(&parent)?;
+        }
+    }
+    let Some(property) = property else { return Ok(Value::Undefined); };
     match property.accessor {
         Some(accessor) if matches!(accessor.getter, Value::Undefined) => Ok(Value::Undefined),
         Some(accessor) => accessor.getter.call_with_receiver(receiver.clone(), &[]),
@@ -2991,6 +3003,9 @@ fn next_array_iteration_index(target: &Value, start: u64, end: u64) -> JsResult<
     }
     let mut parent = array_prototype();
     while !matches!(parent, Value::Null) {
+        if !matches!(parent, Value::Object(_) | Value::Function(_) | Value::Error(_)) {
+            return Ok(Some(start));
+        }
         if let Some(storage) = ordinary_storage(&parent) {
             let storage = storage.borrow();
             if let Some(Value::Text(text)) = &storage.boxed_primitive
@@ -3819,9 +3834,9 @@ impl PropertyUpdate {
             let mut storage = storage.borrow_mut();
             for (name, value) in [
                 ("value", self.value.clone()),
+                ("writable", self.writable.map(Value::Bool)),
                 ("get", self.getter.clone()),
                 ("set", self.setter.clone()),
-                ("writable", self.writable.map(Value::Bool)),
                 ("enumerable", self.enumerable.map(Value::Bool)),
                 ("configurable", self.configurable.map(Value::Bool)),
             ] {
@@ -4078,27 +4093,32 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
             }
         }
         (other, key) => {
-            if let Some(cell) = ordinary_storage(other) {
-                let mut storage = cell.borrow_mut();
-                match key {
-                    OwnedPropKey::Symbol(id) => {
-                        let symbols = storage.symbols.get_or_insert_with(Default::default);
-                        if let Some(accessor) = next.accessor {
-                            symbols.define_accessor(id, accessor, attributes);
-                        } else {
-                            symbols.define_data(id, next.value, attributes);
-                        }
-                    }
-                    OwnedPropKey::Text(key) => {
-                        if let Some(accessor) = next.accessor {
-                            storage.define_accessor(key, accessor, attributes);
-                        } else {
-                            storage.define_data(key, next.value, attributes);
-                        }
+            let define = |storage: &mut ObjectStorage| match key {
+                OwnedPropKey::Symbol(id) => {
+                    let symbols = storage.symbols.get_or_insert_with(Default::default);
+                    if let Some(accessor) = next.accessor {
+                        symbols.define_accessor(id, accessor, attributes);
+                    } else {
+                        symbols.define_data(id, next.value, attributes);
                     }
                 }
-            } else {
-                return Err("defining properties on this object is outside the native subset".into());
+                OwnedPropKey::Text(key) => {
+                    if let Some(accessor) = next.accessor {
+                        storage.define_accessor(key, accessor, attributes);
+                    } else {
+                        storage.define_data(key, next.value, attributes);
+                    }
+                }
+            };
+            match other {
+                Value::Map(map) => define(&mut map.borrow().properties.borrow_mut()),
+                Value::Set(set) => define(&mut set.borrow().properties.borrow_mut()),
+                Value::WeakMap(map) => define(&mut map.borrow().properties.borrow_mut()),
+                Value::WeakSet(set) => define(&mut set.borrow().properties.borrow_mut()),
+                other => {
+                    let Some(storage) = ordinary_storage(other) else { return Ok(false); };
+                    define(&mut storage.borrow_mut());
+                }
             }
         }
     }
@@ -4368,7 +4388,21 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
     if matches!(target, Value::Namespace(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
     }
-    if let Some(property) = lookup_property_key(target, key.as_ref())? {
+    let mut property = own_property_key(target, key.as_ref())?;
+    if property.is_none() {
+        let mut parent = lookup_prototype(target)?;
+        while !matches!(parent, Value::Null) {
+            if matches!(parent, Value::Proxy(_)) {
+                return set_property_key_with_receiver(&parent, key, value, receiver, strict);
+            }
+            property = own_property_key(&parent, key.as_ref())?;
+            if property.is_some() {
+                break;
+            }
+            parent = lookup_prototype(&parent)?;
+        }
+    }
+    if let Some(property) = property {
         if let Some(accessor) = property.accessor {
             if matches!(accessor.setter, Value::Undefined) {
                 return reject_property_write(value, strict);
@@ -4479,7 +4513,18 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
         (Value::DataView(dv), OwnedPropKey::Symbol(id)) => {
             dv.properties.borrow_mut().symbols.get_or_insert_with(Default::default).insert(id, value.clone());
         }
-        _ => return reject_property_write(value, strict),
+        (target, key) => {
+            let is_new = !owns_prop_key(target, key.as_ref())?;
+            if !try_apply_property_update(target, key, PropertyUpdate {
+                value: Some(value.clone()),
+                writable: is_new.then_some(true),
+                enumerable: is_new.then_some(true),
+                configurable: is_new.then_some(true),
+                ..Default::default()
+            })? {
+                return reject_property_write(value, strict);
+            }
+        }
     }
     Ok(value)
 }
@@ -5017,6 +5062,7 @@ pub fn object_keys(target: Value) -> JsResult<Value> {
 }
 
 fn own_property_keys(target: Value, include_hidden: bool) -> JsResult<Value> {
+    let target = object_receiver(target)?;
     collect_own_property_keys(&target, include_hidden).map(Value::array)
 }
 
@@ -5238,7 +5284,7 @@ pub fn to_primitive(value: Value, hint: Option<&str>) -> JsResult<Value> {
     }
     let exotic = get(&value, &Value::Symbol(SYM_TO_PRIMITIVE))?;
     if !matches!(exotic, Value::Undefined | Value::Null) {
-        if !matches!(exotic, Value::Function(_)) {
+        if !exotic.is_callable() {
             return Err(JsError::Thrown(Value::error("TypeError", "Symbol.toPrimitive is not callable")));
         }
         let hint_str = hint.unwrap_or("default");
@@ -7447,18 +7493,42 @@ fn rel_index(raw: &Value, len: usize) -> JsResult<usize> {
     }
 }
 
-fn flatten_into_array(target: &mut Vec<Value>, source: &Value, depth: f64) -> JsResult<()> {
-    let len = array_like_len(source)?;
-    for i in 0..len {
-        let key = Value::Number(i as f64);
-        if has_property(key.clone(), source.clone())?.truthy() {
-            let elem = get(source, &key)?;
-            if depth > 0.0 && matches!(elem, Value::Array(_)) {
-                flatten_into_array(target, &elem, depth - 1.0)?;
-            } else {
-                target.push(elem);
-            }
+fn flatten_into_array(
+    target: &Value,
+    target_index: &mut usize,
+    source: &Value,
+    length: usize,
+    depth: f64,
+    mapper: Option<(&Value, &Value)>,
+) -> JsResult<()> {
+    let mut cursor = 0;
+    while let Some(index) = next_array_iteration_index(source, cursor, length as u64)? {
+        cursor = index + 1;
+        let key = Value::Number(index as f64);
+        if !has_property(key.clone(), source.clone())?.truthy() {
+            continue;
         }
+        let mut element = get(source, &key)?;
+        if let Some((callback, this_arg)) = mapper {
+            element = callback.clone().call_with_receiver(this_arg.clone(), &[element, key, source.clone()])?;
+        }
+        if depth > 0.0 && is_array(&element)? {
+            let length = length_of_array_like(&element)?;
+            flatten_into_array(target, target_index, &element, length, depth - 1.0, None)?;
+        } else {
+            if *target_index as u64 >= 9_007_199_254_740_991 {
+                return Err(JsError::Thrown(Value::error("TypeError", "flattened array is too long")));
+            }
+            define_data_property_or_throw(target, *target_index, element)?;
+            *target_index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn check_array_result_length(length: usize) -> JsResult<()> {
+    if length > u32::MAX as usize {
+        return Err(JsError::Thrown(Value::error("RangeError", "invalid array length")));
     }
     Ok(())
 }
@@ -7469,7 +7539,7 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("at"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let n = to_number(&argument(args, 0))?.trunc();
         let k = if n.is_nan() { 0.0 } else if n < 0.0 { len as f64 + n } else { n };
         if k < 0.0 || k >= len as f64 {
@@ -7691,7 +7761,7 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("findLast"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let cb = argument(args, 0);
         if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "findLast predicate must be callable"))); }
         let this_arg = argument(args, 1);
@@ -7707,7 +7777,7 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("findLastIndex"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let cb = argument(args, 0);
         if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "findLastIndex predicate must be callable"))); }
         let this_arg = argument(args, 1);
@@ -7723,36 +7793,27 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("flat"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
+        let len = length_of_array_like(&o)?;
         let depth = match args.first() {
             None | Some(Value::Undefined) => 1.0,
             Some(v) => to_number(v)?.trunc(),
         };
-        let depth = if depth.is_nan() { 0.0 } else { depth };
-        let mut out = Vec::new();
-        flatten_into_array(&mut out, &o, depth)?;
-        Ok(Value::array(out))
+        let result = array_species_create(&o, 0)?;
+        let mut target_index = 0;
+        flatten_into_array(&result, &mut target_index, &o, len, depth, None)?;
+        Ok(result)
     }).with_builtin_signature("flat", 0));
 
     p.insert_hidden(js("flatMap"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let cb = argument(args, 0);
         if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "flatMap callback must be callable"))); }
         let this_arg = argument(args, 1);
-        let mut out = Vec::new();
-        for i in 0..len {
-            let key = Value::Number(i as f64);
-            if has_property(key.clone(), o.clone())?.truthy() {
-                let v = get(&o, &key)?;
-                let mapped = cb.clone().call_with_receiver(this_arg.clone(), &[v, key, o.clone()])?;
-                if matches!(mapped, Value::Array(_)) {
-                    flatten_into_array(&mut out, &mapped, 0.0)?;
-                } else {
-                    out.push(mapped);
-                }
-            }
-        }
-        Ok(Value::array(out))
+        let result = array_species_create(&o, 0)?;
+        let mut target_index = 0;
+        flatten_into_array(&result, &mut target_index, &o, len, 1.0, Some((&cb, &this_arg)))?;
+        Ok(result)
     }).with_builtin_signature("flatMap", 1));
 
     p.insert_hidden(js("shift"), Value::compiled_function(false, |r, _, _| {
@@ -7891,44 +7952,35 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
     }).with_builtin_signature("copyWithin", 2));
 
     p.insert_hidden(js("sort"), Value::compiled_function(false, |r, _, args| {
+        let comparator = extras::array_sort_comparator(argument(args, 0))?;
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
-        let cmp = args.first().cloned().unwrap_or(Value::Undefined);
-        if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
-            return Err(JsError::Thrown(Value::error("TypeError", "sort comparator must be a function")));
-        }
+        let len = length_of_array_like(&o)?;
         let mut items = Vec::new();
-        for i in 0..len {
-            let key = Value::Number(i as f64);
+        let mut cursor = 0;
+        while let Some(index) = next_array_iteration_index(&o, cursor, len as u64)? {
+            cursor = index + 1;
+            let key = Value::Number(index as f64);
             if has_property(key.clone(), o.clone())?.truthy() {
                 items.push(get(&o, &key)?);
             }
         }
-        let mut err: Option<JsError> = None;
-        items.sort_by(|a, b| {
-            if err.is_some() { return std::cmp::Ordering::Equal; }
-            if matches!(a, Value::Undefined) && matches!(b, Value::Undefined) { return std::cmp::Ordering::Equal; }
-            if matches!(a, Value::Undefined) { return std::cmp::Ordering::Greater; }
-            if matches!(b, Value::Undefined) { return std::cmp::Ordering::Less; }
-            if cmp.is_callable() {
-                match cmp.clone().call(&[a.clone(), b.clone()]).and_then(|v| to_number(&v)) {
-                    Ok(n) if n < 0.0 => std::cmp::Ordering::Less,
-                    Ok(n) if n > 0.0 => std::cmp::Ordering::Greater,
-                    Ok(_) => std::cmp::Ordering::Equal,
-                    Err(e) => { err = Some(e); std::cmp::Ordering::Equal }
-                }
-            } else {
-                let sa = to_string(a.clone()).and_then(|v| v.primitive_text()).unwrap_or_default();
-                let sb = to_string(b.clone()).and_then(|v| v.primitive_text()).unwrap_or_default();
-                sa.cmp(&sb)
-            }
-        });
-        if let Some(e) = err { return Err(e); }
+        extras::sort_array_items(&mut items, &comparator)?;
         for (i, v) in items.iter().enumerate() {
             set_property(&o, &Value::Number(i as f64), v.clone(), true)?;
         }
-        for i in items.len()..len {
-            delete_property(o.clone(), Value::Number(i as f64), true)?;
+        if matches!(o, Value::Array(_)) && len - items.len() > MAX_DENSE_ARRAY_GAP {
+            // Deleting absent own indices from a plain array has no effect.
+            for key in collect_own_property_keys(&o, true)? {
+                if let Value::Text(text) = &key
+                    && index(text).is_some_and(|index| (items.len()..len).contains(&index))
+                {
+                    delete_property(o.clone(), key, true)?;
+                }
+            }
+        } else {
+            for i in items.len()..len {
+                delete_property(o.clone(), Value::Number(i as f64), true)?;
+            }
         }
         Ok(o)
     }).with_builtin_signature("sort", 1));
@@ -7965,20 +8017,21 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
     }).with_builtin_signature("toReversed", 0));
 
     p.insert_hidden(js("toSorted"), Value::compiled_function(false, |r, _, args| {
+        let comparator = extras::array_sort_comparator(argument(args, 0))?;
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
-        let mut out = Vec::with_capacity(len);
+        let len = length_of_array_like(&o)?;
+        check_array_result_length(len)?;
+        let mut out = Vec::new();
         for i in 0..len {
             out.push(get(&o, &Value::Number(i as f64))?);
         }
-        let arr = Value::array(out);
-        let sort_fn = get(&arr, &Value::text_vec("sort".encode_utf16().collect()))?;
-        sort_fn.call_with_receiver(arr, args)
+        extras::sort_array_items(&mut out, &comparator)?;
+        Ok(Value::array(out))
     }).with_builtin_signature("toSorted", 1));
 
     p.insert_hidden(js("toSpliced"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let actual_start = if args.is_empty() { 0 } else { rel_index(&args[0], len)? };
         let (insert_items, actual_delete) = if args.is_empty() {
             (&[][..], 0)
@@ -7989,7 +8042,12 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
             let dc = if dc.is_nan() || dc <= 0.0 { 0 } else { (dc as usize).min(len - actual_start) };
             (&args[2..], dc)
         };
-        let mut out = Vec::with_capacity(len - actual_delete + insert_items.len());
+        let new_len = len - actual_delete + insert_items.len();
+        if new_len as u64 > 9_007_199_254_740_991 {
+            return Err(JsError::Thrown(Value::error("TypeError", "spliced array is too long")));
+        }
+        check_array_result_length(new_len)?;
+        let mut out = Vec::new();
         for i in 0..actual_start { out.push(get(&o, &Value::Number(i as f64))?); }
         out.extend_from_slice(insert_items);
         for i in (actual_start + actual_delete)..len { out.push(get(&o, &Value::Number(i as f64))?); }
@@ -7998,14 +8056,15 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("with"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let n = to_number(&argument(args, 0))?.trunc();
         let idx = if n.is_nan() { 0.0 } else if n < 0.0 { len as f64 + n } else { n };
         if idx < 0.0 || idx >= len as f64 {
             return Err(JsError::Thrown(Value::error("RangeError", "Invalid index in Array.prototype.with")));
         }
         let idx = idx as usize;
-        let mut out = Vec::with_capacity(len);
+        check_array_result_length(len)?;
+        let mut out = Vec::new();
         for i in 0..len {
             out.push(if i == idx { argument(args, 1) } else { get(&o, &Value::Number(i as f64))? });
         }
