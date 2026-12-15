@@ -5,7 +5,7 @@ use std::{
 
 use super::{
     Accessor, ArrayData, JsError, JsResult, JsText, ObjectHandle, ObjectStorage,
-    PropertyAttributes, ProxyData, SYM_ITERATOR, SYM_TO_STRING_TAG, Value,
+    PropertyAttributes, ProxyData, SYM_ITERATOR, SYM_SPECIES, SYM_TO_STRING_TAG, Value,
     argument, gc, get_iterator, iter_result, object_prototype, promise,
     typed_array::ArrayBufferData,
 };
@@ -265,6 +265,38 @@ fn make_map_intrinsics() -> (ObjectHandle, Value) {
         m.borrow_mut().entries.clear();
         Ok(Value::Undefined)
     }).with_builtin_signature("clear", 0));
+    proto.insert_hidden(js_text("getOrInsert"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.getOrInsert requires a Map"))); };
+        let mut key = argument(args, 0);
+        if let Value::Number(n) = key && n == 0.0 { key = Value::Number(0.0); }
+        let val = argument(args, 1);
+        let mut map = m.borrow_mut();
+        if let Some((_, existing)) = map.entries.iter().find(|(k, _)| same_value_zero(k, &key)) {
+            return Ok(existing.clone());
+        }
+        map.entries.push((key, val.clone()));
+        Ok(val)
+    }).with_builtin_signature("getOrInsert", 2));
+    proto.insert_hidden(js_text("getOrInsertComputed"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.getOrInsertComputed requires a Map"))); };
+        let cb = argument(args, 1);
+        if !cb.is_callable() {
+            return Err(JsError::Thrown(Value::error("TypeError", "getOrInsertComputed callback must be callable")));
+        }
+        let mut key = argument(args, 0);
+        if let Value::Number(n) = key && n == 0.0 { key = Value::Number(0.0); }
+        if let Some((_, existing)) = m.borrow().entries.iter().find(|(k, _)| same_value_zero(k, &key)) {
+            return Ok(existing.clone());
+        }
+        let val = cb.call(&[key.clone()])?;
+        let mut map = m.borrow_mut();
+        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+            slot.1 = val.clone();
+        } else {
+            map.entries.push((key, val.clone()));
+        }
+        Ok(val)
+    }).with_builtin_signature("getOrInsertComputed", 2));
     proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
         let Value::Map(m) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.forEach requires a Map"))); };
         let cb = argument(args, 0);
@@ -290,27 +322,36 @@ fn make_map_intrinsics() -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor Map requires 'new'")));
         }
+        let proto = super::prototype_value(&new_target, map_prototype())?;
         let map = Rc::new(RefCell::new(MapData {
             entries: Vec::new(),
-            properties: RefCell::new(ObjectStorage { prototype: Some(map_prototype()), ..ObjectStorage::default() }),
+            properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
         }));
         gc::register_map(&map);
         let map_val = Value::Map(map.clone());
         let init = argument(args, 0);
         if !matches!(init, Value::Undefined | Value::Null) {
+            let adder = super::get(&map_val, &Value::text_vec("set".encode_utf16().collect()))?;
+            if !adder.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.set is not callable")));
+            }
             let mut iter = get_iterator(&init)?;
             while let Some(item) = iter.step()? {
                 if !item.is_object() {
                     let _ = iter.close();
                     return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
                 }
-                let k = super::get(&item, &Value::Number(0.0))?;
-                let v = super::get(&item, &Value::Number(1.0))?;
-                let mut m = map.borrow_mut();
-                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| same_value_zero(ek, &k)) {
-                    slot.1 = v;
-                } else {
-                    m.entries.push((k, v));
+                let k = match super::get(&item, &Value::Number(0.0)) {
+                    Ok(k) => k,
+                    Err(e) => { let _ = iter.close(); return Err(e); }
+                };
+                let v = match super::get(&item, &Value::Number(1.0)) {
+                    Ok(v) => v,
+                    Err(e) => { let _ = iter.close(); return Err(e); }
+                };
+                if let Err(e) = adder.clone().call_with_receiver(map_val.clone(), &[k, v]) {
+                    let _ = iter.close();
+                    return Err(e);
                 }
             }
         }
@@ -319,6 +360,14 @@ fn make_map_intrinsics() -> (ObjectHandle, Value) {
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.symbols.get_or_insert_with(Default::default).define_accessor(
+            SYM_SPECIES,
+            Accessor {
+                getter: Value::compiled_function(false, |r, _, _| Ok(r)).with_builtin_signature("get [Symbol.species]", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
         props.insert_hidden(js_text("groupBy"), Value::compiled_function(false, |_, _, args| {
             let items = argument(args, 0);
             let cb = argument(args, 1);
