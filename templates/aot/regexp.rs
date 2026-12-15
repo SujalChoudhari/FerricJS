@@ -3,13 +3,14 @@ use std::{cell::RefCell, rc::Rc};
 use super::{
     Accessor, JsError, JsResult, JsText, ObjectHandle, ObjectStorage, PropertyAttributes,
     SYM_ITERATOR, SYM_MATCH, SYM_MATCH_ALL, SYM_REPLACE, SYM_SEARCH, SYM_SPLIT, Value, argument,
-    get, iter_result, object_prototype, set_property, to_number, to_string,
+    get, iter_result, object_prototype, same_value, set_property, to_length, to_number, to_string,
 };
 
 pub struct RegExpData {
     pub pattern: String,
     pub flags: String,
     pub regex: regress::Regex,
+    code_unit_regex: Option<regress::Regex>,
     pub properties: RefCell<ObjectStorage>,
 }
 
@@ -35,13 +36,26 @@ fn parse_flags(flags: &str) -> JsResult<regress::Flags> {
             _ => return Err(JsError::Thrown(Value::error("SyntaxError", "Invalid regular expression flags"))),
         }
     }
+    if f.unicode && f.unicode_sets {
+        return Err(JsError::Thrown(Value::error("SyntaxError", "Invalid regular expression flags")));
+    }
+    f.unicode |= f.unicode_sets;
     Ok(f)
 }
 
 pub fn make_regexp(pattern: &str, flags: &str) -> JsResult<Value> {
     let parsed_flags = parse_flags(flags)?;
-    let regex = regress::Regex::with_flags(pattern, parsed_flags)
-        .map_err(|e| JsError::Thrown(Value::error("SyntaxError", format!("Invalid regular expression: {e}"))))?;
+    let invalid_pattern = |error| JsError::Thrown(Value::error("SyntaxError", format!("Invalid regular expression: {error}")));
+    let regex = regress::Regex::with_flags(pattern, parsed_flags).map_err(invalid_pattern)?;
+    // Non-Unicode execution matches code units, so astral literals must be parsed as surrogate pairs.
+    let code_unit_regex = if !parsed_flags.unicode
+        && pattern.chars().any(|ch| ch.len_utf16() == 2)
+    {
+        Some(regress::Regex::from_unicode(pattern.encode_utf16().map(u32::from), parsed_flags)
+            .map_err(invalid_pattern)?)
+    } else {
+        None
+    };
     let mut props = ObjectStorage {
         prototype: Some(regexp_prototype()),
         ..ObjectStorage::default()
@@ -49,15 +63,17 @@ pub fn make_regexp(pattern: &str, flags: &str) -> JsResult<Value> {
     props.insert_hidden(js_text("lastIndex"), Value::Number(0.0));
     props.set_attributes(js_text("lastIndex"), PropertyAttributes { writable: true, enumerable: false, configurable: false });
     let mut canonical_flags = String::new();
-    for ch in ['d', 'g', 'i', 'm', 's', 'u', 'v', 'y'] {
-        if flags.contains(ch) {
-            canonical_flags.push(ch);
+    for (_, flag) in FLAG_PROPERTIES {
+        let flag = char::from(flag);
+        if flags.contains(flag) {
+            canonical_flags.push(flag);
         }
     }
     Ok(Value::RegExp(Rc::new(RegExpData {
         pattern: if pattern.is_empty() { "(?:)".to_string() } else { pattern.to_string() },
         flags: canonical_flags,
         regex,
+        code_unit_regex,
         properties: RefCell::new(props),
     })))
 }
@@ -69,60 +85,152 @@ thread_local! {
 pub fn regexp_function() -> Value { REGEXP_INTRINSICS.with(|(_, c)| c.clone()) }
 pub fn regexp_prototype() -> Value { REGEXP_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
 
-fn exec_regexp(re_val: &Value, input: &str) -> JsResult<Value> {
+const FLAG_PROPERTIES: [(&str, u8); 8] = [
+    ("hasIndices", b'd'),
+    ("global", b'g'),
+    ("ignoreCase", b'i'),
+    ("multiline", b'm'),
+    ("dotAll", b's'),
+    ("unicode", b'u'),
+    ("unicodeSets", b'v'),
+    ("sticky", b'y'),
+];
+
+fn text_value(s: &str) -> Value {
+    Value::Text(js_text(s))
+}
+
+fn require_object(receiver: &Value) -> JsResult<()> {
+    if receiver.is_object() {
+        Ok(())
+    } else {
+        Err(JsError::Thrown(Value::error("TypeError", "RegExp method requires an object")))
+    }
+}
+
+fn regexp_exec(receiver: &Value, input: &Value) -> JsResult<Value> {
+    let exec = get(receiver, &text_value("exec"))?;
+    if exec.is_callable() {
+        let result = exec.call_with_receiver(receiver.clone(), std::slice::from_ref(input))?;
+        if matches!(result, Value::Null) || result.is_object() {
+            return Ok(result);
+        }
+        return Err(JsError::Thrown(Value::error("TypeError", "RegExp exec must return an object or null")));
+    }
+    exec_regexp(receiver, &input.primitive_text()?)
+}
+
+fn is_surrogate_pair(input: &[u16], index: usize) -> bool {
+    matches!(input.get(index), Some(0xd800..=0xdbff))
+        && matches!(input.get(index + 1), Some(0xdc00..=0xdfff))
+}
+
+fn advance_string_index(input: &[u16], index: usize, full_unicode: bool) -> usize {
+    index + if full_unicode && is_surrogate_pair(input, index) { 2 } else { 1 }
+}
+
+fn exec_regexp(re_val: &Value, input: &[u16]) -> JsResult<Value> {
     let Value::RegExp(re) = re_val else {
         return Err(JsError::Thrown(Value::error("TypeError", "RegExp.prototype.exec requires a RegExp")));
     };
     let global = re.flags.contains('g');
     let sticky = re.flags.contains('y');
-    let last_index = if global || sticky {
-        to_number(&get(re_val, &Value::text_vec("lastIndex".encode_utf16().collect()))?)?.max(0.0).trunc() as usize
-    } else {
-        0
-    };
-    if last_index > input.len() {
-        if global || sticky {
-            set_property(re_val, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(0.0), true)?;
-        }
-        return Ok(Value::Null);
+    let full_unicode = re.flags.contains(['u', 'v']);
+    let last_index_key = text_value("lastIndex");
+    let mut last_index = to_length(&get(re_val, &last_index_key)?)?;
+    if !global && !sticky {
+        last_index = 0;
     }
-    let found = if sticky {
-        re.regex.find_from(input, last_index).next().filter(|m| m.start() == last_index)
+    if full_unicode && last_index > 0 && is_surrogate_pair(input, last_index - 1) {
+        last_index -= 1;
+    }
+    let found = if last_index > input.len() {
+        None
+    } else if full_unicode {
+        re.regex.find_from_utf16(input, last_index).next()
     } else {
-        re.regex.find_from(input, last_index).next()
+        re.code_unit_regex.as_ref().unwrap_or(&re.regex).find_from_ucs2(input, last_index).next()
     };
-    let Some(m) = found else {
+    let Some(m) = found.filter(|m| !sticky || m.start() == last_index) else {
         if global || sticky {
-            set_property(re_val, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(0.0), true)?;
+            set_property(re_val, &last_index_key, Value::Number(0.0), true)?;
         }
         return Ok(Value::Null);
     };
     if global || sticky {
-        let utf16_end = input[..m.end()].encode_utf16().count();
-        set_property(re_val, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(utf16_end as f64), true)?;
+        set_property(re_val, &last_index_key, Value::Number(m.end() as f64), true)?;
     }
-    let mut items = vec![Value::text_vec(input[m.range()].encode_utf16().collect())];
-    for group in m.captures.iter() {
+    let mut items = vec![Value::text_vec(input[m.range()].to_vec())];
+    for group in &m.captures {
         match group {
-            Some(r) => items.push(Value::text_vec(input[r.clone()].encode_utf16().collect())),
+            Some(r) => items.push(Value::text_vec(input[r.clone()].to_vec())),
             None => items.push(Value::Undefined),
         }
     }
     let arr = Value::array(items);
-    let utf16_start = input[..m.start()].encode_utf16().count();
-    set_property(&arr, &Value::text_vec("index".encode_utf16().collect()), Value::Number(utf16_start as f64), false)?;
-    set_property(&arr, &Value::text_vec("input".encode_utf16().collect()), Value::text_vec(input.encode_utf16().collect()), false)?;
+    set_property(&arr, &text_value("index"), Value::Number(m.start() as f64), false)?;
+    set_property(&arr, &text_value("input"), Value::text_vec(input.to_vec()), false)?;
     Ok(arr)
+}
+
+fn regexp_source(re: &RegExpData) -> Value {
+    let mut source = String::with_capacity(re.pattern.len());
+    let mut escaped = false;
+    let mut class_depth = 0;
+    for ch in re.pattern.chars() {
+        let line_escape = match ch {
+            '\n' => Some(r"\n"),
+            '\r' => Some(r"\r"),
+            '\u{2028}' => Some(r"\u2028"),
+            '\u{2029}' => Some(r"\u2029"),
+            _ => None,
+        };
+        if let Some(line_escape) = line_escape {
+            if escaped {
+                source.pop();
+            }
+            source.push_str(line_escape);
+            escaped = false;
+            continue;
+        }
+        if !escaped {
+            match ch {
+                '[' if class_depth == 0 || re.flags.contains('v') => class_depth += 1,
+                ']' if class_depth > 0 => class_depth -= 1,
+                '/' if class_depth == 0 => source.push('\\'),
+                _ => {}
+            }
+        }
+        source.push(ch);
+        escaped = !escaped && ch == '\\';
+    }
+    text_value(&source)
+}
+
+fn define_regexp_getter(
+    proto: &mut ObjectStorage,
+    name: &str,
+    getter: impl Fn(Value) -> JsResult<Value> + 'static,
+) {
+    proto.define_accessor(
+        js_text(name),
+        Accessor {
+            getter: Value::compiled_function(false, move |receiver, _, _| getter(receiver))
+                .with_builtin_signature(&format!("get {name}"), 0),
+            setter: Value::Undefined,
+        },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
 }
 
 fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
     let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
     proto.insert_hidden(js_text("exec"), Value::compiled_function(false, |r, _, args| {
-        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+        let s = to_string(argument(args, 0))?.primitive_text()?;
         exec_regexp(&r, &s)
     }).with_builtin_signature("exec", 1));
     proto.insert_hidden(js_text("test"), Value::compiled_function(false, |r, _, args| {
-        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+        let s = to_string(argument(args, 0))?.primitive_text()?;
         let res = exec_regexp(&r, &s)?;
         Ok(Value::Bool(!matches!(res, Value::Null)))
     }).with_builtin_signature("test", 1));
@@ -132,51 +240,63 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::text_vec(format!("/{src}/{flg}").encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
 
-    let getters: [(&str, fn(&RegExpData) -> Value); 10] = [
-        ("source", |re| Value::text_vec(re.pattern.encode_utf16().collect())),
-        ("flags", |re| Value::text_vec(re.flags.encode_utf16().collect())),
-        ("global", |re| Value::Bool(re.flags.contains('g'))),
-        ("ignoreCase", |re| Value::Bool(re.flags.contains('i'))),
-        ("multiline", |re| Value::Bool(re.flags.contains('m'))),
-        ("dotAll", |re| Value::Bool(re.flags.contains('s'))),
-        ("unicode", |re| Value::Bool(re.flags.contains('u'))),
-        ("unicodeSets", |re| Value::Bool(re.flags.contains('v'))),
-        ("sticky", |re| Value::Bool(re.flags.contains('y'))),
-        ("hasIndices", |re| Value::Bool(re.flags.contains('d'))),
-    ];
-    for (name, f) in getters {
-        proto.define_accessor(
-            js_text(name),
-            Accessor {
-                getter: Value::compiled_function(false, move |r, _, _| {
-                    let Value::RegExp(re) = r else { return Err(JsError::Thrown(Value::error("TypeError", "RegExp getter requires a RegExp"))); };
-                    Ok(f(&re))
-                }),
-                setter: Value::Undefined,
-            },
-            PropertyAttributes { writable: false, enumerable: false, configurable: true },
-        );
+    define_regexp_getter(&mut proto, "flags", |receiver| {
+        require_object(&receiver)?;
+        let mut flags = Vec::new();
+        for (property, flag) in FLAG_PROPERTIES {
+            if get(&receiver, &text_value(property))?.truthy() {
+                flags.push(u16::from(flag));
+            }
+        }
+        Ok(Value::text_vec(flags))
+    });
+    for (property, flag) in FLAG_PROPERTIES {
+        define_regexp_getter(&mut proto, property, move |receiver| {
+            if let Value::RegExp(re) = &receiver {
+                Ok(Value::Bool(re.flags.contains(char::from(flag))))
+            } else if same_value(&receiver, &regexp_prototype()) {
+                Ok(Value::Undefined)
+            } else {
+                Err(JsError::Thrown(Value::error("TypeError", "RegExp flag getter requires a RegExp")))
+            }
+        });
     }
+    define_regexp_getter(&mut proto, "source", |receiver| {
+        if let Value::RegExp(re) = &receiver {
+            Ok(regexp_source(re))
+        } else if same_value(&receiver, &regexp_prototype()) {
+            Ok(text_value("(?:)"))
+        } else {
+            Err(JsError::Thrown(Value::error("TypeError", "RegExp source getter requires a RegExp")))
+        }
+    });
 
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_MATCH,
         Value::compiled_function(false, |r, _, args| {
-            let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-            let global = get(&r, &Value::text_vec("global".encode_utf16().collect()))?.truthy();
-            if !global {
-                return exec_regexp(&r, &s);
+            require_object(&r)?;
+            let input = to_string(argument(args, 0))?;
+            let flags = to_string(get(&r, &text_value("flags"))?)?.primitive_text()?;
+            if !flags.contains(&u16::from(b'g')) {
+                return regexp_exec(&r, &input);
             }
-            set_property(&r, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(0.0), true)?;
+            let full_unicode = flags.contains(&u16::from(b'u')) || flags.contains(&u16::from(b'v'));
+            let last_index_key = text_value("lastIndex");
+            set_property(&r, &last_index_key, Value::Number(0.0), true)?;
+            let units = input.primitive_text()?;
             let mut results = Vec::new();
             loop {
-                let m = exec_regexp(&r, &s)?;
-                if matches!(m, Value::Null) { break; }
-                let match_str = to_string(get(&m, &Value::Number(0.0))?)?;
-                let empty = match &match_str { Value::Text(t) => t.is_empty(), _ => false };
-                results.push(match_str);
+                let result = regexp_exec(&r, &input)?;
+                if matches!(result, Value::Null) {
+                    break;
+                }
+                let matched = to_string(get(&result, &text_value("0"))?)?;
+                let empty = matches!(&matched, Value::Text(text) if text.is_empty());
+                results.push(matched);
                 if empty {
-                    let idx = to_number(&get(&r, &Value::text_vec("lastIndex".encode_utf16().collect()))?)?;
-                    set_property(&r, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(idx + 1.0), true)?;
+                    let index = to_length(&get(&r, &last_index_key)?)?;
+                    let next_index = advance_string_index(&units, index, full_unicode);
+                    set_property(&r, &last_index_key, Value::Number(next_index as f64), true)?;
                 }
             }
             Ok(if results.is_empty() { Value::Null } else { Value::array(results) })
@@ -186,15 +306,23 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_SEARCH,
         Value::compiled_function(false, |r, _, args| {
-            let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-            let prev = get(&r, &Value::text_vec("lastIndex".encode_utf16().collect()))?;
-            set_property(&r, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(0.0), true)?;
-            let res = exec_regexp(&r, &s)?;
-            set_property(&r, &Value::text_vec("lastIndex".encode_utf16().collect()), prev, true)?;
-            if matches!(res, Value::Null) {
+            require_object(&r)?;
+            let input = to_string(argument(args, 0))?;
+            let last_index_key = text_value("lastIndex");
+            let previous = get(&r, &last_index_key)?;
+            let zero = Value::Number(0.0);
+            if !same_value(&previous, &zero) {
+                set_property(&r, &last_index_key, zero, true)?;
+            }
+            let result = regexp_exec(&r, &input)?;
+            let current = get(&r, &last_index_key)?;
+            if !same_value(&current, &previous) {
+                set_property(&r, &last_index_key, previous, true)?;
+            }
+            if matches!(result, Value::Null) {
                 Ok(Value::Number(-1.0))
             } else {
-                get(&res, &Value::text_vec("index".encode_utf16().collect()))
+                get(&result, &text_value("index"))
             }
         }).with_builtin_signature("[Symbol.search]", 1),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
