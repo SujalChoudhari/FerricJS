@@ -97,7 +97,14 @@ impl From<ParseGoal> for SourceType {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    let command = Cli::parse().command;
+    let res = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run(command).map_err(|e| e.to_string()))
+        .expect("failed to spawn compiler thread")
+        .join()
+        .expect("compiler thread panicked");
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("shipment: {error}");
