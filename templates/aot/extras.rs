@@ -2,7 +2,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 use super::{
     JsError, JsResult, JsText, ObjectHandle, ObjectStorage, PropertyAttributes,
-    SYM_ASYNC_DISPOSE, SYM_DISPOSE, SYM_ITERATOR, SYM_TO_STRING_TAG, Value,
+    SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_ITERATOR, SYM_TO_STRING_TAG, Value,
     argument, get, get_iterator, object_prototype, promise, to_number,
 };
 
@@ -19,13 +19,22 @@ fn make_iterator_helper(
     let ret_cell = Rc::new(RefCell::new(ret_fn));
     let active = Rc::new(Cell::new(false));
     let active_ret = active.clone();
+    let finished = Rc::new(Cell::new(false));
+    let finished_ret = finished.clone();
     if let Value::Object(s) = &helper {
         let mut s = s.borrow_mut();
         s.insert_hidden(js_text("next"), Value::compiled_function(false, move |_, _, _| {
             if active.replace(true) {
                 return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
             }
-            let res = (next_cell.borrow_mut())();
+            let res = if finished.get() {
+                Ok(super::iter_result(Value::Undefined, true))
+            } else {
+                (next_cell.borrow_mut())()
+            };
+            if res.is_err() {
+                finished.set(true);
+            }
             active.set(false);
             res
         }).with_builtin_signature("next", 0));
@@ -33,7 +42,11 @@ fn make_iterator_helper(
             if active_ret.replace(true) {
                 return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
             }
-            let res = (ret_cell.borrow_mut())();
+            let res = if finished_ret.replace(true) {
+                Ok(super::iter_result(Value::Undefined, true))
+            } else {
+                (ret_cell.borrow_mut())()
+            };
             active_ret.set(false);
             res
         }).with_builtin_signature("return", 0));
@@ -41,8 +54,8 @@ fn make_iterator_helper(
     Ok(helper)
 }
 
-fn get_iterator_flattenable(obj: &Value) -> JsResult<super::IteratorRecord> {
-    if !obj.is_object() {
+fn get_iterator_flattenable(obj: &Value, allow_strings: bool) -> JsResult<super::IteratorRecord> {
+    if !(obj.is_object() || allow_strings && matches!(obj, Value::Text(_))) {
         return Err(JsError::Thrown(Value::error("TypeError", "value is not an object")));
     }
     let method = get(obj, &Value::Symbol(SYM_ITERATOR))?;
@@ -61,6 +74,8 @@ fn get_iterator_flattenable(obj: &Value) -> JsResult<super::IteratorRecord> {
 
 thread_local! {
     static ATOMICS_OBJECT: Value = make_atomics_object();
+    static ASYNC_ITERATOR_PROTOTYPE: Value = make_async_iterator_prototype();
+    static WRAP_FOR_VALID_ITERATOR_PROTOTYPE: Value = make_wrap_for_valid_iterator_prototype();
     static ITERATOR_INTRINSICS: (ObjectHandle, Value) = make_iterator_intrinsics();
     static DISPOSABLE_STACK_INTRINSICS: (ObjectHandle, Value) = make_disposable_stack_intrinsics(false);
     static ASYNC_DISPOSABLE_STACK_INTRINSICS: (ObjectHandle, Value) = make_disposable_stack_intrinsics(true);
@@ -69,6 +84,7 @@ thread_local! {
 pub fn atomics_object() -> Value { ATOMICS_OBJECT.with(Clone::clone) }
 pub fn iterator_function() -> Value { ITERATOR_INTRINSICS.with(|(_, c)| c.clone()) }
 pub fn iterator_prototype() -> Value { ITERATOR_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
+pub fn async_iterator_prototype() -> Value { ASYNC_ITERATOR_PROTOTYPE.with(Clone::clone) }
 pub fn disposable_stack_function() -> Value { DISPOSABLE_STACK_INTRINSICS.with(|(_, c)| c.clone()) }
 pub fn async_disposable_stack_function() -> Value { ASYNC_DISPOSABLE_STACK_INTRINSICS.with(|(_, c)| c.clone()) }
 
@@ -167,6 +183,77 @@ fn close_on_err(r: &Value) {
     }
 }
 
+fn iterator_limit(receiver: &Value, limit: Value) -> JsResult<f64> {
+    let limit = to_number(&limit).inspect_err(|_| close_on_err(receiver))?;
+    if limit.is_nan() || limit < 0.0 {
+        close_on_err(receiver);
+        return Err(JsError::Thrown(Value::error("RangeError", "Iterator limit must be non-negative")));
+    }
+    Ok(limit.trunc())
+}
+
+fn call_iterator_callback(
+    iter: &mut super::IteratorRecord,
+    callback: &Value,
+    args: &[Value],
+) -> JsResult<Value> {
+    callback.clone().call(args).inspect_err(|_| {
+        let _ = iter.close();
+    })
+}
+
+fn make_async_iterator_prototype() -> Value {
+    let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
+    let symbols = proto.symbols.get_or_insert_with(Default::default);
+    let attributes = PropertyAttributes { writable: true, enumerable: false, configurable: true };
+    symbols.define_data(
+        SYM_ASYNC_ITERATOR,
+        Value::compiled_function(false, |r, _, _| Ok(r)).with_builtin_signature("[Symbol.asyncIterator]", 0),
+        attributes,
+    );
+    symbols.define_data(
+        SYM_ASYNC_DISPOSE,
+        Value::compiled_function(false, |r, _, _| {
+            Ok(promise::spawn(async move {
+                let ret = get(&r, &Value::Text(js_text("return")))?;
+                if !matches!(ret, Value::Undefined | Value::Null) {
+                    let result = ret.call_with_receiver(r, &[Value::Undefined])?;
+                    promise::await_value(result).await?;
+                }
+                Ok(Value::Undefined)
+            }))
+        }).with_builtin_signature("[Symbol.asyncDispose]", 0),
+        attributes,
+    );
+    Value::Object(Rc::new(RefCell::new(proto)))
+}
+
+fn wrapped_iterator(receiver: Value) -> JsResult<(Value, Value)> {
+    if let Value::Object(storage) = receiver
+        && let Some(record) = &storage.borrow().wrapped_iterator
+    {
+        return Ok((record.iterator.clone(), record.next_method.clone()));
+    }
+    Err(JsError::Thrown(Value::error("TypeError", "Expected a wrapped iterator")))
+}
+
+fn make_wrap_for_valid_iterator_prototype() -> Value {
+    let mut proto = ObjectStorage { prototype: Some(iterator_prototype()), ..ObjectStorage::default() };
+    proto.insert_hidden(js_text("next"), Value::compiled_function(false, |r, _, _| {
+        let (iterator, next) = wrapped_iterator(r)?;
+        next.call_with_receiver(iterator, &[])
+    }).with_builtin_signature("next", 0));
+    proto.insert_hidden(js_text("return"), Value::compiled_function(false, |r, _, _| {
+        let (iterator, _) = wrapped_iterator(r)?;
+        let ret = get(&iterator, &Value::Text(js_text("return")))?;
+        if matches!(ret, Value::Undefined | Value::Null) {
+            return Ok(super::iter_result(Value::Undefined, true));
+        }
+        ret.call_with_receiver(iterator, &[])
+    }).with_builtin_signature("return", 0));
+    Value::Object(Rc::new(RefCell::new(proto)))
+}
+
 fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
     let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
     proto.symbols.get_or_insert_with(Default::default).define_data(
@@ -191,10 +278,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
     proto.insert_hidden(js_text("toArray"), Value::compiled_function(false, |r, _, _| {
-        let mut iter = get_iterator_direct(&r)?;
-        let mut out = Vec::new();
-        while let Some(v) = iter.step()? { out.push(v); }
-        Ok(Value::array(out))
+        get_iterator_direct(&r)?.step_rest()
     }).with_builtin_signature("toArray", 0));
     proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "forEach requires an object"))); }
@@ -206,10 +290,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let mut iter = get_iterator_direct(&r)?;
         let mut idx = 0usize;
         while let Some(v) = iter.step()? {
-            if let Err(e) = cb.clone().call(&[v, Value::Number(idx as f64)]) {
-                let _ = iter.close();
-                return Err(e);
-            }
+            call_iterator_callback(&mut iter, &cb, &[v, Value::Number(idx as f64)])?;
             idx += 1;
         }
         Ok(Value::Undefined)
@@ -221,7 +302,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let mut iter = get_iterator_direct(&r)?;
         let mut idx = 0usize;
         while let Some(v) = iter.step()? {
-            if cb.clone().call(&[v, Value::Number(idx as f64)])?.truthy() {
+            if call_iterator_callback(&mut iter, &cb, &[v, Value::Number(idx as f64)])?.truthy() {
                 iter.close()?;
                 return Ok(Value::Bool(true));
             }
@@ -236,7 +317,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let mut iter = get_iterator_direct(&r)?;
         let mut idx = 0usize;
         while let Some(v) = iter.step()? {
-            if !cb.clone().call(&[v, Value::Number(idx as f64)])?.truthy() {
+            if !call_iterator_callback(&mut iter, &cb, &[v, Value::Number(idx as f64)])?.truthy() {
                 iter.close()?;
                 return Ok(Value::Bool(false));
             }
@@ -251,7 +332,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let mut iter = get_iterator_direct(&r)?;
         let mut idx = 0usize;
         while let Some(v) = iter.step()? {
-            if cb.clone().call(&[v.clone(), Value::Number(idx as f64)])?.truthy() {
+            if call_iterator_callback(&mut iter, &cb, &[v.clone(), Value::Number(idx as f64)])?.truthy() {
                 iter.close()?;
                 return Ok(v);
             }
@@ -272,7 +353,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         };
         let mut idx = if args.len() >= 2 { 0usize } else { 1usize };
         while let Some(v) = iter.step()? {
-            acc = cb.clone().call(&[acc, v, Value::Number(idx as f64)])?;
+            acc = call_iterator_callback(&mut iter, &cb, &[acc, v, Value::Number(idx as f64)])?;
             idx += 1;
         }
         Ok(acc)
@@ -293,10 +374,9 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                     Some(v) => {
                         let i = idx.get();
                         idx.set(i + 1);
-                        match cb.clone().call(&[v, Value::Number(i as f64)]) {
+                        match call_iterator_callback(it, &cb, &[v, Value::Number(i as f64)]) {
                             Ok(mapped) => Ok(super::iter_result(mapped, false)),
                             Err(e) => {
-                                let _ = it.close();
                                 *guard = None;
                                 Err(e)
                             }
@@ -331,14 +411,13 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                         Some(v) => {
                             let i = idx.get();
                             idx.set(i + 1);
-                            match cb.clone().call(&[v.clone(), Value::Number(i as f64)]) {
+                            match call_iterator_callback(it, &cb, &[v.clone(), Value::Number(i as f64)]) {
                                 Ok(keep) => {
                                     if keep.truthy() {
                                         return Ok(super::iter_result(v, false));
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = it.close();
                                     *guard = None;
                                     return Err(e);
                                 }
@@ -360,15 +439,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("take"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "take requires an object"))); }
-        let n = match to_number(&argument(args, 0)) {
-            Ok(n) => n,
-            Err(e) => { close_on_err(&r); return Err(e); }
-        };
-        if n.is_nan() || n < 0.0 {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("RangeError", "take limit must be non-negative")));
-        }
-        let limit = if n.is_infinite() { f64::INFINITY } else { n.trunc() };
+        let limit = iterator_limit(&r, argument(args, 0))?;
         let iter = Rc::new(RefCell::new(Some(get_iterator_direct(&r)?)));
         let remaining = Rc::new(Cell::new(limit));
         let iter_ret = iter.clone();
@@ -378,8 +449,9 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                 let Some(it) = guard.as_mut() else { return Ok(super::iter_result(Value::Undefined, true)); };
                 let rem = remaining.get();
                 if rem <= 0.0 {
-                    let _ = it.close();
+                    let result = it.close();
                     *guard = None;
+                    result?;
                     return Ok(super::iter_result(Value::Undefined, true));
                 }
                 remaining.set(rem - 1.0);
@@ -400,15 +472,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("drop"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "drop requires an object"))); }
-        let n = match to_number(&argument(args, 0)) {
-            Ok(n) => n,
-            Err(e) => { close_on_err(&r); return Err(e); }
-        };
-        if n.is_nan() || n < 0.0 {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("RangeError", "drop count must be non-negative")));
-        }
-        let count = if n.is_infinite() { f64::INFINITY } else { n.trunc() };
+        let count = iterator_limit(&r, argument(args, 0))?;
         let iter = Rc::new(RefCell::new(Some(get_iterator_direct(&r)?)));
         let remaining = Rc::new(Cell::new(count));
         let iter_ret = iter.clone();
@@ -476,7 +540,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                                     return Err(e);
                                 }
                             };
-                            match get_iterator_flattenable(&mapped) {
+                            match get_iterator_flattenable(&mapped, false) {
                                 Ok(in_it) => *inner.borrow_mut() = Some(in_it),
                                 Err(e) => {
                                     let _ = out_it.close();
@@ -691,43 +755,23 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let obj = argument(args, 0);
-            if !obj.is_object() && !matches!(obj, Value::Text(_)) {
-                return Err(JsError::Thrown(Value::error("TypeError", "Iterator.from requires an object or string")));
+            let record = get_iterator_flattenable(&argument(args, 0), true)?;
+            let iterator_proto = iterator_prototype();
+            let mut prototype = super::get_prototype_of(record.iterator.clone())?;
+            while !matches!(prototype, Value::Null) {
+                if super::same_value(&prototype, &iterator_proto) {
+                    return Ok(record.iterator);
+                }
+                prototype = super::get_prototype_of(prototype)?;
             }
-            let iter_fn = get(&obj, &Value::Symbol(SYM_ITERATOR))?;
-            let iter = if !matches!(iter_fn, Value::Undefined | Value::Null) {
-                if !iter_fn.is_callable() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator is not callable")));
-                }
-                let it = iter_fn.call_with_receiver(obj, &[])?;
-                if !it.is_object() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator must be an object")));
-                }
-                it
-            } else {
-                if !obj.is_object() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator.from requires an object")));
-                }
-                obj
-            };
-            let wrap = super::object_create(iterator_prototype())?;
-            let next_fn = get(&iter, &Value::text_vec("next".encode_utf16().collect()))?;
-            if let Value::Object(s) = &wrap {
-                let iter_for_next = iter.clone();
-                s.borrow_mut().insert_hidden(js_text("next"), Value::compiled_function(false, move |_, _, a| {
-                    next_fn.clone().call_with_receiver(iter_for_next.clone(), a)
-                }));
-                s.borrow_mut().insert_hidden(js_text("return"), Value::compiled_function(false, move |_, _, a| {
-                    let ret = get(&iter, &Value::text_vec("return".encode_utf16().collect()))?;
-                    if ret.is_callable() {
-                        ret.call_with_receiver(iter.clone(), a)
-                    } else {
-                        Ok(super::iter_result(Value::Undefined, true))
-                    }
-                }));
+
+            let wrapper = Value::object();
+            if let Value::Object(storage) = &wrapper {
+                let mut storage = storage.borrow_mut();
+                storage.prototype = Some(WRAP_FOR_VALID_ITERATOR_PROTOTYPE.with(Clone::clone));
+                storage.wrapped_iterator = Some(Box::new(record));
             }
-            Ok(wrap)
+            Ok(wrapper)
         }).with_builtin_signature("from", 1));
         props.insert_hidden(js_text("concat"), Value::compiled_function(false, |_, _, args| {
             let mut sources: Vec<(Value, Value)> = Vec::with_capacity(args.len());

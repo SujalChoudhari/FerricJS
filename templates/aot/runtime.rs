@@ -442,6 +442,8 @@ pub struct ObjectStorage {
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
     raw_json: Option<Box<JsText>>,
+    wrapped_iterator: Option<Box<IteratorRecord>>,
+    generator_step: Option<(bool, generator::GeneratorStep)>,
     non_extensible: bool,
     is_arguments: bool,
 }
@@ -951,6 +953,10 @@ impl ObjectStorage {
         if let Some(proto) = &self.prototype {
             proto.trace_gc(out);
         }
+        if let Some(record) = &self.wrapped_iterator {
+            record.iterator.trace_gc(out);
+            record.next_method.trace_gc(out);
+        }
         if let Some(accessors) = &self.accessors {
             for acc in accessors.values() {
                 acc.getter.trace_gc(out);
@@ -983,6 +989,8 @@ impl ObjectStorage {
         self.global_bindings.clear();
         self.prototype = None;
         self.boxed_primitive = None;
+        self.wrapped_iterator = None;
+        self.generator_step = None;
     }
 }
 

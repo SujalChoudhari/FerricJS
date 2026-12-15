@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    JsError, JsResult, JsText, PropertyAttributes, SYM_ASYNC_ITERATOR, SYM_ITERATOR,
+    JsError, JsResult, JsText, ObjectStorage, PropertyAttributes, SYM_ASYNC_ITERATOR,
     SYM_TO_STRING_TAG, Value, get, get_iterator, get_iterator_from_method, iter_result, promise,
 };
 
@@ -160,6 +160,73 @@ impl Wake for NoopWake {
     fn wake(self: Arc<Self>) {}
 }
 
+pub(super) type GeneratorStep = Rc<dyn Fn(JsResult<Resume>) -> JsResult<Value>>;
+
+thread_local! {
+    static GENERATOR_PROTOTYPE: Value = make_generator_prototype(false);
+    static ASYNC_GENERATOR_PROTOTYPE: Value = make_generator_prototype(true);
+}
+
+fn make_generator_prototype(asynchronous: bool) -> Value {
+    let (parent, tag) = if asynchronous {
+        (super::extras::async_iterator_prototype(), "AsyncGenerator")
+    } else {
+        (super::extras::iterator_prototype(), "Generator")
+    };
+    let mut proto = ObjectStorage { prototype: Some(parent), ..ObjectStorage::default() };
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        SYM_TO_STRING_TAG,
+        Value::text_vec(tag.encode_utf16().collect()),
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    type ResumeMethod = fn(Value) -> JsResult<Resume>;
+    for (name, resume) in [
+        ("next", (|value| Ok(Resume::Next(value))) as ResumeMethod),
+        ("return", |value| Ok(Resume::Return(value))),
+        ("throw", |value| Err(JsError::Thrown(value))),
+    ] {
+        proto.insert_hidden(
+            JsText::Owned(Rc::new(name.encode_utf16().collect())),
+            Value::compiled_function(false, move |receiver, _, args| {
+                let step = match receiver {
+                    Value::Object(storage) => {
+                        let storage = storage.borrow();
+                        storage.generator_step.as_ref().and_then(|(is_async, step)| {
+                            (*is_async == asynchronous).then(|| step.clone())
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    return step(resume(super::argument(args, 0)));
+                }
+                let error = JsError::Thrown(Value::error("TypeError", "Incompatible generator receiver"));
+                if asynchronous {
+                    Ok(promise::spawn(async move { Err(error) }))
+                } else {
+                    Err(error)
+                }
+            }).with_builtin_signature(name, 1),
+        );
+    }
+    Value::Object(Rc::new(RefCell::new(proto)))
+}
+
+fn generator_object(asynchronous: bool, step: GeneratorStep) -> Value {
+    let prototype = if asynchronous {
+        ASYNC_GENERATOR_PROTOTYPE.with(Clone::clone)
+    } else {
+        GENERATOR_PROTOTYPE.with(Clone::clone)
+    };
+    let generator = Value::object();
+    if let Value::Object(storage) = &generator {
+        let mut storage = storage.borrow_mut();
+        storage.prototype = Some(prototype);
+        storage.generator_step = Some((asynchronous, step));
+    }
+    generator
+}
+
 pub fn spawn_generator(
     channel: Rc<GeneratorChannel>,
     future: impl Future<Output = JsResult<Value>> + 'static,
@@ -208,44 +275,7 @@ pub fn spawn_generator(
         })
     };
 
-    let obj = Value::object();
-    if let Value::Object(storage) = &obj {
-        let mut s = storage.borrow_mut();
-        s.prototype = Some(super::extras::iterator_prototype());
-        let step_next = step.clone();
-        s.insert_hidden(
-            JsText::Owned(Rc::new("next".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                step_next(Ok(Resume::Next(args.first().cloned().unwrap_or(Value::Undefined))))
-            }).with_builtin_signature("next", 1),
-        );
-        let step_ret = step.clone();
-        s.insert_hidden(
-            JsText::Owned(Rc::new("return".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                step_ret(Ok(Resume::Return(args.first().cloned().unwrap_or(Value::Undefined))))
-            }).with_builtin_signature("return", 1),
-        );
-        let step_throw = step;
-        s.insert_hidden(
-            JsText::Owned(Rc::new("throw".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                let err = args.first().cloned().unwrap_or(Value::Undefined);
-                step_throw(Err(JsError::Thrown(err)))
-            }).with_builtin_signature("throw", 1),
-        );
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_ITERATOR,
-            Value::compiled_function(false, |r, _, _| Ok(r)),
-            PropertyAttributes { writable: true, enumerable: false, configurable: true },
-        );
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_TO_STRING_TAG,
-            Value::text_vec("Generator".encode_utf16().collect()),
-            PropertyAttributes { writable: false, enumerable: false, configurable: true },
-        );
-    }
-    obj
+    generator_object(false, step)
 }
 
 fn completed(sent: JsResult<Resume>) -> JsResult<Value> {
@@ -327,42 +357,5 @@ pub fn spawn_async_generator(
         })
     };
 
-    let obj = Value::object();
-    if let Value::Object(storage) = &obj {
-        let mut s = storage.borrow_mut();
-        s.prototype = Some(super::extras::iterator_prototype());
-        let step_next = step.clone();
-        s.insert_hidden(
-            JsText::Owned(Rc::new("next".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                Ok(step_next(Ok(Resume::Next(args.first().cloned().unwrap_or(Value::Undefined)))))
-            }).with_builtin_signature("next", 1),
-        );
-        let step_ret = step.clone();
-        s.insert_hidden(
-            JsText::Owned(Rc::new("return".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                Ok(step_ret(Ok(Resume::Return(args.first().cloned().unwrap_or(Value::Undefined)))))
-            }).with_builtin_signature("return", 1),
-        );
-        let step_throw = step;
-        s.insert_hidden(
-            JsText::Owned(Rc::new("throw".encode_utf16().collect())),
-            Value::compiled_function(false, move |_, _, args| {
-                let err = args.first().cloned().unwrap_or(Value::Undefined);
-                Ok(step_throw(Err(JsError::Thrown(err))))
-            }).with_builtin_signature("throw", 1),
-        );
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_ASYNC_ITERATOR,
-            Value::compiled_function(false, |r, _, _| Ok(r)),
-            PropertyAttributes { writable: true, enumerable: false, configurable: true },
-        );
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_TO_STRING_TAG,
-            Value::text_vec("AsyncGenerator".encode_utf16().collect()),
-            PropertyAttributes { writable: false, enumerable: false, configurable: true },
-        );
-    }
-    obj
+    generator_object(true, Rc::new(move |sent| Ok(step(sent))))
 }
