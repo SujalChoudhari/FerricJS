@@ -1542,6 +1542,11 @@ impl<'a> Compiler<'a> {
                     .map(|expr| self.expression(expr, locals))
                     .transpose()?
                     .unwrap_or_else(|| "Value::Undefined".into());
+                let value = if self.in_async_generator && return_.target().is_some() {
+                    format!("runtime::promise::await_value({value}).await?")
+                } else {
+                    value
+                };
                 if self.completion_boundary.is_some() {
                     writeln!(out, "return Ok(runtime::Completion::Return({value}));").unwrap();
                 } else {
@@ -3765,17 +3770,22 @@ impl<'a> Compiler<'a> {
                     .map(|e| self.expression(e, locals))
                     .transpose()?
                     .unwrap_or_else(|| "Value::Undefined".into());
-                if yield_expr.delegate() {
-                    if self.in_async_generator {
-                        format!("{{ let mut iter = runtime::get_async_iterator(&({target}))?; while let Some(v) = iter.step_async().await? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
-                    } else {
-                        format!("{{ let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ runtime::generator::yield_value(__gen_ch_body.clone(), v).await?; }} Value::Undefined }}")
-                    }
+                let suspension = if yield_expr.delegate() {
+                    format!(
+                        "runtime::generator::yield_delegate(__gen_ch_body.clone(), {target}, {}).await?",
+                        self.in_async_generator
+                    )
                 } else if self.in_async_generator {
-                    format!("{{ let __y = runtime::promise::await_value({target}).await?; runtime::generator::yield_value(__gen_ch_body.clone(), __y).await? }}")
+                    format!("runtime::generator::yield_async_value(__gen_ch_body.clone(), {target}).await?")
                 } else {
                     format!("runtime::generator::yield_value(__gen_ch_body.clone(), {target}).await?")
-                }
+                };
+                let completion = if self.completion_boundary.is_some() {
+                    "runtime::Completion::Return(value)"
+                } else {
+                    "value"
+                };
+                format!("match {suspension} {{ runtime::generator::Resume::Next(value) => value, runtime::generator::Resume::Return(value) => return Ok({completion}), }}")
             }
             Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
                 let referrer = self.module_referrer.ok_or_else(unsupported)?;

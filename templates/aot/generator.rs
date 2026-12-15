@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -9,48 +9,149 @@ use std::{
 
 use super::{
     JsError, JsResult, JsText, PropertyAttributes, SYM_ASYNC_ITERATOR, SYM_ITERATOR,
-    SYM_TO_STRING_TAG, Value, iter_result, promise,
+    SYM_TO_STRING_TAG, Value, get, get_iterator, get_iterator_from_method, iter_result, promise,
 };
 
 #[derive(Default)]
 pub struct GeneratorChannel {
-    pub yielded: RefCell<Option<Value>>,
-    pub sent: RefCell<Option<JsResult<Value>>>,
-    pub return_val: RefCell<Option<Value>>,
+    yielded: RefCell<Option<Value>>,
+    sent: RefCell<Option<JsResult<Resume>>>,
 }
 
-struct ReturnSignal(Value);
+pub enum Resume {
+    Next(Value),
+    Return(Value),
+}
 
-pub fn yield_value(
+pub async fn yield_value(
     channel: Rc<GeneratorChannel>,
     value: Value,
-) -> impl Future<Output = JsResult<Value>> {
-    struct YieldFuture {
-        channel: Rc<GeneratorChannel>,
-        value: Option<Value>,
-        emitted: bool,
+) -> JsResult<Resume> {
+    yield_result(channel, iter_result(value, false)).await
+}
+
+pub async fn yield_async_value(channel: Rc<GeneratorChannel>, value: Value) -> JsResult<Resume> {
+    let value = promise::await_value(value).await?;
+    match yield_value(channel, value).await? {
+        Resume::Return(value) => Ok(Resume::Return(promise::await_value(value).await?)),
+        next => Ok(next),
     }
+}
 
-    impl Future for YieldFuture {
-        type Output = JsResult<Value>;
-
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if !self.emitted {
-                self.emitted = true;
-                *self.channel.yielded.borrow_mut() = Some(self.value.take().unwrap_or(Value::Undefined));
-                return Poll::Pending;
-            }
-            if let Some(sent) = self.channel.sent.borrow_mut().take() {
-                return Poll::Ready(sent);
-            }
-            Poll::Ready(Ok(Value::Undefined))
+fn yield_result(
+    channel: Rc<GeneratorChannel>,
+    result: Value,
+) -> impl Future<Output = JsResult<Resume>> {
+    let mut result = Some(result);
+    poll_fn(move |_| {
+        if let Some(result) = result.take() {
+            *channel.yielded.borrow_mut() = Some(result);
+            return Poll::Pending;
         }
-    }
+        channel.sent.borrow_mut().take().map_or(Poll::Pending, Poll::Ready)
+    })
+}
 
-    YieldFuture {
-        channel,
-        value: Some(value),
-        emitted: false,
+const THROW: &[u16] = &[116, 104, 114, 111, 119];
+const RETURN: &[u16] = &[114, 101, 116, 117, 114, 110];
+const DONE: &[u16] = &[100, 111, 110, 101];
+const VALUE: &[u16] = &[118, 97, 108, 117, 101];
+
+fn validate_result(result: &Value) -> JsResult<()> {
+    if result.is_object() {
+        Ok(())
+    } else {
+        Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")))
+    }
+}
+
+pub async fn yield_delegate(
+    channel: Rc<GeneratorChannel>,
+    target: Value,
+    asynchronous: bool,
+) -> JsResult<Resume> {
+    let (mut iter, sync_fallback) = if asynchronous {
+        let method = get(&target, &Value::Symbol(SYM_ASYNC_ITERATOR))?;
+        if matches!(method, Value::Undefined | Value::Null) {
+            (get_iterator(&target)?, true)
+        } else {
+            (get_iterator_from_method(&target, method)?, false)
+        }
+    } else {
+        (get_iterator(&target)?, false)
+    };
+    let await_result = asynchronous && !sync_fallback;
+    // The initial normal completion supplies undefined to the cached next method.
+    let mut received = Ok(Resume::Next(Value::Undefined));
+    loop {
+        let (result, returning) = match received {
+            Ok(Resume::Next(value)) => (
+                iter.next_method.clone().call_with_receiver(iter.iterator.clone(), &[value])?,
+                false,
+            ),
+            Ok(Resume::Return(value)) => {
+                let method = get(&iter.iterator, &Value::static_text(RETURN))?;
+                if matches!(method, Value::Undefined | Value::Null) {
+                    let value = if await_result {
+                        promise::await_value(value).await?
+                    } else {
+                        value
+                    };
+                    return Ok(Resume::Return(value));
+                }
+                (method.call_with_receiver(iter.iterator.clone(), &[value])?, true)
+            }
+            Err(JsError::Thrown(value)) => {
+                let method = get(&iter.iterator, &Value::static_text(THROW))?;
+                if matches!(method, Value::Undefined | Value::Null) {
+                    if await_result {
+                        let close = get(&iter.iterator, &Value::static_text(RETURN))?;
+                        if !matches!(close, Value::Undefined | Value::Null) {
+                            let result = close.call_with_receiver(iter.iterator.clone(), &[])?;
+                            validate_result(&promise::await_value(result).await?)?;
+                        }
+                    } else {
+                        iter.close()?;
+                    }
+                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator has no throw method")));
+                }
+                (method.call_with_receiver(iter.iterator.clone(), &[value])?, false)
+            }
+            Err(error) => return Err(error),
+        };
+        let result = if await_result {
+            promise::await_value(result).await?
+        } else {
+            result
+        };
+        validate_result(&result)?;
+        let done = get(&result, &Value::static_text(DONE))?.truthy();
+        if !asynchronous && !done {
+            // Synchronous delegation exposes the original iterator result.
+            received = yield_result(channel.clone(), result).await;
+            continue;
+        }
+
+        let mut value = get(&result, &Value::static_text(VALUE))?;
+        if sync_fallback {
+            value = match promise::await_value(value).await {
+                Ok(value) => value,
+                Err(error) => {
+                    if !done && !returning {
+                        let _ = iter.close();
+                    }
+                    return Err(error);
+                }
+            };
+        }
+        if done {
+            return Ok(if returning {
+                Resume::Return(value)
+            } else {
+                Resume::Next(value)
+            });
+        }
+        received = yield_async_value(channel.clone(), value).await;
     }
 }
 
@@ -72,47 +173,28 @@ pub fn spawn_generator(
         let done = done.clone();
         let started = started.clone();
         let channel = channel.clone();
-        Rc::new(move |sent: JsResult<Value>, is_return: bool| -> JsResult<Value> {
+        Rc::new(move |sent: JsResult<Resume>| -> JsResult<Value> {
             if done.get() {
-                if is_return {
-                    return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
-                }
-                return match sent {
-                    Ok(_) => Ok(iter_result(Value::Undefined, true)),
-                    Err(e) => Err(e),
-                };
+                return completed(sent);
             }
-            if !started.replace(true) {
-                if is_return {
-                    done.set(true);
-                    *state.borrow_mut() = None;
-                    return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
-                }
-                if let Err(e) = sent {
-                    done.set(true);
-                    *state.borrow_mut() = None;
-                    return Err(e);
-                }
-            } else if is_return {
+            if state.borrow().is_none() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Generator is already running")));
+            }
+            if started.replace(true) {
+                *channel.sent.borrow_mut() = Some(sent);
+            } else if !matches!(sent, Ok(Resume::Next(_))) {
                 done.set(true);
                 *state.borrow_mut() = None;
-                return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
-            } else {
-                *channel.sent.borrow_mut() = Some(sent);
+                return completed(sent);
             }
             *channel.yielded.borrow_mut() = None;
-            let mut fut_opt = state.borrow_mut().take();
-            let Some(mut fut) = fut_opt.take() else {
-                done.set(true);
-                return Ok(iter_result(Value::Undefined, true));
-            };
+            let mut fut = state.borrow_mut().take().expect("generator is suspended");
             let waker = Waker::from(Arc::new(NoopWake));
             let mut cx = Context::from_waker(&waker);
             match fut.as_mut().poll(&mut cx) {
                 Poll::Pending => {
                     *state.borrow_mut() = Some(fut);
-                    let val = channel.yielded.borrow_mut().take().unwrap_or(Value::Undefined);
-                    Ok(iter_result(val, false))
+                    Ok(channel.yielded.borrow_mut().take().expect("synchronous generator suspended without yielding"))
                 }
                 Poll::Ready(Ok(val)) => {
                     done.set(true);
@@ -134,14 +216,14 @@ pub fn spawn_generator(
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
-                step_next(Ok(args.first().cloned().unwrap_or(Value::Undefined)), false)
+                step_next(Ok(Resume::Next(args.first().cloned().unwrap_or(Value::Undefined))))
             }).with_builtin_signature("next", 1),
         );
         let step_ret = step.clone();
         s.insert_hidden(
             JsText::Owned(Rc::new("return".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
-                step_ret(Ok(args.first().cloned().unwrap_or(Value::Undefined)), true)
+                step_ret(Ok(Resume::Return(args.first().cloned().unwrap_or(Value::Undefined))))
             }).with_builtin_signature("return", 1),
         );
         let step_throw = step;
@@ -149,7 +231,7 @@ pub fn spawn_generator(
             JsText::Owned(Rc::new("throw".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
                 let err = args.first().cloned().unwrap_or(Value::Undefined);
-                step_throw(Err(JsError::Thrown(err)), false)
+                step_throw(Err(JsError::Thrown(err)))
             }).with_builtin_signature("throw", 1),
         );
         s.symbols.get_or_insert_with(Default::default).define_data(
@@ -166,6 +248,21 @@ pub fn spawn_generator(
     obj
 }
 
+fn completed(sent: JsResult<Resume>) -> JsResult<Value> {
+    let value = match sent? {
+        Resume::Next(_) => Value::Undefined,
+        Resume::Return(value) => value,
+    };
+    Ok(iter_result(value, true))
+}
+
+async fn completed_async(sent: JsResult<Resume>) -> JsResult<Value> {
+    match sent? {
+        Resume::Next(_) => Ok(iter_result(Value::Undefined, true)),
+        Resume::Return(value) => Ok(iter_result(promise::await_value(value).await?, true)),
+    }
+}
+
 pub fn spawn_async_generator(
     channel: Rc<GeneratorChannel>,
     future: impl Future<Output = JsResult<Value>> + 'static,
@@ -179,75 +276,53 @@ pub fn spawn_async_generator(
         let done = done.clone();
         let started = started.clone();
         let channel = channel.clone();
-        Rc::new(move |sent: JsResult<Value>, is_return: bool| -> Value {
+        let tail = Rc::new(RefCell::new(None::<promise::PromiseHandle>));
+        Rc::new(move |sent: JsResult<Resume>| -> Value {
             let state = state.clone();
             let done = done.clone();
             let started = started.clone();
             let channel = channel.clone();
+            let tail = tail.clone();
+            // Publish this request before polling JS that may enqueue another one.
+            let gate = promise::PromiseHandle::default();
+            let previous = tail.borrow_mut().replace(gate.clone());
             promise::spawn(async move {
-                if done.get() {
-                    if is_return {
-                        return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
-                    }
-                    return match sent {
-                        Ok(_) => Ok(iter_result(Value::Undefined, true)),
-                        Err(e) => Err(e),
-                    };
+                if let Some(previous) = previous {
+                    promise::await_value(Value::Promise(previous)).await?;
                 }
-                if !started.replace(true) {
-                    if is_return {
+                let result = async {
+                    if done.get() {
+                        return completed_async(sent).await;
+                    }
+                    if started.replace(true) {
+                        *channel.sent.borrow_mut() = Some(sent);
+                    } else if !matches!(sent, Ok(Resume::Next(_))) {
                         done.set(true);
                         *state.borrow_mut() = None;
-                        return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
+                        return completed_async(sent).await;
                     }
-                    if let Err(e) = sent {
-                        done.set(true);
-                        *state.borrow_mut() = None;
-                        return Err(e);
-                    }
-                } else if is_return {
-                    done.set(true);
-                    *state.borrow_mut() = None;
-                    return Ok(iter_result(sent.unwrap_or(Value::Undefined), true));
-                } else {
-                    *channel.sent.borrow_mut() = Some(sent);
-                }
 
-                struct PollGenStep {
-                    state: Rc<RefCell<Option<Pin<Box<dyn Future<Output = JsResult<Value>>>>>>>,
-                    done: Rc<Cell<bool>>,
-                    channel: Rc<GeneratorChannel>,
-                }
-                impl Future for PollGenStep {
-                    type Output = JsResult<Value>;
-                    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-                        *self.channel.yielded.borrow_mut() = None;
-                        let mut fut_opt = self.state.borrow_mut().take();
-                        let Some(mut fut) = fut_opt.take() else {
-                            self.done.set(true);
-                            return Poll::Ready(Ok(iter_result(Value::Undefined, true)));
-                        };
-                        match fut.as_mut().poll(cx) {
+                    poll_fn(|cx| {
+                        let mut future = state.borrow_mut().take().expect("generator is suspended");
+                        match future.as_mut().poll(cx) {
                             Poll::Pending => {
-                                *self.state.borrow_mut() = Some(fut);
-                                if let Some(val) = self.channel.yielded.borrow_mut().take() {
-                                    Poll::Ready(Ok(iter_result(val, false)))
-                                } else {
-                                    Poll::Pending
-                                }
+                                *state.borrow_mut() = Some(future);
+                                channel.yielded.borrow_mut().take().map_or(Poll::Pending, |result| {
+                                    Poll::Ready(Ok(result))
+                                })
                             }
-                            Poll::Ready(Ok(val)) => {
-                                self.done.set(true);
-                                Poll::Ready(Ok(iter_result(val, true)))
-                            }
-                            Poll::Ready(Err(err)) => {
-                                self.done.set(true);
-                                Poll::Ready(Err(err))
+                            Poll::Ready(result) => {
+                                done.set(true);
+                                Poll::Ready(result.map(|value| iter_result(value, true)))
                             }
                         }
-                    }
+                    }).await
+                }.await;
+                if tail.borrow().as_ref().is_some_and(|last| last.same(&gate)) {
+                    *tail.borrow_mut() = None;
                 }
-                PollGenStep { state, done, channel }.await
+                gate.finish(Ok(Value::Undefined));
+                result
             })
         })
     };
@@ -260,14 +335,14 @@ pub fn spawn_async_generator(
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
-                Ok(step_next(Ok(args.first().cloned().unwrap_or(Value::Undefined)), false))
+                Ok(step_next(Ok(Resume::Next(args.first().cloned().unwrap_or(Value::Undefined)))))
             }).with_builtin_signature("next", 1),
         );
         let step_ret = step.clone();
         s.insert_hidden(
             JsText::Owned(Rc::new("return".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
-                Ok(step_ret(Ok(args.first().cloned().unwrap_or(Value::Undefined)), true))
+                Ok(step_ret(Ok(Resume::Return(args.first().cloned().unwrap_or(Value::Undefined)))))
             }).with_builtin_signature("return", 1),
         );
         let step_throw = step;
@@ -275,7 +350,7 @@ pub fn spawn_async_generator(
             JsText::Owned(Rc::new("throw".encode_utf16().collect())),
             Value::compiled_function(false, move |_, _, args| {
                 let err = args.first().cloned().unwrap_or(Value::Undefined);
-                Ok(step_throw(Err(JsError::Thrown(err)), false))
+                Ok(step_throw(Err(JsError::Thrown(err))))
             }).with_builtin_signature("throw", 1),
         );
         s.symbols.get_or_insert_with(Default::default).define_data(
