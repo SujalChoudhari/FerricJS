@@ -1,13 +1,15 @@
 use std::{
     cell::{Cell, RefCell},
     cmp::Ordering,
+    collections::VecDeque,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use super::{
     Accessor, ArrayBufferHandle, JsError, JsResult, JsText, ObjectHandle,
     ObjectStorage, PropertyAttributes, SYM_SPECIES, SYM_TO_STRING_TAG, TypedArrayHandle, Value,
-    argument, get, get_iterator, object_prototype, to_number,
+    argument, get, get_iterator, object_prototype, promise, to_number,
     to_u32, to_i32,
 };
 
@@ -64,6 +66,7 @@ pub struct ArrayBufferData {
     pub detached: Cell<bool>,
     pub max_byte_length: Option<usize>,
     pub shared: bool,
+    pub immutable: bool,
     pub properties: RefCell<ObjectStorage>,
 }
 
@@ -136,6 +139,7 @@ impl TypedArrayData {
     }
 
     pub fn write_element(&self, index: usize, value: &Value) -> JsResult<()> {
+        check_mutable(&self.buffer)?;
         if self.kind.is_bigint() {
             let bi = super::to_bigint(value.clone())?;
             if index >= self.len() || self.buffer.detached.get() {
@@ -146,10 +150,7 @@ impl TypedArrayData {
             if offset + 8 > bytes.len() {
                 return Ok(());
             }
-            let modulus = num_bigint::BigInt::from(1u128 << 64);
-            let wrapped = ((&bi % &modulus) + &modulus) % &modulus;
-            let val_u64: u64 = wrapped.try_into().unwrap_or(0);
-            bytes[offset..offset + 8].copy_from_slice(&val_u64.to_le_bytes());
+            bytes[offset..offset + 8].copy_from_slice(&bigint_low_bits(&bi).to_le_bytes());
             return Ok(());
         }
         let n = to_number(value)?;
@@ -264,9 +265,9 @@ fn js_text(s: &str) -> JsText {
     JsText::Owned(Rc::new(s.encode_utf16().collect()))
 }
 
-fn install_getter(storage: &mut ObjectStorage, name: &str, f: fn(Value) -> JsResult<Value>) {
+fn install_getter(storage: &mut ObjectStorage, name: &str, f: impl Fn(Value) -> JsResult<Value> + 'static) {
     let getter = Value::compiled_function(false, move |receiver, _, _| f(receiver))
-        .with_builtin_signature(name, 0);
+        .with_builtin_signature(&format!("get {name}"), 0);
     storage.define_accessor(
         js_text(name),
         Accessor { getter, setter: Value::Undefined },
@@ -324,8 +325,9 @@ pub fn detach_array_buffer(buf: &Value) -> JsResult<()> {
     if ab.shared {
         return Err(JsError::Thrown(Value::error("TypeError", "Cannot detach a SharedArrayBuffer")));
     }
+    check_mutable(ab)?;
     ab.detached.set(true);
-    ab.bytes.borrow_mut().clear();
+    ab.bytes.take();
     Ok(())
 }
 
@@ -363,88 +365,454 @@ pub fn typed_array_prototype(kind: TypedArrayKind) -> Value {
     }
 }
 
+// The AOT runtime materializes backing stores in memory.
+const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+fn buffer_range_error(message: &str) -> JsError {
+    JsError::Thrown(Value::error("RangeError", message))
+}
+
+fn require_buffer(receiver: &Value, shared: bool) -> JsResult<&ArrayBufferHandle> {
+    match receiver {
+        Value::ArrayBuffer(buffer) if buffer.shared == shared => Ok(buffer),
+        _ => Err(type_error(if shared { "Expected a SharedArrayBuffer" } else { "Expected an ArrayBuffer" })),
+    }
+}
+
+fn check_attached(buffer: &ArrayBufferData) -> JsResult<()> {
+    if buffer.detached.get() {
+        return Err(type_error("ArrayBuffer is detached"));
+    }
+    Ok(())
+}
+
+fn check_mutable(buffer: &ArrayBufferData) -> JsResult<()> {
+    if buffer.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
+    Ok(())
+}
+
+fn resize_buffer_bytes(bytes: &mut Vec<u8>, length: usize) -> JsResult<()> {
+    if length > MAX_BUFFER_BYTES {
+        return Err(buffer_range_error("ArrayBuffer exceeds the allocation limit"));
+    }
+    bytes.try_reserve_exact(length.saturating_sub(bytes.len()))
+        .map_err(|_| buffer_range_error("Unable to allocate ArrayBuffer"))?;
+    bytes.resize(length, 0);
+    Ok(())
+}
+
+fn allocate_buffer(
+    length: usize,
+    max_byte_length: Option<usize>,
+    shared: bool,
+    immutable: bool,
+    prototype: Value,
+) -> JsResult<Value> {
+    let mut bytes = Vec::new();
+    resize_buffer_bytes(&mut bytes, length)?;
+    Ok(buffer_from_bytes(bytes, max_byte_length, shared, immutable, prototype))
+}
+
+fn buffer_from_bytes(
+    bytes: Vec<u8>,
+    max_byte_length: Option<usize>,
+    shared: bool,
+    immutable: bool,
+    prototype: Value,
+) -> Value {
+    Value::ArrayBuffer(Rc::new(ArrayBufferData {
+        bytes: RefCell::new(bytes),
+        detached: Cell::new(false),
+        max_byte_length,
+        shared,
+        immutable,
+        properties: RefCell::new(ObjectStorage { prototype: Some(prototype), ..ObjectStorage::default() }),
+    }))
+}
+
+fn buffer_slice(receiver: Value, args: &[Value], shared: bool, immutable: bool) -> JsResult<Value> {
+    let source = require_buffer(&receiver, shared)?;
+    check_attached(source)?;
+    let length = source.byte_len();
+    let start = super::rel_index(&argument(args, 0), length)?;
+    let end = end_index(args, 1, length)?;
+    let count = end.saturating_sub(start);
+    if immutable {
+        check_attached(source)?;
+        if source.byte_len() < end {
+            return Err(buffer_range_error("ArrayBuffer shrank during sliceToImmutable"));
+        }
+        let result = allocate_buffer(count, None, false, true, array_buffer_prototype())?;
+        if count > 0 {
+            require_buffer(&result, false)?.bytes.borrow_mut()
+                .copy_from_slice(&source.bytes.borrow()[start..end]);
+        }
+        return Ok(result);
+    }
+
+    let default_ctor = if shared { shared_array_buffer_function() } else { array_buffer_function() };
+    let ctor = super::promise::species_constructor(&receiver, default_ctor)?;
+    let result = ctor.construct(&[Value::Number(count as f64)])?;
+    let target = require_buffer(&result, shared)?;
+    check_attached(target)?;
+    check_mutable(target)?;
+    if Rc::ptr_eq(source, target) || target.byte_len() < count {
+        return Err(type_error("Invalid ArrayBuffer slice result"));
+    }
+    check_attached(source)?;
+    let copy_end = end.min(source.byte_len());
+    if copy_end > start {
+        target.bytes.borrow_mut()[..copy_end - start]
+            .copy_from_slice(&source.bytes.borrow()[start..copy_end]);
+    }
+    Ok(result)
+}
+
+fn buffer_transfer(receiver: Value, args: &[Value], preserve_resizability: bool, immutable: bool) -> JsResult<Value> {
+    let source = require_buffer(&receiver, false)?;
+    let length = match argument(args, 0) {
+        Value::Undefined => source.byte_len(),
+        length => super::to_index(&length)? as usize,
+    };
+    check_attached(source)?;
+    check_mutable(source)?;
+    let max = source.max_byte_length.filter(|_| preserve_resizability);
+    if max.is_some_and(|max| length > max) {
+        return Err(buffer_range_error("New length exceeds maxByteLength"));
+    }
+    let prototype = array_buffer_prototype();
+    resize_buffer_bytes(&mut source.bytes.borrow_mut(), length)?;
+    let bytes = source.bytes.take();
+    source.detached.set(true);
+    Ok(buffer_from_bytes(bytes, max, false, immutable, prototype))
+}
+
+struct AtomicWaiter {
+    buffer: ArrayBufferHandle,
+    offset: usize,
+    deadline: Option<Instant>,
+    promise: promise::PromiseHandle,
+}
+
+thread_local! {
+    static ATOMICS_OBJECT: Value = make_atomics_object();
+    static ATOMIC_WAITERS: RefCell<VecDeque<AtomicWaiter>> = RefCell::default();
+}
+
+pub fn atomics_object() -> Value {
+    ATOMICS_OBJECT.with(Clone::clone)
+}
+
+fn atomic_status(status: &str) -> Value {
+    Value::Text(js_text(status))
+}
+
+pub(super) fn expire_atomic_waiters() -> (bool, Option<Instant>) {
+    let now = Instant::now();
+    let (mut expired, next_deadline) = ATOMIC_WAITERS.with(|waiters| {
+        let mut expired = Vec::new();
+        let mut next_deadline = None;
+        waiters.borrow_mut().retain(|waiter| {
+            if let Some(deadline) = waiter.deadline {
+                if deadline <= now {
+                    expired.push((deadline, waiter.promise.clone()));
+                    return false;
+                }
+                next_deadline = Some(next_deadline.map_or(deadline, |next: Instant| next.min(deadline)));
+            }
+            true
+        });
+        (expired, next_deadline)
+    });
+    let settled = !expired.is_empty();
+    expired.sort_by_key(|(deadline, _)| *deadline);
+    for (_, promise) in expired {
+        promise::enqueue(move || promise.finish(Ok(atomic_status("timed-out"))));
+    }
+    (settled, next_deadline)
+}
+
+#[derive(Clone, Copy)]
+enum AtomicAccess {
+    Read,
+    Write,
+    Wait,
+    Notify,
+}
+
+fn validate_atomic_access(args: &[Value], access: AtomicAccess) -> JsResult<(TypedArrayHandle, usize)> {
+    use TypedArrayKind::*;
+    let array = require_typed_array(&argument(args, 0))?.clone();
+    let length = array.validate()?;
+    let valid_kind = match access {
+        AtomicAccess::Wait | AtomicAccess::Notify => matches!(array.kind, Int32 | BigInt64),
+        _ => !matches!(array.kind, Uint8Clamped | Float16 | Float32 | Float64),
+    };
+    if !valid_kind {
+        return Err(type_error("Invalid TypedArray kind for Atomics"));
+    }
+    if matches!(access, AtomicAccess::Write) {
+        check_mutable(&array.buffer)?;
+    }
+    if matches!(access, AtomicAccess::Wait) && !array.buffer.shared {
+        return Err(type_error("Atomics.wait and waitAsync require a SharedArrayBuffer"));
+    }
+    let index = super::to_index(&argument(args, 1))? as usize;
+    if index >= length {
+        return Err(buffer_range_error("Atomics index out of bounds"));
+    }
+    Ok((array, index))
+}
+
+fn read_atomic_element(array: &TypedArrayData, index: usize) -> JsResult<Value> {
+    array.read_element(index).ok_or_else(|| type_error("Atomics index is no longer valid"))
+}
+
+fn atomic_operand(kind: TypedArrayKind, value: Value) -> JsResult<Value> {
+    if kind.is_bigint() {
+        Ok(Value::BigInt(Rc::new(super::to_bigint(value)?)))
+    } else {
+        let number = to_number(&value)?;
+        Ok(Value::Number(if number.is_nan() || number == 0.0 { 0.0 } else { number.trunc() }))
+    }
+}
+
+fn bigint_low_bits(value: &num_bigint::BigInt) -> u64 {
+    let magnitude = value.iter_u64_digits().next().unwrap_or(0);
+    if value.sign() == num_bigint::Sign::Minus {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
+}
+
+fn wrapped_atomic_operand(kind: TypedArrayKind, value: Value) -> JsResult<Value> {
+    if kind.is_bigint() {
+        let value = super::to_bigint(value)?;
+        let bits = bigint_low_bits(&value);
+        let wrapped = if kind == TypedArrayKind::BigInt64 {
+            num_bigint::BigInt::from(bits as i64)
+        } else {
+            num_bigint::BigInt::from(bits)
+        };
+        return Ok(Value::BigInt(Rc::new(wrapped)));
+    }
+    let bits = to_i32(to_number(&value)?);
+    let number = match kind {
+        TypedArrayKind::Int8 => f64::from(bits as i8),
+        TypedArrayKind::Uint8 => f64::from(bits as u8),
+        TypedArrayKind::Int16 => f64::from(bits as i16),
+        TypedArrayKind::Uint16 => f64::from(bits as u16),
+        TypedArrayKind::Uint32 => f64::from(bits as u32),
+        _ => f64::from(bits),
+    };
+    Ok(Value::Number(number))
+}
+
+fn atomic_wait(args: &[Value], asynchronous: bool) -> JsResult<Value> {
+    let (array, index) = validate_atomic_access(args, AtomicAccess::Wait)?;
+    let expected = wrapped_atomic_operand(array.kind, argument(args, 2))?;
+    let timeout = to_number(&argument(args, 3))?;
+    let timeout = if timeout.is_nan() { f64::INFINITY } else { timeout.max(0.0) };
+    let actual = read_atomic_element(&array, index)?;
+    let status = if !actual.equals(&expected) {
+        Some("not-equal")
+    } else if timeout == 0.0 {
+        Some("timed-out")
+    } else {
+        None
+    };
+    let duration = Duration::try_from_secs_f64(timeout / 1000.0).ok();
+    if !asynchronous {
+        if let Some(status) = status {
+            return Ok(atomic_status(status));
+        }
+        if let Some(duration) = duration {
+            std::thread::sleep(duration);
+            return Ok(atomic_status("timed-out"));
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    let (pending, value) = if let Some(status) = status {
+        (false, atomic_status(status))
+    } else {
+        let promise = promise::PromiseHandle::default();
+        ATOMIC_WAITERS.with(|waiters| waiters.borrow_mut().push_back(AtomicWaiter {
+            buffer: array.buffer.clone(),
+            offset: array.byte_offset + index * array.kind.element_size(),
+            deadline: duration.and_then(|duration| Instant::now().checked_add(duration)),
+            promise: promise.clone(),
+        }));
+        (true, Value::Promise(promise))
+    };
+    let result = Value::object();
+    if let Value::Object(storage) = &result {
+        let mut storage = storage.borrow_mut();
+        storage.insert(js_text("async"), Value::Bool(pending));
+        storage.insert(js_text("value"), value);
+    }
+    Ok(result)
+}
+
+fn atomic_notify(args: &[Value]) -> JsResult<Value> {
+    let (array, index) = validate_atomic_access(args, AtomicAccess::Notify)?;
+    let mut count = match argument(args, 2) {
+        Value::Undefined => usize::MAX,
+        count => to_number(&count)?.trunc() as usize,
+    };
+    if !array.buffer.shared {
+        return Ok(Value::Number(0.0));
+    }
+    expire_atomic_waiters();
+    let offset = array.byte_offset + index * array.kind.element_size();
+    let notified = ATOMIC_WAITERS.with(|waiters| {
+        let mut notified = Vec::new();
+        waiters.borrow_mut().retain(|waiter| {
+            if count > 0 && waiter.offset == offset && Rc::ptr_eq(&waiter.buffer, &array.buffer) {
+                count -= 1;
+                notified.push(waiter.promise.clone());
+                return false;
+            }
+            true
+        });
+        notified
+    });
+    let count = notified.len();
+    for promise in notified {
+        promise::enqueue(move || promise.finish(Ok(atomic_status("ok"))));
+    }
+    Ok(Value::Number(count as f64))
+}
+
+fn make_atomics_object() -> Value {
+    let mut object = ObjectStorage { prototype: Some(object_prototype()), ..Default::default() };
+    object.set_to_string_tag("Atomics");
+    object.insert_hidden(js_text("load"), Value::compiled_function(false, |_, _, args| {
+        let (array, index) = validate_atomic_access(args, AtomicAccess::Read)?;
+        read_atomic_element(&array, index)
+    }).with_builtin_signature("load", 2));
+    object.insert_hidden(js_text("store"), Value::compiled_function(false, |_, _, args| {
+        let (array, index) = validate_atomic_access(args, AtomicAccess::Write)?;
+        let value = atomic_operand(array.kind, argument(args, 2))?;
+        read_atomic_element(&array, index)?;
+        array.write_element(index, &value)?;
+        Ok(value)
+    }).with_builtin_signature("store", 3));
+    object.insert_hidden(js_text("exchange"), Value::compiled_function(false, |_, _, args| {
+        let (array, index) = validate_atomic_access(args, AtomicAccess::Write)?;
+        let value = atomic_operand(array.kind, argument(args, 2))?;
+        let old = read_atomic_element(&array, index)?;
+        array.write_element(index, &value)?;
+        Ok(old)
+    }).with_builtin_signature("exchange", 3));
+    object.insert_hidden(js_text("compareExchange"), Value::compiled_function(false, |_, _, args| {
+        let (array, index) = validate_atomic_access(args, AtomicAccess::Write)?;
+        let expected = wrapped_atomic_operand(array.kind, argument(args, 2))?;
+        let replacement = atomic_operand(array.kind, argument(args, 3))?;
+        let old = read_atomic_element(&array, index)?;
+        if old.equals(&expected) {
+            array.write_element(index, &replacement)?;
+        }
+        Ok(old)
+    }).with_builtin_signature("compareExchange", 4));
+    for (name, op) in [("add", 0), ("sub", 1), ("and", 2), ("or", 3), ("xor", 4)] {
+        object.insert_hidden(js_text(name), Value::compiled_function(false, move |_, _, args| {
+            let (array, index) = validate_atomic_access(args, AtomicAccess::Write)?;
+            let rhs = atomic_operand(array.kind, argument(args, 2))?;
+            let old = read_atomic_element(&array, index)?;
+            let next = if let (Value::BigInt(a), Value::BigInt(b)) = (&old, &rhs) {
+                let result = match op { 0 => &**a + &**b, 1 => &**a - &**b, 2 => &**a & &**b, 3 => &**a | &**b, _ => &**a ^ &**b };
+                Value::BigInt(Rc::new(result))
+            } else {
+                let a = to_i32(to_number(&old)?);
+                let b = to_i32(to_number(&rhs)?);
+                let result = match op { 0 => a.wrapping_add(b), 1 => a.wrapping_sub(b), 2 => a & b, 3 => a | b, _ => a ^ b };
+                Value::Number(f64::from(result))
+            };
+            array.write_element(index, &next)?;
+            Ok(old)
+        }).with_builtin_signature(name, 3));
+    }
+    object.insert_hidden(js_text("isLockFree"), Value::compiled_function(false, |_, _, args| {
+        let size = to_number(&argument(args, 0))?;
+        Ok(Value::Bool(matches!(size as i64, 1 | 2 | 4 | 8)))
+    }).with_builtin_signature("isLockFree", 1));
+    for (name, asynchronous) in [("wait", false), ("waitAsync", true)] {
+        object.insert_hidden(js_text(name), Value::compiled_function(false, move |_, _, args| {
+            atomic_wait(args, asynchronous)
+        }).with_builtin_signature(name, 4));
+    }
+    object.insert_hidden(js_text("notify"), Value::compiled_function(false, |_, _, args| {
+        atomic_notify(args)
+    }).with_builtin_signature("notify", 3));
+    object.insert_hidden(js_text("pause"), Value::compiled_function(false, |_, _, _| Ok(Value::Undefined))
+        .with_builtin_signature("pause", 0));
+    Value::Object(Rc::new(RefCell::new(object)))
+}
+
 fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
     let name = if shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
     let mut proto = ObjectStorage {
         prototype: Some(object_prototype()),
         ..ObjectStorage::default()
     };
-    install_getter(&mut proto, "byteLength", |receiver| {
-        let Value::ArrayBuffer(buf) = receiver else {
-            return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.byteLength requires an ArrayBuffer")));
+    install_getter(&mut proto, "byteLength", move |receiver| {
+        Ok(Value::Number(require_buffer(&receiver, shared)?.byte_len() as f64))
+    });
+    install_getter(&mut proto, "maxByteLength", move |receiver| {
+        let buffer = require_buffer(&receiver, shared)?;
+        let length = if buffer.detached.get() { 0 } else {
+            buffer.max_byte_length.unwrap_or_else(|| buffer.byte_len())
         };
-        Ok(Value::Number(buf.byte_len() as f64))
+        Ok(Value::Number(length as f64))
+    });
+    install_getter(&mut proto, if shared { "growable" } else { "resizable" }, move |receiver| {
+        Ok(Value::Bool(require_buffer(&receiver, shared)?.max_byte_length.is_some()))
     });
     proto.insert_hidden(
         js_text("slice"),
-        Value::compiled_function(false, |receiver, _, args| {
-            let Value::ArrayBuffer(buf) = receiver else {
-                return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.slice requires an ArrayBuffer")));
-            };
-            if buf.detached.get() {
-                return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
+        Value::compiled_function(false, move |receiver, _, args| buffer_slice(receiver, args, shared, false))
+            .with_builtin_signature("slice", 2),
+    );
+    let resize_name = if shared { "grow" } else { "resize" };
+    proto.insert_hidden(
+        js_text(resize_name),
+        Value::compiled_function(false, move |receiver, _, args| {
+            let buffer = require_buffer(&receiver, shared)?;
+            let max = buffer.max_byte_length.ok_or_else(|| type_error("ArrayBuffer has fixed length"))?;
+            let length = super::to_index(&argument(args, 0))? as usize;
+            check_attached(buffer)?;
+            if length > max || (shared && length < buffer.byte_len()) {
+                return Err(buffer_range_error("Invalid new ArrayBuffer length"));
             }
-            let len = buf.bytes.borrow().len() as i64;
-            let rel_start = to_number(&argument(args, 0))?.trunc() as i64;
-            let start = if rel_start < 0 { (len + rel_start).max(0) } else { rel_start.min(len) } as usize;
-            let rel_end = match args.get(1) {
-                None | Some(Value::Undefined) => len,
-                Some(v) => to_number(v)?.trunc() as i64,
-            };
-            let end = if rel_end < 0 { (len + rel_end).max(0) } else { rel_end.min(len) } as usize;
-            let slice = if end > start { buf.bytes.borrow()[start..end].to_vec() } else { Vec::new() };
-            let proto_val = if buf.shared { shared_array_buffer_prototype() } else { array_buffer_prototype() };
-            Ok(Value::ArrayBuffer(Rc::new(ArrayBufferData {
-                bytes: RefCell::new(slice),
-                detached: Cell::new(false),
-                max_byte_length: None,
-                shared: buf.shared,
-                properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
-            })))
-        }).with_builtin_signature("slice", 2),
+            resize_buffer_bytes(&mut buffer.bytes.borrow_mut(), length)?;
+            Ok(Value::Undefined)
+        }).with_builtin_signature(resize_name, 1),
     );
     if !shared {
         install_getter(&mut proto, "detached", |receiver| {
-            let Value::ArrayBuffer(buf) = receiver else {
-                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.detached requires an ArrayBuffer")));
-            };
-            Ok(Value::Bool(buf.detached.get()))
+            Ok(Value::Bool(require_buffer(&receiver, false)?.detached.get()))
         });
-        install_getter(&mut proto, "resizable", |receiver| {
-            let Value::ArrayBuffer(buf) = receiver else {
-                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.resizable requires an ArrayBuffer")));
-            };
-            Ok(Value::Bool(buf.max_byte_length.is_some()))
+        install_getter(&mut proto, "immutable", |receiver| {
+            Ok(Value::Bool(require_buffer(&receiver, false)?.immutable))
         });
-        install_getter(&mut proto, "maxByteLength", |receiver| {
-            let Value::ArrayBuffer(buf) = receiver else {
-                return Err(JsError::Thrown(Value::error("TypeError", "get ArrayBuffer.prototype.maxByteLength requires an ArrayBuffer")));
-            };
-            if buf.detached.get() {
-                return Ok(Value::Number(0.0));
-            }
-            Ok(Value::Number(buf.max_byte_length.unwrap_or_else(|| buf.bytes.borrow().len()) as f64))
-        });
-        proto.insert_hidden(
-            js_text("resize"),
-            Value::compiled_function(false, |receiver, _, args| {
-                let Value::ArrayBuffer(buf) = receiver else {
-                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer.prototype.resize requires an ArrayBuffer")));
-                };
-                let Some(max_len) = buf.max_byte_length else {
-                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is not resizable")));
-                };
-                if buf.detached.get() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "ArrayBuffer is detached")));
-                }
-                let new_len = super::to_index(&argument(args, 0))? as usize;
-                if new_len > max_len {
-                    return Err(JsError::Thrown(Value::error("RangeError", "New length exceeds maxByteLength")));
-                }
-                buf.bytes.borrow_mut().resize(new_len, 0);
-                Ok(Value::Undefined)
-            }).with_builtin_signature("resize", 1),
-        );
+        for (name, preserve, immutable) in [
+            ("transfer", true, false),
+            ("transferToFixedLength", false, false),
+            ("transferToImmutable", false, true),
+        ] {
+            proto.insert_hidden(js_text(name),
+                Value::compiled_function(false, move |receiver, _, args| buffer_transfer(receiver, args, preserve, immutable))
+                    .with_builtin_signature(name, 0));
+        }
+        proto.insert_hidden(js_text("sliceToImmutable"),
+            Value::compiled_function(false, |receiver, _, args| buffer_slice(receiver, args, false, true))
+                .with_builtin_signature("sliceToImmutable", 2));
     }
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_TO_STRING_TAG,
@@ -470,15 +838,19 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
                 Some(max_len)
             }
         } else { None };
-        let proto_val = if shared { shared_array_buffer_prototype() } else { array_buffer_prototype() };
-        Ok(Value::ArrayBuffer(Rc::new(ArrayBufferData {
-            bytes: RefCell::new(vec![0u8; byte_len]),
-            detached: Cell::new(false),
-            max_byte_length,
-            shared,
-            properties: RefCell::new(ObjectStorage { prototype: Some(proto_val), ..ObjectStorage::default() }),
-        })))
-    }).with_builtin_signature(name, 1);
+        let candidate = get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+        let prototype = if candidate.is_object() {
+            candidate
+        } else if shared {
+            shared_array_buffer_prototype()
+        } else {
+            array_buffer_prototype()
+        };
+        if max_byte_length.is_some_and(|max| max > MAX_BUFFER_BYTES) {
+            return Err(buffer_range_error("ArrayBuffer exceeds the allocation limit"));
+        }
+        allocate_buffer(byte_len, max_byte_length, shared, false, prototype)
+    }).with_self_allocating_constructor().with_builtin_signature(name, 1);
 
     if let Value::Function(function) = &mut ctor {
         let mut props = function.properties.borrow_mut();
@@ -486,6 +858,15 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
             JsText::Static(super::PROTOTYPE_KEY),
             Value::Object(proto_handle.clone()),
             PropertyAttributes { writable: false, enumerable: false, configurable: false },
+        );
+        props.symbols.get_or_insert_with(Default::default).define_accessor(
+            SYM_SPECIES,
+            Accessor {
+                getter: Value::compiled_function(false, |receiver, _, _| Ok(receiver))
+                    .with_builtin_signature("get [Symbol.species]", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
         );
         if !shared {
             props.insert_hidden(
@@ -596,6 +977,7 @@ fn copy_elements(
     if count == 0 {
         return Ok(());
     }
+    check_mutable(&target.buffer)?;
     let shared_buffer = Rc::ptr_eq(&source.buffer, &target.buffer);
     if source.kind == target.kind {
         let size = source.kind.element_size();
@@ -630,6 +1012,7 @@ fn copy_elements(
 
 fn typed_array_set(receiver: Value, _: Value, args: &[Value]) -> JsResult<Value> {
     let target = require_typed_array(&receiver)?;
+    check_mutable(&target.buffer)?;
     let offset = typed_array_offset(&argument(args, 1))?;
     let target_len = target.validate()?;
     let source = super::object_receiver(argument(args, 0))?;
@@ -737,6 +1120,7 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
     install(proto, "set", 1, typed_array_set);
     install(proto, "fill", 1, |receiver, _, args| {
         let array = require_typed_array(&receiver)?;
+        check_mutable(&array.buffer)?;
         let len = array.validate()?;
         let value = numeric_element(array.kind, argument(args, 0))?;
         let start = super::rel_index(&argument(args, 1), len)?;
@@ -748,6 +1132,7 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
     });
     install(proto, "copyWithin", 2, |receiver, _, args| {
         let array = require_typed_array(&receiver)?;
+        check_mutable(&array.buffer)?;
         let len = array.validate()?;
         let target = super::rel_index(&argument(args, 0), len)?;
         let start = super::rel_index(&argument(args, 1), len)?;
@@ -824,11 +1209,14 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
     }
     for (name, copy) in [("sort", false), ("toSorted", true)] {
         install(proto, name, 1, move |receiver, _, args| {
+            let source = require_typed_array(&receiver)?;
+            if !copy {
+                check_mutable(&source.buffer)?;
+            }
             let comparator = argument(args, 0);
             if !matches!(comparator, Value::Undefined) && !comparator.is_callable() {
                 return Err(type_error("TypedArray comparator must be callable"));
             }
-            let source = require_typed_array(&receiver)?;
             let len = source.validate()?;
             let target = if copy { same_type_array(source.kind, len)? } else { source.clone() };
             let mut values: Vec<_> = (0..len).map(|i| source.read_element(i).unwrap()).collect();
@@ -1056,6 +1444,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                         detached: Cell::new(false),
                         max_byte_length: None,
                         shared: false,
+                        immutable: false,
                         properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
                     });
                     let ta = Rc::new(TypedArrayData {
@@ -1088,6 +1477,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                         detached: Cell::new(false),
                         max_byte_length: None,
                         shared: false,
+                        immutable: false,
                         properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
                     });
                     let ta = Rc::new(TypedArrayData {
@@ -1112,6 +1502,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                         detached: Cell::new(false),
                         max_byte_length: None,
                         shared: false,
+                        immutable: false,
                         properties: RefCell::new(ObjectStorage { prototype: Some(array_buffer_prototype()), ..ObjectStorage::default() }),
                     });
                     Ok(Value::TypedArray(Rc::new(TypedArrayData {
@@ -1205,6 +1596,7 @@ fn make_data_view_intrinsics() -> (ObjectHandle, Value) {
         let Value::DataView(dv) = r else {
             return Err(JsError::Thrown(Value::error("TypeError", format!("DataView.prototype.{name} requires a DataView"))));
         };
+        check_mutable(&dv.buffer)?;
         let off = super::to_index(&argument(args, 0))? as usize;
         let val = argument(args, 1);
         let le = args.get(2).is_some_and(Value::truthy);

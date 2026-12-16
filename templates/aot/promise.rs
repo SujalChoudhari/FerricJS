@@ -27,8 +27,16 @@ pub(super) fn enqueue(job: impl FnOnce() + 'static) {
 }
 
 pub fn drain_jobs() {
-    while let Some(job) = JOBS.with(|jobs| jobs.borrow_mut().pop_front()) {
-        job();
+    loop {
+        if let Some(job) = JOBS.with(|jobs| jobs.borrow_mut().pop_front()) {
+            job();
+            continue;
+        }
+        let (settled, next_deadline) = super::typed_array::expire_atomic_waiters();
+        if !settled {
+            let Some(deadline) = next_deadline else { break };
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
     }
 }
 
@@ -329,7 +337,7 @@ fn new_promise_capability(ctor: &Value) -> JsResult<(Value, Value, Value)> {
     Ok((p, res, rej))
 }
 
-fn species_constructor(obj: &Value, default_ctor: Value) -> JsResult<Value> {
+pub(super) fn species_constructor(obj: &Value, default_ctor: Value) -> JsResult<Value> {
     let ctor = get(obj, &Value::static_text(super::CONSTRUCTOR_KEY))?;
     if matches!(ctor, Value::Undefined) {
         return Ok(default_ctor);

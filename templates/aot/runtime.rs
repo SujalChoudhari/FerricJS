@@ -1659,7 +1659,7 @@ pub fn global_this() -> Value {
                     ("RegExp", regexp::regexp_function()),
                     ("Date", date::date_function()),
                     ("Promise", promise::promise_function()),
-                    ("Atomics", extras::atomics_object()),
+                    ("Atomics", typed_array::atomics_object()),
                     ("Iterator", extras::iterator_function()),
                     ("DisposableStack", extras::disposable_stack_function()),
                     ("AsyncDisposableStack", extras::async_disposable_stack_function()),
@@ -3911,7 +3911,10 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
                 .transpose(),
             Value::TypedArray(ta) => {
                 if let Some(idx) = index(key) {
-                    return Ok(ta.read_element(idx).map(|value| OwnProperty::new(value, true, true, true)));
+                    return Ok(ta.read_element(idx).map(|value| {
+                        let mutable = !ta.buffer.immutable;
+                        OwnProperty::new(value, mutable, true, mutable)
+                    }));
                 }
                 stored_property(&ta.properties.borrow(), key)
             }
@@ -4195,6 +4198,11 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
     if let (Value::TypedArray(array), OwnedPropKey::Text(text)) = (target, &key)
         && let Some(index) = index(text)
     {
+        if array.buffer.immutable {
+            return Ok(own_property_key(target, key.as_ref())?.is_some_and(|current| {
+                descriptor_compatible(&current, &update.complete(Some(&current)))
+            }));
+        }
         if array.read_element(index).is_none() || update.configurable == Some(false)
             || update.enumerable == Some(false) || update.writable == Some(false)
             || update.getter.is_some() || update.setter.is_some()

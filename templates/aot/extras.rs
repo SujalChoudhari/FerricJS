@@ -127,7 +127,6 @@ fn get_iterator_flattenable(obj: &Value, allow_strings: bool) -> JsResult<super:
 }
 
 thread_local! {
-    static ATOMICS_OBJECT: Value = make_atomics_object();
     static ASYNC_ITERATOR_PROTOTYPE: Value = make_async_iterator_prototype();
     static WRAP_FOR_VALID_ITERATOR_PROTOTYPE: Value = make_wrap_for_valid_iterator_prototype();
     static ITERATOR_INTRINSICS: (ObjectHandle, Value) = make_iterator_intrinsics();
@@ -135,7 +134,6 @@ thread_local! {
     static ASYNC_DISPOSABLE_STACK_INTRINSICS: (ObjectHandle, Value) = make_disposable_stack_intrinsics(true);
 }
 
-pub fn atomics_object() -> Value { ATOMICS_OBJECT.with(Clone::clone) }
 pub fn iterator_function() -> Value { ITERATOR_INTRINSICS.with(|(_, c)| c.clone()) }
 pub(super) fn tagged_iterator_prototype(tag: &str) -> Value {
     let mut storage = ObjectStorage { prototype: Some(iterator_prototype()), ..Default::default() };
@@ -143,89 +141,12 @@ pub(super) fn tagged_iterator_prototype(tag: &str) -> Value {
     Value::Object(Rc::new(RefCell::new(storage)))
 }
 
+pub use super::typed_array::atomics_object;
+
 pub fn iterator_prototype() -> Value { ITERATOR_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
 pub fn async_iterator_prototype() -> Value { ASYNC_ITERATOR_PROTOTYPE.with(Clone::clone) }
 pub fn disposable_stack_function() -> Value { DISPOSABLE_STACK_INTRINSICS.with(|(_, c)| c.clone()) }
 pub fn async_disposable_stack_function() -> Value { ASYNC_DISPOSABLE_STACK_INTRINSICS.with(|(_, c)| c.clone()) }
-
-fn validate_atomic_access(args: &[Value]) -> JsResult<(super::TypedArrayHandle, usize)> {
-    let Value::TypedArray(ta) = argument(args, 0) else {
-        return Err(JsError::Thrown(Value::error("TypeError", "Atomics requires an integer TypedArray")));
-    };
-    let idx = super::to_index(&argument(args, 1))? as usize;
-    if idx >= ta.len() {
-        return Err(JsError::Thrown(Value::error("RangeError", "Atomics index out of bounds")));
-    }
-    Ok((ta, idx))
-}
-
-fn make_atomics_object() -> Value {
-    let obj = Value::object();
-    if let Value::Object(s) = &obj {
-        let mut s = s.borrow_mut();
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_TO_STRING_TAG,
-            Value::text_vec("Atomics".encode_utf16().collect()),
-            PropertyAttributes { writable: false, enumerable: false, configurable: true },
-        );
-        s.insert_hidden(js_text("load"), Value::compiled_function(false, |_, _, args| {
-            let (ta, idx) = validate_atomic_access(args)?;
-            Ok(ta.read_element(idx).unwrap_or(Value::Undefined))
-        }).with_builtin_signature("load", 2));
-        s.insert_hidden(js_text("store"), Value::compiled_function(false, |_, _, args| {
-            let (ta, idx) = validate_atomic_access(args)?;
-            let val = argument(args, 2);
-            ta.write_element(idx, &val)?;
-            Ok(ta.read_element(idx).unwrap_or(val))
-        }).with_builtin_signature("store", 3));
-        s.insert_hidden(js_text("exchange"), Value::compiled_function(false, |_, _, args| {
-            let (ta, idx) = validate_atomic_access(args)?;
-            let old = ta.read_element(idx).unwrap_or(Value::Undefined);
-            ta.write_element(idx, &argument(args, 2))?;
-            Ok(old)
-        }).with_builtin_signature("exchange", 3));
-        s.insert_hidden(js_text("compareExchange"), Value::compiled_function(false, |_, _, args| {
-            let (ta, idx) = validate_atomic_access(args)?;
-            let old = ta.read_element(idx).unwrap_or(Value::Undefined);
-            if old.equals(&argument(args, 2)) {
-                ta.write_element(idx, &argument(args, 3))?;
-            }
-            Ok(old)
-        }).with_builtin_signature("compareExchange", 4));
-        for (name, op) in [("add", 0u8), ("sub", 1), ("and", 2), ("or", 3), ("xor", 4)] {
-            s.insert_hidden(js_text(name), Value::compiled_function(false, move |_, _, args| {
-                let (ta, idx) = validate_atomic_access(args)?;
-                let old = ta.read_element(idx).unwrap_or(Value::Number(0.0));
-                let rhs = argument(args, 2);
-                let next = if ta.kind.is_bigint() {
-                    let a = super::to_bigint(old.clone())?;
-                    let b = super::to_bigint(rhs)?;
-                    let r = match op { 0 => a + b, 1 => a - b, 2 => a & b, 3 => a | b, _ => a ^ b };
-                    Value::BigInt(Rc::new(r))
-                } else {
-                    let a = super::to_i32(to_number(&old)?);
-                    let b = super::to_i32(to_number(&rhs)?);
-                    let r = match op { 0 => a.wrapping_add(b), 1 => a.wrapping_sub(b), 2 => a & b, 3 => a | b, _ => a ^ b };
-                    Value::Number(f64::from(r))
-                };
-                ta.write_element(idx, &next)?;
-                Ok(old)
-            }).with_builtin_signature(name, 3));
-        }
-        s.insert_hidden(js_text("isLockFree"), Value::compiled_function(false, |_, _, args| {
-            let size = to_number(&argument(args, 0))?;
-            Ok(Value::Bool(matches!(size as i64, 1 | 2 | 4 | 8)))
-        }).with_builtin_signature("isLockFree", 1));
-        s.insert_hidden(js_text("wait"), Value::compiled_function(false, |_, _, _| {
-            Ok(Value::text_vec("not-equal".encode_utf16().collect()))
-        }).with_builtin_signature("wait", 4));
-        s.insert_hidden(js_text("notify"), Value::compiled_function(false, |_, _, _| {
-            Ok(Value::Number(0.0))
-        }).with_builtin_signature("notify", 3));
-        s.insert_hidden(js_text("pause"), Value::compiled_function(false, |_, _, _| Ok(Value::Undefined)).with_builtin_signature("pause", 0));
-    }
-    obj
-}
 
 fn get_iterator_direct(r: &Value) -> JsResult<super::IteratorRecord> {
     if !r.is_object() {
