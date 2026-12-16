@@ -107,16 +107,6 @@ pub enum Completion {
     Continue(usize),
 }
 
-pub struct IterCloseGuard<'a>(pub &'a mut IteratorRecord);
-
-impl Drop for IterCloseGuard<'_> {
-    fn drop(&mut self) {
-        if !self.0.done {
-            let _ = self.0.close();
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Binding(Rc<RefCell<BindingState>>);
 
@@ -247,7 +237,7 @@ impl OwnedPropKey {
         }
     }
 
-    fn into_value(self) -> Value {
+    pub(crate) fn into_value(self) -> Value {
         match self {
             Self::Text(text) => Value::Text(text),
             Self::Symbol(id) => Value::Symbol(id),
@@ -6641,12 +6631,36 @@ pub struct IteratorRecord {
     pub done: bool,
 }
 
+pub struct DestructuringIterator<'a>(pub &'a mut IteratorRecord);
+
+impl Drop for DestructuringIterator<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
 impl IteratorRecord {
     pub fn from_parts(iterator: Value, next_method: Value) -> Self {
         Self { iterator, next_method, done: false }
     }
 
     pub fn step(&mut self) -> JsResult<Option<Value>> {
+        let result = self.step_inner(true);
+        if result.is_err() {
+            self.done = true;
+        }
+        result
+    }
+
+    pub fn skip(&mut self) -> JsResult<()> {
+        let result = self.step_inner(false);
+        if result.is_err() {
+            self.done = true;
+        }
+        result.map(|_| ())
+    }
+
+    fn step_inner(&mut self, read_value: bool) -> JsResult<Option<Value>> {
         if self.done {
             return Ok(None);
         }
@@ -6658,6 +6672,9 @@ impl IteratorRecord {
         if get(&result, &done_key)?.truthy() {
             self.done = true;
             return Ok(None);
+        }
+        if !read_value {
+            return Ok(Some(Value::Undefined));
         }
         let value_key = Value::text(&[118, 97, 108, 117, 101]); // "value"
         Ok(Some(get(&result, &value_key)?))
@@ -7695,9 +7712,20 @@ pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
     Ok(proto_parent)
 }
 
+pub fn derived_constructor_result(value: Value, receiver: Option<Value>) -> JsResult<Value> {
+    if value.is_object() {
+        return Ok(value);
+    }
+    if !matches!(value, Value::Undefined) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Derived constructor must return an object or undefined")));
+    }
+    receiver.ok_or_else(|| JsError::Thrown(Value::error("ReferenceError", "Must call super constructor in derived class")))
+}
+
 pub fn class_constructor(
     parent: Option<Value>,
     proto: Value,
+    derived: bool,
     body: impl Fn(Value, Value, &[Value]) -> JsResult<Value> + 'static,
 ) -> Value {
     let ctor = Value::Function(Rc::new(Callable {
@@ -7707,7 +7735,7 @@ pub fn class_constructor(
         parent,
         fixed_prototype: true,
         no_prototype: false,
-        allocates_receiver: false,
+        allocates_receiver: derived,
         generator_kind: None,
     }));
     if let Value::Function(f) = &ctor {

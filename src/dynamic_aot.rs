@@ -1731,6 +1731,12 @@ impl<'a> Compiler<'a> {
                 ";\nif !matches!(cleanup, Ok(runtime::Completion::Normal)) { completion = cleanup; }\n",
             );
         }
+        self.emit_completion_dispatch(in_function, out);
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn emit_completion_dispatch(&self, in_function: bool, out: &mut String) {
         out.push_str("match completion? {\nruntime::Completion::Normal => {},\n");
         let return_code = if self.completion_boundary.is_some() {
             "return Ok(runtime::Completion::Return(value))"
@@ -1755,8 +1761,7 @@ impl<'a> Compiler<'a> {
             }
             out.push_str("_ => unreachable!(),\n},\n");
         }
-        out.push_str("}\n}\n");
-        Ok(())
+        out.push_str("}\n");
     }
 
     fn text(&self, symbol: Sym) -> String {
@@ -3939,7 +3944,7 @@ impl<'a> Compiler<'a> {
                     format!("vec![{}]", list.join(", "))
                 };
                 format!(
-                    "{{ let super_args = {args}; let res = {super_ctor}.clone().construct_with_target(&js_new_target, &super_args)?; js_this_slot = Some(res.clone()); (std::rc::Rc::clone(&__init_fields))(&res)?; res }}"
+                    "{{ let super_args = {args}; let res = {super_ctor}.clone().construct_with_target(&js_new_target, &super_args)?; if js_this_slot.is_some() {{ return Err(runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"super constructor may only be called once\"))); }} js_this_slot = Some(res.clone()); __init_fields(&res)?; res }}"
                 )
             }
             Expression::PropertyAccess(property) => {
@@ -5084,16 +5089,37 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_property_access_assign(&self, access: &PropertyAccess, val_expr: &str, locals: &Locals, out: &mut String) -> Result<()> {
-        let PropertyAccess::Simple(simple) = access else {
-            return Err("private or super property access in destructuring is outside the native subset".into());
-        };
-        let target = self.expression(simple.target(), locals)?;
-        let key = match simple.field() {
-            PropertyAccessField::Const(name) => self.text(name.sym()),
-            PropertyAccessField::Expr(expr) => self.expression(expr, locals)?,
-        };
-        writeln!(out, "runtime::set_property(&({target}), &({key}), {val_expr}, {})?;", self.strict).unwrap();
+        out.push_str("{\n");
+        let assignment = self.emit_assignment_reference(access, val_expr, locals, out)?;
+        writeln!(out, "{assignment}\n}}").unwrap();
         Ok(())
+    }
+
+    fn emit_assignment_reference(&self, access: &PropertyAccess, value: &str, locals: &Locals, out: &mut String) -> Result<String> {
+        let property = |field: &PropertyAccessField| match field {
+            PropertyAccessField::Const(name) => Ok(self.text(name.sym())),
+            PropertyAccessField::Expr(expr) => self.expression(expr, locals),
+        };
+        Ok(match access {
+            PropertyAccess::Simple(access) => {
+                let target = self.expression(access.target(), locals)?;
+                let key = property(access.field())?;
+                writeln!(out, "let assign_target = {target}; let assign_key = {key};").unwrap();
+                format!("runtime::set_property(&assign_target, &assign_key, {value}, {})?;", self.strict)
+            }
+            PropertyAccess::Private(access) => {
+                let target = self.expression(access.target(), locals)?;
+                let id = self.private_ids.get(&access.field().description()).ok_or("undeclared private field")?;
+                writeln!(out, "let assign_target = {target};").unwrap();
+                format!("runtime::set_private_field(&assign_target, {id}, {value})?;")
+            }
+            PropertyAccess::Super(access) => {
+                let home = self.home_object.ok_or("super property write outside method")?;
+                let key = property(access.field())?;
+                writeln!(out, "let assign_target = {}; let assign_key = {key};", self.receiver).unwrap();
+                format!("runtime::super_set(&{home}, &assign_key, {value}, &assign_target, {})?;", self.strict)
+            }
+        })
     }
 
     fn emit_bind(&self, binding: &Binding, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
@@ -5115,7 +5141,7 @@ impl<'a> Compiler<'a> {
                     match elem {
                         ObjectPatternElement::SingleName { name, ident, default_init } => {
                             let key = self.property_name_expr(name, locals)?;
-                            writeln!(out, "let key_val = {key};").unwrap();
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
                             if has_rest {
                                 out.push_str("excluded_keys.push(key_val.clone());\n");
                             }
@@ -5133,7 +5159,7 @@ impl<'a> Compiler<'a> {
                         }
                         ObjectPatternElement::Pattern { name, pattern, default_init } => {
                             let key = self.property_name_expr(name, locals)?;
-                            writeln!(out, "let key_val = {key};").unwrap();
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
                             if has_rest {
                                 out.push_str("excluded_keys.push(key_val.clone());\n");
                             }
@@ -5150,31 +5176,37 @@ impl<'a> Compiler<'a> {
                         }
                         ObjectPatternElement::AssignmentPropertyAccess { name, access, default_init } => {
                             let key = self.property_name_expr(name, locals)?;
-                            writeln!(out, "let key_val = {key};").unwrap();
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
                             if has_rest {
                                 out.push_str("excluded_keys.push(key_val.clone());\n");
                             }
+                            let assignment = self.emit_assignment_reference(access, "prop_val", locals, out)?;
                             out.push_str("let mut prop_val = runtime::get(&obj_val, &key_val)?;\n");
                             if let Some(init) = default_init {
                                 let def = self.expression(init, locals)?;
                                 writeln!(out, "if matches!(prop_val, Value::Undefined) {{ prop_val = {def}; }}").unwrap();
                             }
-                            self.emit_property_access_assign(access, "prop_val", locals, out)?;
+                            writeln!(out, "{assignment}").unwrap();
                         }
                         ObjectPatternElement::AssignmentRestPropertyAccess { access } => {
+                            let assignment = self.emit_assignment_reference(access, "rest_obj", locals, out)?;
                             out.push_str("let rest_obj = Value::object();\nruntime::copy_data_properties(&rest_obj, &obj_val, &excluded_keys)?;\n");
-                            self.emit_property_access_assign(access, "rest_obj", locals, out)?;
+                            writeln!(out, "{assignment}").unwrap();
                         }
                     }
                 }
                 out.push_str("}\n");
             }
             Pattern::Array(arr_pat) => {
-                writeln!(out, "{{\nlet mut iter = runtime::get_iterator(&({val_expr}))?;").unwrap();
+                writeln!(out, "{{\nlet mut iterator = runtime::get_iterator(&({val_expr}))?;\nlet mut destructuring = runtime::DestructuringIterator(&mut iterator);\nlet iter = &mut destructuring.0;").unwrap();
+                let capture_return = self.asynchronous && self.completion_boundary.is_some();
+                if capture_return {
+                    out.push_str("let assignment = async {\n");
+                }
                 for elem in arr_pat.bindings() {
                     match elem {
                         ArrayPatternElement::Elision => {
-                            out.push_str("iter.step()?;\n");
+                            out.push_str("iter.skip()?;\n");
                         }
                         ArrayPatternElement::SingleName { ident, default_init } => {
                             out.push_str("let mut elem_val = iter.step_value()?;\n");
@@ -5198,12 +5230,13 @@ impl<'a> Compiler<'a> {
                             self.emit_bind_pattern(pattern, "elem_val", locals, mode, out)?;
                         }
                         ArrayPatternElement::PropertyAccess { access, default_init } => {
+                            let assignment = self.emit_assignment_reference(access, "elem_val", locals, out)?;
                             out.push_str("let mut elem_val = iter.step_value()?;\n");
                             if let Some(init) = default_init {
                                 let def = self.expression(init, locals)?;
                                 writeln!(out, "if matches!(elem_val, Value::Undefined) {{ elem_val = {def}; }}").unwrap();
                             }
-                            self.emit_property_access_assign(access, "elem_val", locals, out)?;
+                            writeln!(out, "{assignment}").unwrap();
                         }
                         ArrayPatternElement::SingleNameRest { ident } => {
                             out.push_str("let rest_arr = iter.step_rest()?;\n");
@@ -5214,12 +5247,18 @@ impl<'a> Compiler<'a> {
                             self.emit_bind_pattern(pattern, "rest_arr", locals, mode, out)?;
                         }
                         ArrayPatternElement::PropertyAccessRest { access } => {
+                            let assignment = self.emit_assignment_reference(access, "rest_arr", locals, out)?;
                             out.push_str("let rest_arr = iter.step_rest()?;\n");
-                            self.emit_property_access_assign(access, "rest_arr", locals, out)?;
+                            writeln!(out, "{assignment}").unwrap();
                         }
                     }
                 }
-                out.push_str("if !iter.done { iter.close()?; }\n}\n");
+                if capture_return {
+                    out.push_str("Ok::<_, runtime::JsError>(runtime::Completion::Normal)\n}.await?;\n");
+                    out.push_str("iter.close()?;\nif let runtime::Completion::Return(value) = assignment { return Ok(runtime::Completion::Return(value)); }\n}\n");
+                } else {
+                    out.push_str("iter.close()?;\n}\n");
+                }
             }
         }
         Ok(())
@@ -5270,58 +5309,88 @@ impl<'a> Compiler<'a> {
     }
 
     fn for_of_loop(&mut self, loop_: &boa_ast::statement::iteration::ForOfLoop, locals: &Locals, in_function: bool, out: &mut String) -> Result<()> {
-        let iterable = self.expression(loop_.iterable(), locals)?;
-        if loop_.r#await() {
-            writeln!(out, "{{\nlet mut iter = runtime::get_async_iterator(&({iterable}))?;").unwrap();
-        } else {
-            writeln!(out, "{{\nlet mut iter = runtime::get_iterator(&({iterable}))?;").unwrap();
-        }
-        if !loop_.r#await() {
-            out.push_str("let __iter_guard = runtime::IterCloseGuard(&mut iter);\n");
-        }
         let mut scope = locals.clone();
         let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
-        if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
-            self.record_with_bindings(bound_names(binding));
-            for sym in bound_names(binding) {
-                if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
-                    return Err("shadowed or reserved binding is outside the native subset".into());
-                }
-                scope.insert(sym, mutable);
+        let lexical = match loop_.initializer() {
+            IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => bound_names(binding),
+            _ => Vec::new(),
+        };
+        if !self.shared_bindings && !lexical.is_empty() {
+            let mut references = ReferencedNames::default();
+            let _ = loop_.iterable().visit_with(&mut references);
+            if lexical.iter().any(|name| references.bindings.contains(name)) {
+                return Err("for-of iterable references a loop lexical binding".into());
             }
         }
-        let step_call = if loop_.r#await() { "iter.step_async().await?" } else { "__iter_guard.0.step()?" };
-        writeln!(out, "'js_target{}: while let Some(elem_val) = {step_call} {{", self.control_targets.len()).unwrap();
-        match loop_.initializer() {
-            IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
-                for sym in bound_names(binding) {
-                    if self.shared_bindings {
-                        writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
-                    } else {
-                        writeln!(out, "let mut v{} = Value::Undefined;", sym.get()).unwrap();
-                    }
-                }
-                self.emit_bind(binding, "elem_val", &scope, BindMode::Initialize, out)?;
+        out.push_str("{\nlet iterable = {\n");
+        for sym in &lexical {
+            if !self.shared_bindings && (self.reserved(*sym) || self.functions.contains_key(sym)) {
+                return Err("shadowed or reserved binding is outside the native subset".into());
             }
-            IterableLoopInitializer::Var(var) => {
-                self.emit_bind(var.binding(), "elem_val", &scope, BindMode::AssignVar, out)?;
-            }
-            IterableLoopInitializer::Identifier(ident) => {
-                self.emit_bind_identifier(ident.sym(), "elem_val", &scope, BindMode::AssignExpr, out)?;
-            }
-            IterableLoopInitializer::Pattern(pattern) => {
-                self.emit_bind_pattern(pattern, "elem_val", &scope, BindMode::AssignExpr, out)?;
-            }
-            IterableLoopInitializer::Access(access) => {
-                self.emit_property_access_assign(access, "elem_val", &scope, out)?;
+            scope.insert(*sym, mutable);
+            if self.shared_bindings {
+                writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
             }
         }
-        self.loop_body(loop_.body(), &scope, in_function, out)?;
-        if loop_.r#await() {
-            out.push_str("}\nif !iter.done { iter.close_async().await?; }\n}\n");
+        self.record_with_bindings(lexical);
+        let iterable = self.expression(loop_.iterable(), if self.shared_bindings { &scope } else { locals })?;
+        writeln!(out, "{iterable} }};").unwrap();
+
+        let (get_iterator, step, close) = if loop_.r#await() {
+            ("get_async_iterator", "step_async().await", "close_async().await")
         } else {
-            out.push_str("}\nif !__iter_guard.0.done { __iter_guard.0.close()?; }\n}\n");
+            ("get_iterator", "step()", "close()")
+        };
+        let index = self.control_targets.len();
+        writeln!(out, "let mut iter = runtime::{get_iterator}(&iterable)?;").unwrap();
+        writeln!(out, "let completion = loop {{ let Some(elem_val) = iter.{step}? else {{ break Ok(runtime::Completion::Normal); }};").unwrap();
+        if self.asynchronous {
+            out.push_str("let iteration = async {\n");
+        } else {
+            out.push_str("let iteration = (|| -> JsResult<runtime::Completion> {\n");
         }
+        let boundary = self.completion_boundary.replace(index + 1);
+        let body_result = (|| -> Result<()> {
+            match loop_.initializer() {
+                IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
+                    for sym in bound_names(binding) {
+                        if self.shared_bindings {
+                            writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+                        } else {
+                            writeln!(out, "let mut v{} = Value::Undefined;", sym.get()).unwrap();
+                        }
+                    }
+                    self.emit_bind(binding, "elem_val", &scope, BindMode::Initialize, out)?;
+                }
+                IterableLoopInitializer::Var(var) => {
+                    self.emit_bind(var.binding(), "elem_val", &scope, BindMode::AssignVar, out)?;
+                }
+                IterableLoopInitializer::Identifier(ident) => {
+                    self.emit_bind_identifier(ident.sym(), "elem_val", &scope, BindMode::AssignExpr, out)?;
+                }
+                IterableLoopInitializer::Pattern(pattern) => {
+                    self.emit_bind_pattern(pattern, "elem_val", &scope, BindMode::AssignExpr, out)?;
+                }
+                IterableLoopInitializer::Access(access) => {
+                    self.emit_property_access_assign(access, "elem_val", &scope, out)?;
+                }
+            }
+            self.loop_body(loop_.body(), &scope, in_function, out)
+        })();
+        self.completion_boundary = boundary;
+        body_result?;
+        out.push_str("Ok::<_, runtime::JsError>(runtime::Completion::Normal)\n");
+        if self.asynchronous {
+            out.push_str("}.await;\n");
+        } else {
+            out.push_str("})();\n");
+        }
+        writeln!(out, "match iteration {{ Ok(runtime::Completion::Normal) | Ok(runtime::Completion::Continue({index})) => {{}},").unwrap();
+        writeln!(out, "Ok(runtime::Completion::Break({index})) => {{ iter.{close}?; break Ok(runtime::Completion::Normal); }},").unwrap();
+        writeln!(out, "Ok(other) => {{ iter.{close}?; break Ok(other); }},").unwrap();
+        writeln!(out, "Err(error) => {{ let _ = iter.{close}; break Err(error); }} }} }};").unwrap();
+        self.emit_completion_dispatch(in_function, out);
+        out.push_str("}\n");
         Ok(())
     }
 
@@ -5333,7 +5402,14 @@ impl<'a> Compiler<'a> {
         elements: &[ClassElement],
         locals: &Locals,
     ) -> Result<String> {
+        if !self.shared_bindings {
+            return Err("class elements require shared lexical bindings".into());
+        }
         let mut class_compiler = self.clone_for_body(self.receiver, self.home_object, self.super_ctor);
+        class_compiler.asynchronous = self.asynchronous;
+        class_compiler.in_async_generator = self.in_async_generator;
+        class_compiler.completion_boundary = self.completion_boundary;
+        let mut declared_private = BTreeSet::new();
         for elem in elements {
             let priv_sym = match elem {
                 ClassElement::PrivateFieldDefinition(f) | ClassElement::PrivateStaticFieldDefinition(f) => Some(f.name().description()),
@@ -5343,7 +5419,7 @@ impl<'a> Compiler<'a> {
                 },
                 _ => None,
             };
-            if let Some(sym) = priv_sym {
+            if let Some(sym) = priv_sym && declared_private.insert(sym) {
                 let id = class_compiler.next_private_id.get();
                 class_compiler.next_private_id.set(id + 1);
                 class_compiler.private_ids.insert(sym, id);
@@ -5351,6 +5427,13 @@ impl<'a> Compiler<'a> {
         }
 
         let mut code = String::from("{\n");
+        let mut class_scope = locals.clone();
+        if let Some(sym) = name {
+            class_scope.insert(sym, false);
+            class_compiler.record_with_bindings([sym]);
+            writeln!(code, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+        }
+        let locals = &class_scope;
         let has_super = super_ref.is_some();
         if let Some(super_expr) = super_ref {
             let s = class_compiler.expression(super_expr, locals)?;
@@ -5363,35 +5446,34 @@ impl<'a> Compiler<'a> {
             writeln!(code, "let ctor_parent: Option<Value> = None;").unwrap();
         }
 
-        let mut init_body = String::new();
-        for elem in elements {
-            match elem {
-                ClassElement::FieldDefinition(f) => {
-                    let key = class_compiler.property_name_expr(f.name(), locals)?;
-                    let val = match f.initializer() {
-                        Some(init) => {
-                            let fc = class_compiler.clone_for_body("target.clone()", None, None);
-                            fc.expression(init, locals)?
-                        }
-                        None => "Value::Undefined".into(),
-                    };
-                    writeln!(init_body, "runtime::define_class_field(target, runtime::property_key({key})?, {val})?;").unwrap();
+        // Resolve keys before running any field initializer or static block.
+        let mut keys = Vec::with_capacity(elements.len());
+        for (index, elem) in elements.iter().enumerate() {
+            let property = match elem {
+                ClassElement::FieldDefinition(f) | ClassElement::StaticFieldDefinition(f) => Some(f.name()),
+                ClassElement::MethodDefinition(m) => match m.name() {
+                    ClassElementName::PropertyName(name) => Some(name),
+                    ClassElementName::PrivateName(_) => None,
+                },
+                _ => None,
+            };
+            let key = match property {
+                Some(PropertyName::Computed(expr)) => {
+                    let value = class_compiler.expression(expr, locals)?;
+                    writeln!(code, "let class_key{index} = runtime::property_key({value})?;").unwrap();
+                    format!("class_key{index}.clone()")
                 }
-                ClassElement::PrivateFieldDefinition(f) => {
-                    let id = class_compiler.private_ids[&f.name().description()];
-                    let val = match f.initializer() {
-                        Some(init) => {
-                            let fc = class_compiler.clone_for_body("target.clone()", None, None);
-                            fc.expression(init, locals)?
-                        }
-                        None => "Value::Undefined".into(),
-                    };
-                    writeln!(init_body, "runtime::define_private_field(target, {id}, {val})?;").unwrap();
+                Some(PropertyName::Literal(name)) => {
+                    format!("runtime::property_key({})?", self.text(name.sym()))
                 }
-                _ => {}
-            }
+                None => String::new(),
+            };
+            keys.push(key);
         }
-        for elem in elements {
+
+        let mut init_body = String::new();
+        let mut init_refs = ReferencedNames::default();
+        for (index, elem) in elements.iter().enumerate() {
             if let ClassElement::MethodDefinition(m) = elem
                 && !m.is_static()
                 && let ClassElementName::PrivateName(p) = m.name()
@@ -5407,58 +5489,62 @@ impl<'a> Compiler<'a> {
                     FunctionKind::Method,
                     None,
                 )?;
+                self.merge_vm_usage(&mc);
+                writeln!(code, "let private_method{index} = {{ let home_object = proto.clone(); {method} }};").unwrap();
                 match m.kind() {
-                    MethodDefinitionKind::Get => {
-                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_accessor(target, {id}, {method}, true)?;").unwrap();
-                    }
-                    MethodDefinitionKind::Set => {
-                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_accessor(target, {id}, {method}, false)?;").unwrap();
+                    MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                        let getter = m.kind() == MethodDefinitionKind::Get;
+                        writeln!(init_body, "runtime::define_private_accessor(target, {id}, private_method{index}.clone(), {getter})?;").unwrap();
                     }
                     _ => {
-                        writeln!(init_body, "let home_object = proto.clone(); runtime::define_private_field(target, {id}, {method})?;").unwrap();
+                        writeln!(init_body, "runtime::define_private_field(target, {id}, private_method{index}.clone())?;").unwrap();
                     }
                 }
             }
+        }
+        let mut field_compiler = class_compiler.clone_for_body("target.clone()", Some("home_object"), None);
+        field_compiler.new_target = "Value::Undefined";
+        for (elem, key) in elements.iter().zip(&keys) {
+            let (initializer, define) = match elem {
+                ClassElement::FieldDefinition(f) => (f.initializer(), format!("runtime::define_class_field(target, {key}, ")),
+                ClassElement::PrivateFieldDefinition(f) => {
+                    let id = class_compiler.private_ids[&f.name().description()];
+                    (f.initializer(), format!("runtime::define_private_field(target, {id}, "))
+                }
+                _ => continue,
+            };
+            let value = if let Some(init) = initializer {
+                let _ = init.visit_with(&mut init_refs);
+                field_compiler.expression(init, locals)?
+            } else {
+                "Value::Undefined".into()
+            };
+            writeln!(init_body, "{define}{value})?;").unwrap();
         }
 
-        let mut init_refs = ReferencedNames::default();
-        for elem in elements {
-            match elem {
-                ClassElement::FieldDefinition(f) => {
-                    if let Some(init) = f.initializer() {
-                        let _ = init.visit_with(&mut init_refs);
-                    }
-                }
-                ClassElement::PrivateFieldDefinition(f) => {
-                    if let Some(init) = f.initializer() {
-                        let _ = init.visit_with(&mut init_refs);
-                    }
-                }
-                ClassElement::MethodDefinition(m) if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) => {
-                    let _ = m.parameters().visit_with(&mut init_refs);
-                    let _ = m.body().visit_with(&mut init_refs);
-                }
-                _ => {}
-            }
-        }
-        let mut init_clones = String::new();
+        writeln!(code, "let __init_fields = {{").unwrap();
         for object in &self.with_scopes {
-            writeln!(init_clones, "let {object} = {object}.clone();").unwrap();
+            writeln!(code, "let {object} = {object}.clone();").unwrap();
         }
+        if field_compiler.uses_ferric_vm.get() {
+            init_refs.bindings.extend(locals.keys().copied());
+        }
+        self.merge_vm_usage(&field_compiler);
         for sym in &init_refs.bindings {
-            if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
-                writeln!(init_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            if locals.contains_key(sym) {
+                writeln!(code, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
         }
-        writeln!(code, "let proto_for_init = proto.clone();").unwrap();
-        writeln!(code, "let __init_fields = std::rc::Rc::new({{ {init_clones} move |target: &Value| -> JsResult<()> {{ let proto = proto_for_init.clone(); {init_body} Ok(()) }} }});").unwrap();
+        writeln!(code, "let home_object = proto.clone();").unwrap();
+        writeln!(code, "move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }} }};").unwrap();
 
         if let Some(ctor_expr) = constructor {
             let mut cc = class_compiler.clone_for_body(
                 if has_super { "js_this_slot.clone().ok_or_else(|| runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"Must call super constructor in derived class\")))?" } else { "receiver.clone()" },
-                Some("ctor_home"),
+                Some("home_object"),
                 if has_super { Some("super_ctor") } else { None },
             );
+            cc.new_target = "js_new_target.clone()";
             let mut scope = locals.clone();
             let mut body_code = String::new();
             body_code.push_str("if matches!(new_target, Value::Undefined) { return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }\n");
@@ -5469,6 +5555,18 @@ impl<'a> Compiler<'a> {
             }
             cc.record_with_bindings(ctor_expr.parameters().as_ref().iter()
                 .flat_map(|parameter| bound_names(parameter.variable().binding())));
+            let mut ctor_refs = ReferencedNames::default();
+            let _ = ctor_expr.parameters().visit_with(&mut ctor_refs);
+            let _ = ctor_expr.body().visit_with(&mut ctor_refs);
+            if let Some(sym) = self.interner.get("arguments")
+                && ctor_refs.bindings.contains(&sym)
+                && !ctor_expr.parameters().as_ref().iter().any(|parameter| bound_names(parameter.variable().binding()).contains(&sym))
+                && !lexically_declared_names(ctor_expr.body()).contains(&sym)
+            {
+                scope.insert(sym, true);
+                cc.record_with_bindings([sym]);
+                writeln!(body_code, "let v{} = runtime::Binding::new(runtime::make_arguments_object(args, true));", sym.get()).unwrap();
+            }
             for (index, parameter) in ctor_expr.parameters().as_ref().iter().enumerate() {
                 for sym in bound_names(parameter.variable().binding()) {
                     cc.binding(&mut scope, sym, true)?;
@@ -5490,41 +5588,49 @@ impl<'a> Compiler<'a> {
                 };
                 cc.emit_bind(parameter.variable().binding(), &val_expr, &scope, BindMode::Initialize, &mut body_code)?;
             }
-            cc.declare_shared_scope(ctor_expr.body().statement_list().statements(), &mut scope, &mut body_code)?;
-            let mut mut_scope = scope.clone();
-            cc.statement_list(ctor_expr.body().statement_list().statements(), &mut mut_scope, true, &mut body_code)?;
+            let statements = ctor_expr.body().statement_list().statements();
+            let parameters = ctor_expr.parameters().as_ref().iter()
+                .flat_map(|parameter| bound_names(parameter.variable().binding()))
+                .map(|sym| (sym, true))
+                .collect();
+            cc.declare_var_scope(var_declared_names(ctor_expr.body()), statements, &parameters, &mut scope, &mut body_code)?;
+            cc.declare_shared_scope(statements, &mut scope, &mut body_code)?;
             if has_super {
-                body_code.push_str("Ok(js_this_slot.ok_or_else(|| runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"Must call super constructor in derived class\")))?)");
-            } else {
-                body_code.push_str("Ok(Value::Undefined)");
+                body_code.push_str("let result = (|| -> JsResult<Value> {\n");
             }
-            let mut ctor_refs = ReferencedNames::default();
-            let _ = ctor_expr.parameters().visit_with(&mut ctor_refs);
-            let _ = ctor_expr.body().visit_with(&mut ctor_refs);
+            cc.statement_list(statements, &mut scope, true, &mut body_code)?;
+            body_code.push_str("Ok(Value::Undefined)");
+            if has_super {
+                body_code.push_str("\n})(); runtime::derived_constructor_result(result?, js_this_slot)");
+            }
+            if cc.uses_ferric_vm.get() {
+                ctor_refs.bindings.extend(locals.keys().copied());
+            }
+            self.merge_vm_usage(&cc);
             let mut ctor_clones = String::new();
             for object in &self.with_scopes {
                 writeln!(ctor_clones, "let {object} = {object}.clone();").unwrap();
             }
             for sym in &ctor_refs.bindings {
-                if locals.contains_key(sym) && (self.shared_bindings || (!self.reserved(*sym) && !self.functions.contains_key(sym))) {
+                if locals.contains_key(sym) {
                     writeln!(ctor_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
                 }
             }
             if has_super {
                 writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
-                writeln!(code, "let ctor_home = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let home_object = proto.clone();").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), true, move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             } else {
-                writeln!(code, "let ctor_home = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); let ctor_home = ctor_home.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let home_object = proto.clone();").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), false, move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             }
         } else if has_super {
             writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), move |_, new_target, args| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), true, move |_, new_target, args| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
             writeln!(code, "let res = super_ctor_clone.clone().construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
         } else {
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), move |receiver, new_target, _| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), false, move |receiver, new_target, _| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
             writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
         }
@@ -5532,14 +5638,18 @@ impl<'a> Compiler<'a> {
         if let Some(sym) = name {
             let class_name = self.text(sym);
             writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
-            if self.shared_bindings && locals.contains_key(&sym) {
-                writeln!(code, "let v{} = runtime::Binding::new(ctor.clone());", sym.get()).unwrap();
-            }
+            writeln!(code, "v{}.initialize(ctor.clone());", sym.get()).unwrap();
         }
 
-        for elem in elements {
+        let mut static_code = String::new();
+        let mut static_compiler = class_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+        static_compiler.new_target = "Value::Undefined";
+        for (elem, key) in elements.iter().zip(&keys) {
             match elem {
                 ClassElement::MethodDefinition(m) => {
+                    if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) {
+                        continue;
+                    }
                     let target = if m.is_static() { "ctor" } else { "proto" };
                     let home_setup = if m.is_static() { "let home_object = ctor.clone();" } else { "let home_object = proto.clone();" };
                     let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
@@ -5552,15 +5662,15 @@ impl<'a> Compiler<'a> {
                         FunctionKind::Method,
                         None,
                     )?;
+                    self.merge_vm_usage(&mc);
                     let accessor = match m.kind() {
                         MethodDefinitionKind::Get => "Some(true)",
                         MethodDefinitionKind::Set => "Some(false)",
                         _ => "None",
                     };
                     match m.name() {
-                        ClassElementName::PropertyName(pname) => {
-                            let key = class_compiler.property_name_expr(pname, locals)?;
-                            writeln!(code, "{{ {home_setup} runtime::define_class_method(&{target}, runtime::property_key({key})?, {method}, {accessor})?; }}").unwrap();
+                        ClassElementName::PropertyName(_) => {
+                            writeln!(code, "{{ {home_setup} runtime::define_class_method(&{target}, {key}, {method}, {accessor})?; }}").unwrap();
                         }
                         ClassElementName::PrivateName(p) if m.is_static() => {
                             let id = class_compiler.private_ids[&p.description()];
@@ -5580,34 +5690,46 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 ClassElement::StaticFieldDefinition(f) => {
-                    let key = class_compiler.property_name_expr(f.name(), locals)?;
                     let val = match f.initializer() {
-                        Some(init) => class_compiler.clone_for_body("ctor.clone()", None, None).expression(init, locals)?,
+                        Some(init) => static_compiler.expression(init, locals)?,
                         None => "Value::Undefined".into(),
                     };
-                    writeln!(code, "runtime::define_class_field(&ctor, runtime::property_key({key})?, {val})?;").unwrap();
+                    writeln!(static_code, "runtime::define_class_field(&ctor, {key}, {val})?;").unwrap();
                 }
                 ClassElement::PrivateStaticFieldDefinition(f) => {
                     let id = class_compiler.private_ids[&f.name().description()];
                     let val = match f.initializer() {
-                        Some(init) => class_compiler.clone_for_body("ctor.clone()", None, None).expression(init, locals)?,
+                        Some(init) => static_compiler.expression(init, locals)?,
                         None => "Value::Undefined".into(),
                     };
-                    writeln!(code, "runtime::define_private_field(&ctor, {id}, {val})?;").unwrap();
+                    writeln!(static_code, "runtime::define_private_field(&ctor, {id}, {val})?;").unwrap();
                 }
                 ClassElement::StaticBlock(block) => {
-                    let mut sc = class_compiler.clone_for_body("ctor.clone()", None, None);
+                    let mut sc = static_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
                     let mut scope = locals.clone();
-                    writeln!(code, "{{").unwrap();
-                    sc.declare_shared_scope(block.statements().statement_list().statements(), &mut scope, &mut code)?;
-                    sc.statement_list(block.statements().statement_list().statements(), &mut scope, false, &mut code)?;
-                    writeln!(code, "}}").unwrap();
+                    writeln!(static_code, "{{").unwrap();
+                    let statements = block.statements().statement_list().statements();
+                    let vars = var_declared_names(block.statements());
+                    sc.record_with_bindings(vars.iter().copied());
+                    sc.declare_var_scope(vars, statements, &Locals::new(), &mut scope, &mut static_code)?;
+                    sc.declare_shared_scope(statements, &mut scope, &mut static_code)?;
+                    sc.statement_list(statements, &mut scope, false, &mut static_code)?;
+                    writeln!(static_code, "}}").unwrap();
+                    self.merge_vm_usage(&sc);
                 }
                 ClassElement::FieldDefinition(_) | ClassElement::PrivateFieldDefinition(_) => {}
             }
         }
+        writeln!(code, "{{ let home_object = ctor.clone(); {static_code} }}").unwrap();
+        self.merge_vm_usage(&static_compiler);
+        self.merge_vm_usage(&class_compiler);
         code.push_str("ctor }");
         Ok(code)
+    }
+
+    fn merge_vm_usage(&self, body: &Self) {
+        self.uses_ferric_vm.set(self.uses_ferric_vm.get() || body.uses_ferric_vm.get());
+        self.vm_needs_parser.set(self.vm_needs_parser.get() || body.vm_needs_parser.get());
     }
 
     fn clone_for_body(&self, receiver: &'static str, home_object: Option<&'static str>, super_ctor: Option<&'static str>) -> Self {
