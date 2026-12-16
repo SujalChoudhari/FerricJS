@@ -4779,17 +4779,12 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             Ok(Value::Text(text.slice_range(start, end)))
         }
         (Value::Text(text), "charCodeAt", args) => {
-            let idx = match args.first() {
-                None => 0.0,
-                Some(v) => v.number()?,
-            };
-            if let Some(i) = numeric_index(idx)
-                && let Some(&unit) = text.get(i)
-            {
-                Ok(Value::Number(f64::from(unit)))
-            } else {
-                Ok(Value::Number(f64::NAN))
+            let index = to_number(&argument(&args, 0))?.trunc();
+            let index = if index.is_nan() { 0.0 } else { index };
+            if index < 0.0 || index >= text.len() as f64 {
+                return Ok(Value::Number(f64::NAN));
             }
+            Ok(Value::Number(f64::from(text[index as usize])))
         }
         (Value::Text(text), "slice" | "substring", args) => {
             let len = text.len() as isize;
@@ -4842,11 +4837,14 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             Ok(Value::Number(pos))
         }
         (Value::Text(text), "startsWith", args) => {
-            let sub = match args.first() {
-                Some(v) => to_string(v.clone())?.primitive_text()?,
-                None => "undefined".encode_utf16().collect(),
-            };
-            Ok(Value::Bool(text.starts_with(&sub)))
+            let search = argument(&args, 0);
+            if is_regexp(&search)? {
+                return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.startsWith requires a non-RegExp search string")));
+            }
+            let sub = to_string(search)?.primitive_text()?;
+            let position = to_number(&argument(&args, 1))?.trunc();
+            let start = position.clamp(0.0, text.len() as f64) as usize;
+            Ok(Value::Bool(text[start..].starts_with(&sub)))
         }
         (Value::Array(values), "shift", []) => {
             let mut storage = values.0.elements.borrow_mut();
@@ -8492,6 +8490,20 @@ fn is_regexp(value: &Value) -> JsResult<bool> {
     })
 }
 
+fn string_symbol_method(value: &Value, symbol: u64) -> JsResult<Option<Value>> {
+    if !value.is_object() {
+        return Ok(None);
+    }
+    let method = get(value, &Value::Symbol(symbol))?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return Ok(None);
+    }
+    if !method.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "String protocol method is not callable")));
+    }
+    Ok(Some(method))
+}
+
 fn append_string_replacement(out: &mut Vec<u16>, replacement: &[u16], input: &[u16], start: usize, end: usize) {
     let mut units = replacement.iter().copied().peekable();
     while let Some(unit) = units.next() {
@@ -8747,11 +8759,8 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {
         let r = require_object_coercible(r)?;
         let re_arg = argument(args, 0);
-        if !matches!(re_arg, Value::Undefined | Value::Null) {
-            let sym_match = get(&re_arg, &Value::Symbol(SYM_MATCH))?;
-            if !matches!(sym_match, Value::Undefined | Value::Null) {
-                return sym_match.call_with_receiver(re_arg, &[r]);
-            }
+        if let Some(matcher) = string_symbol_method(&re_arg, SYM_MATCH)? {
+            return matcher.call_with_receiver(re_arg, &[r]);
         }
         let s = to_string(r)?;
         let re = regexp::regexp_function().construct(&[re_arg])?;
@@ -8788,14 +8797,8 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         let r = require_object_coercible(r)?;
         let sep = argument(args, 0);
         let limit_arg = argument(args, 1);
-        if !matches!(sep, Value::Undefined | Value::Null) {
-            let splitter = get(&sep, &Value::Symbol(SYM_SPLIT))?;
-            if !matches!(splitter, Value::Undefined | Value::Null) {
-                if !splitter.is_callable() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Symbol.split is not callable")));
-                }
-                return splitter.call_with_receiver(sep, &[r, limit_arg]);
-            }
+        if let Some(splitter) = string_symbol_method(&sep, SYM_SPLIT)? {
+            return splitter.call_with_receiver(sep, &[r, limit_arg]);
         }
         let s = to_string(r)?.primitive_text()?;
         let lim = if matches!(limit_arg, Value::Undefined) {
@@ -8803,12 +8806,12 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         } else {
             to_u32(to_number(&limit_arg)?)
         } as usize;
-        let pat = to_string(sep.clone())?.primitive_text()?;
+        if matches!(sep, Value::Undefined) {
+            return Ok(Value::array(if lim == 0 { Vec::new() } else { vec![Value::text(&s)] }));
+        }
+        let pat = to_string(sep)?.primitive_text()?;
         if lim == 0 {
             return Ok(Value::array(Vec::new()));
-        }
-        if matches!(sep, Value::Undefined) {
-            return Ok(Value::array(vec![Value::text(&s)]));
         }
         if pat.is_empty() {
             let parts: Vec<Value> = s.iter().take(lim).map(|u| Value::text(&[*u])).collect();
@@ -8834,18 +8837,15 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         let r = require_object_coercible(r)?;
         let search = argument(args, 0);
         let replace_val = argument(args, 1);
-        if !matches!(search, Value::Undefined | Value::Null) {
-            if is_regexp(&search)? {
-                let flags = get(&search, &Value::text_vec("flags".encode_utf16().collect()))?;
-                let flags = to_string(require_object_coercible(flags)?)?.primitive_text()?;
-                if !flags.contains(&(b'g' as u16)) {
-                    return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")));
-                }
+        if is_regexp(&search)? {
+            let flags = get(&search, &Value::text_vec("flags".encode_utf16().collect()))?;
+            let flags = to_string(require_object_coercible(flags)?)?.primitive_text()?;
+            if !flags.contains(&(b'g' as u16)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")));
             }
-            let replacer = get(&search, &Value::Symbol(SYM_REPLACE))?;
-            if !matches!(replacer, Value::Undefined | Value::Null) {
-                return replacer.call_with_receiver(search, &[r, replace_val]);
-            }
+        }
+        if let Some(replacer) = string_symbol_method(&search, SYM_REPLACE)? {
+            return replacer.call_with_receiver(search, &[r, replace_val]);
         }
         let input = to_string(r)?;
         let s = input.primitive_text()?;
@@ -8882,44 +8882,44 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("replaceAll", 2));
 
     p.insert_hidden(js("search"), Value::compiled_function(false, move |r, _, args| {
-        let s = str_this(r)?;
+        let r = require_object_coercible(r)?;
         let re_arg = argument(args, 0);
-        if let Value::RegExp(_) = &re_arg {
-            let sym_search = get(&re_arg, &Value::Symbol(SYM_SEARCH))?;
-            if sym_search.is_callable() {
-                return sym_search.call_with_receiver(re_arg, &[Value::text(&s)]);
-            }
+        if let Some(searcher) = string_symbol_method(&re_arg, SYM_SEARCH)? {
+            return searcher.call_with_receiver(re_arg, &[r]);
         }
-        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
-        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect())])?;
+        let s = to_string(r)?;
+        let re = regexp::regexp_function().construct(&[re_arg])?;
         let sym_search = get(&re, &Value::Symbol(SYM_SEARCH))?;
-        sym_search.call_with_receiver(re, &[Value::text(&s)])
+        sym_search.call_with_receiver(re, &[s])
     }).with_builtin_signature("search", 1));
 
     p.insert_hidden(js("replace"), Value::compiled_function(false, move |r, _, args| {
-        let s = str_this(r)?;
+        let r = require_object_coercible(r)?;
         let search = argument(args, 0);
         let replace_val = argument(args, 1);
-        if let Value::RegExp(_) = &search {
-            let sym_rep = get(&search, &Value::Symbol(SYM_REPLACE))?;
-            if sym_rep.is_callable() {
-                return sym_rep.call_with_receiver(search, &[Value::text(&s), replace_val]);
-            }
+        if let Some(replacer) = string_symbol_method(&search, SYM_REPLACE)? {
+            return replacer.call_with_receiver(search, &[r, replace_val]);
         }
-        let pat = to_string(search)?.primitive_text()?;
-        let pos = if pat.is_empty() { Some(0) } else { s.windows(pat.len()).position(|w| w == pat.as_slice()) };
-        let Some(idx) = pos else { return Ok(Value::text(&s)); };
-        let repl = if replace_val.is_callable() {
-            let m = Value::text(&pat);
-            let res = replace_val.call(&[m, Value::Number(idx as f64), Value::text(&s)])?;
-            to_string(res)?.primitive_text()?
+        let input = to_string(r)?;
+        let s = input.primitive_text()?;
+        let search = to_string(search)?;
+        let pat = search.primitive_text()?;
+        let replacement = if replace_val.is_callable() {
+            None
         } else {
-            to_string(replace_val)?.primitive_text()?
+            Some(to_string(replace_val.clone())?.primitive_text()?)
         };
-        let mut out = Vec::with_capacity(s.len() - pat.len() + repl.len());
-        out.extend_from_slice(&s[..idx]);
-        out.extend_from_slice(&repl);
-        out.extend_from_slice(&s[idx + pat.len()..]);
-        Ok(Value::text(&out))
+        let position = if pat.is_empty() { Some(0) } else { s.windows(pat.len()).position(|w| w == pat.as_slice()) };
+        let Some(start) = position else { return Ok(input); };
+        let end = start + pat.len();
+        let mut out = s[..start].to_vec();
+        if let Some(replacement) = &replacement {
+            append_string_replacement(&mut out, replacement, &s, start, end);
+        } else {
+            let result = replace_val.call(&[search, Value::Number(start as f64), input])?;
+            out.extend(to_string(result)?.primitive_text()?);
+        }
+        out.extend_from_slice(&s[end..]);
+        Ok(Value::text_vec(out))
     }).with_builtin_signature("replace", 2));
 }

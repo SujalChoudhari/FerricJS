@@ -770,6 +770,39 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
         drop(map);
         Ok(r)
     }).with_builtin_signature("set", 2));
+    for (name, computed) in [("getOrInsert", false), ("getOrInsertComputed", true)] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, args| {
+            let Value::WeakMap(wm) = r else {
+                return Err(JsError::Thrown(Value::error("TypeError", "WeakMap method requires a WeakMap")));
+            };
+            let value = argument(args, 1);
+            if computed && !value.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "getOrInsertComputed callback must be callable")));
+            }
+            let key = argument(args, 0);
+            let target = WeakTarget::from_value(&key)?;
+            let id = target.identity();
+            {
+                let mut map = wm.borrow_mut();
+                map.entries.retain(|(k, _)| k.is_alive());
+                if let Some((_, existing)) = map.entries.iter().find(|(k, _)| k.identity() == id) {
+                    return Ok(existing.clone());
+                }
+                if !computed {
+                    map.entries.push((target, value.clone()));
+                    return Ok(value);
+                }
+            }
+            let value = value.call(&[key.clone()])?;
+            let mut map = wm.borrow_mut();
+            if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
+                slot.1 = value.clone();
+            } else {
+                map.entries.push((target, value.clone()));
+            }
+            Ok(value)
+        }).with_builtin_signature(name, 2));
+    }
     proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.has requires a WeakMap"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
@@ -797,32 +830,36 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakMap requires 'new'")));
         }
-        let wm = Rc::new(RefCell::new(WeakMapData {
+        let nt_proto = super::get(&new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+        let proto = if nt_proto.is_object() { nt_proto } else { weakmap_prototype() };
+        let map = Value::WeakMap(Rc::new(RefCell::new(WeakMapData {
             entries: Vec::new(),
-            properties: RefCell::new(ObjectStorage { prototype: Some(weakmap_prototype()), ..ObjectStorage::default() }),
-        }));
+            properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
+        })));
         let init = argument(args, 0);
         if !matches!(init, Value::Undefined | Value::Null) {
+            let adder = super::get(&map, &Value::text_vec("set".encode_utf16().collect()))?;
+            if !adder.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "WeakMap set method is not callable")));
+            }
             let mut iter = get_iterator(&init)?;
             while let Some(item) = iter.step()? {
-                if !item.is_object() {
+                let result = (|| {
+                    if !item.is_object() {
+                        return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
+                    }
+                    let key = super::get(&item, &Value::Number(0.0))?;
+                    let value = super::get(&item, &Value::Number(1.0))?;
+                    adder.clone().call_with_receiver(map.clone(), &[key, value])
+                })();
+                if let Err(error) = result {
                     let _ = iter.close();
-                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
-                }
-                let k = super::get(&item, &Value::Number(0.0))?;
-                let v = super::get(&item, &Value::Number(1.0))?;
-                let target = WeakTarget::from_value(&k)?;
-                let id = target.identity();
-                let mut m = wm.borrow_mut();
-                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| ek.identity() == id) {
-                    slot.1 = v;
-                } else {
-                    m.entries.push((target, v));
+                    return Err(error);
                 }
             }
         }
-        Ok(Value::WeakMap(wm))
-    }).with_builtin_signature("WeakMap", 0);
+        Ok(map)
+    }).with_self_allocating_constructor().with_builtin_signature("WeakMap", 0);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
