@@ -670,7 +670,6 @@ impl<'a> Compiler<'a> {
         self.shared_bindings && !self.reserved(symbol) && self.error_name(symbol).is_none()
             && !matches!(self.name(symbol), Some(
                 "Intl" | "eval" | "globalThis" |
-                "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" |
                 "escape" | "unescape" | "$262" | "$DONE" | "print"
             ))
     }
@@ -3611,10 +3610,10 @@ impl<'a> Compiler<'a> {
                         Some("AsyncDisposableStack") => "runtime::extras::async_disposable_stack_function()".into(),
                         Some("AggregateError") => "runtime::date::aggregate_error_constructor()".into(),
                         Some("SuppressedError") => "runtime::date::suppressed_error_constructor()".into(),
-                        Some("isNaN") => "Value::function(runtime::date::global_is_nan)".into(),
-                        Some("isFinite") => "Value::function(runtime::date::global_is_finite)".into(),
-                        Some("parseFloat") => "Value::function(runtime::date::global_parse_float)".into(),
-                        Some("parseInt") => "runtime::parse_int_function()".into(),
+                        Some("parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                            | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent") => {
+                            format!("runtime::read_global({}, false)?", self.text(symbol))
+                        }
                         Some("ArrayBuffer") => "runtime::typed_array::array_buffer_function()".into(),
                         Some("SharedArrayBuffer") => "runtime::typed_array::shared_array_buffer_function()".into(),
                         Some("DataView") => "runtime::typed_array::data_view_function()".into(),
@@ -4782,16 +4781,14 @@ impl<'a> Compiler<'a> {
                             (Some("BigInt"), _) => format!("runtime::bigint_function().call(&[{}])?", args.join(", ")),
                             (Some("Symbol"), _) => format!("runtime::symbol_function().call(&[{}])?", args.join(", ")),
                             (Some("Promise"), _) => format!("runtime::promise::promise_function().call(&[{}])?", args.join(", ")),
+                            (Some("DisposableStack" | "AsyncDisposableStack"), _) => {
+                                format!("({}).call(&[{}])?", self.expression(call.function(), locals)?, args.join(", "))
+                            }
                             (Some("String"), _) => format!("runtime::string_function().call(&[{}])?", args.join(", ")),
-                            (Some("parseInt"), [arg]) => {
-                                format!("Value::Number(runtime::parse_int({arg}, None)?)")
+                            (Some("parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                                | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent"), _) => {
+                                format!("runtime::read_global({}, false)?.call(&[{}])?", self.text(name.sym()), args.join(", "))
                             }
-                            (Some("parseInt"), [arg, radix]) => {
-                                format!("Value::Number(runtime::parse_int({arg}, Some({radix}))?)")
-                            }
-                            (Some("isNaN"), _) => format!("runtime::date::global_is_nan(&[{}])?", args.join(", ")),
-                            (Some("isFinite"), _) => format!("runtime::date::global_is_finite(&[{}])?", args.join(", ")),
-                            (Some("parseFloat"), _) => format!("runtime::date::global_parse_float(&[{}])?", args.join(", ")),
                             (Some("Array"), _) => {
                                 format!("runtime::array_new(vec![{}])?", args.join(", "))
                             }

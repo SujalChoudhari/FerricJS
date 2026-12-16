@@ -1023,67 +1023,243 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
     (proto_handle, ctor)
 }
 
+type DisposableResources = Rc<RefCell<Vec<Option<DisposableResource>>>>;
+
+pub(super) struct DisposableStackState {
+    async_mode: bool,
+    disposed: bool,
+    resources: DisposableResources,
+}
+
+struct DisposableResource {
+    receiver: Value,
+    method: Value,
+    argument: Option<Value>,
+    sync_fallback: bool,
+}
+
+impl DisposableResource {
+    fn call(self) -> JsResult<Value> {
+        self.method.call_with_receiver(self.receiver, self.argument.as_slice())
+    }
+}
+
+impl DisposableStackState {
+    pub(super) fn trace_gc(&self, out: &mut Vec<usize>) {
+        for resource in self.resources.borrow().iter().flatten() {
+            resource.receiver.trace_gc(out);
+            resource.method.trace_gc(out);
+            if let Some(argument) = &resource.argument {
+                argument.trace_gc(out);
+            }
+        }
+    }
+}
+
+fn disposable_stack_prototype(async_mode: bool) -> Value {
+    let intrinsics = if async_mode { &ASYNC_DISPOSABLE_STACK_INTRINSICS } else { &DISPOSABLE_STACK_INTRINSICS };
+    intrinsics.with(|(proto, _)| Value::Object(proto.clone()))
+}
+
+fn new_disposable_stack(prototype: Value, async_mode: bool, resources: DisposableResources) -> Value {
+    let object = Rc::new(RefCell::new(ObjectStorage {
+        prototype: Some(prototype),
+        disposable_stack: Some(Box::new(DisposableStackState { async_mode, disposed: false, resources })),
+        ..ObjectStorage::default()
+    }));
+    super::gc::register_object(&object);
+    Value::Object(object)
+}
+
+fn stack_state(storage: &mut ObjectStorage, async_mode: bool) -> JsResult<&mut DisposableStackState> {
+    storage.disposable_stack.as_deref_mut()
+        .filter(|state| state.async_mode == async_mode)
+        .ok_or_else(invalid_stack_receiver)
+}
+
+fn invalid_stack_receiver() -> JsError {
+    JsError::Thrown(Value::error("TypeError", "Incompatible disposable stack receiver"))
+}
+
+fn stack_receiver(receiver: Value) -> JsResult<ObjectHandle> {
+    match receiver {
+        Value::Object(object) => Ok(object),
+        _ => Err(invalid_stack_receiver()),
+    }
+}
+
+fn pending_stack(state: &mut DisposableStackState) -> JsResult<&mut DisposableStackState> {
+    if state.disposed {
+        return Err(JsError::Thrown(Value::error("ReferenceError", "Disposable stack already disposed")));
+    }
+    Ok(state)
+}
+
+fn disposable_method_error() -> JsError {
+    JsError::Thrown(Value::error("TypeError", "Disposal method must be callable"))
+}
+
+fn take_disposable_resources(receiver: Value, async_mode: bool, moving: bool) -> JsResult<DisposableResources> {
+    let object = stack_receiver(receiver)?;
+    let mut storage = object.borrow_mut();
+    let state = stack_state(&mut storage, async_mode)?;
+    if moving {
+        pending_stack(state)?;
+    } else if state.disposed {
+        return Ok(DisposableResources::default());
+    }
+    state.disposed = true;
+    Ok(std::mem::take(&mut state.resources))
+}
+
+fn stack_disposal_error(previous: Option<JsError>, error: JsError) -> JsError {
+    let Some(previous) = previous else { return error };
+    let reason = |error| match error {
+        JsError::Thrown(value) => value,
+        JsError::Runtime(message) => Value::error("Error", message),
+    };
+    let suppressed = super::create_error("SuppressedError", None, None);
+    if let Value::Error(object) = &suppressed {
+        let mut object = object.borrow_mut();
+        object.insert_hidden(js_text("error"), reason(error));
+        object.insert_hidden(js_text("suppressed"), reason(previous));
+    }
+    JsError::Thrown(suppressed)
+}
+
+async fn dispose_stack_async(receiver: Value) -> JsResult<Value> {
+    let resources = take_disposable_resources(receiver, true, false)?;
+    let resources = std::mem::take(&mut *resources.borrow_mut());
+    let mut pending = None;
+    let mut needs_await = false;
+    let mut has_awaited = false;
+    for resource in resources.into_iter().rev() {
+        let Some(resource) = resource else {
+            needs_await = true;
+            continue;
+        };
+        let result = if resource.sync_fallback {
+            let promise = promise::PromiseHandle::default();
+            promise.finish(resource.call().map(|_| Value::Undefined));
+            Ok(Value::Promise(promise))
+        } else {
+            resource.call()
+        };
+        let result = match result {
+            Ok(value) => {
+                has_awaited = true;
+                promise::await_value(value).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            pending = Some(stack_disposal_error(pending, error));
+        }
+    }
+    if needs_await && !has_awaited {
+        promise::await_value(Value::Undefined).await?;
+    }
+    pending.map_or(Ok(Value::Undefined), Err)
+}
+
 fn make_disposable_stack_intrinsics(async_mode: bool) -> (ObjectHandle, Value) {
     let name = if async_mode { "AsyncDisposableStack" } else { "DisposableStack" };
     let sym = if async_mode { SYM_ASYNC_DISPOSE } else { SYM_DISPOSE };
+    let dispose_name = if async_mode { "disposeAsync" } else { "dispose" };
     let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
-    proto.symbols.get_or_insert_with(Default::default).define_data(
+    proto.define_accessor(
+        js_text("disposed"),
+        super::Accessor {
+            getter: Value::compiled_function(false, move |receiver, _, _| {
+                let object = stack_receiver(receiver)?;
+                let disposed = stack_state(&mut object.borrow_mut(), async_mode)?.disposed;
+                Ok(Value::Bool(disposed))
+            }).with_builtin_signature("get disposed", 0),
+            setter: Value::Undefined,
+        },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
+    proto.insert_hidden(js_text("use"), Value::compiled_function(false, move |receiver, _, args| {
+        let object = stack_receiver(receiver)?;
+        // The property lookup can move the capability to another stack.
+        let resources = pending_stack(stack_state(&mut object.borrow_mut(), async_mode)?)?.resources.clone();
+        let value = argument(args, 0);
+        let resource = if matches!(value, Value::Undefined | Value::Null) {
+            if !async_mode {
+                return Ok(value);
+            }
+            None
+        } else {
+            if !value.is_object() {
+                return Err(disposable_method_error());
+            }
+            let mut method = get(&value, &Value::Symbol(sym))?;
+            let sync_fallback = async_mode && matches!(method, Value::Undefined | Value::Null);
+            if sync_fallback {
+                method = get(&value, &Value::Symbol(SYM_DISPOSE))?;
+            }
+            if !method.is_callable() {
+                return Err(disposable_method_error());
+            }
+            Some(DisposableResource { receiver: value.clone(), method, argument: None, sync_fallback })
+        };
+        resources.borrow_mut().push(resource);
+        Ok(value)
+    }).with_builtin_signature("use", 1));
+    for (method_name, length) in [("adopt", 2), ("defer", 1)] {
+        proto.insert_hidden(js_text(method_name), Value::compiled_function(false, move |receiver, _, args| {
+            let object = stack_receiver(receiver)?;
+            let mut storage = object.borrow_mut();
+            let state = pending_stack(stack_state(&mut storage, async_mode)?)?;
+            let method = argument(args, usize::from(length - 1));
+            if !method.is_callable() {
+                return Err(disposable_method_error());
+            }
+            let adopted = (length == 2).then(|| argument(args, 0));
+            state.resources.borrow_mut().push(Some(DisposableResource {
+                receiver: Value::Undefined,
+                method,
+                argument: adopted.clone(),
+                sync_fallback: false,
+            }));
+            Ok(adopted.unwrap_or(Value::Undefined))
+        }).with_builtin_signature(method_name, length));
+    }
+    proto.insert_hidden(js_text("move"), Value::compiled_function(false, move |receiver, _, _| {
+        let resources = take_disposable_resources(receiver, async_mode, true)?;
+        Ok(new_disposable_stack(disposable_stack_prototype(async_mode), async_mode, resources))
+    }).with_builtin_signature("move", 0));
+    let dispose = Value::compiled_function(false, move |receiver, _, _| {
+        if async_mode {
+            return Ok(promise::spawn(dispose_stack_async(receiver)));
+        }
+        let resources = take_disposable_resources(receiver, false, false)?;
+        let resources = std::mem::take(&mut *resources.borrow_mut());
+        let mut pending = None;
+        for resource in resources.into_iter().rev().flatten() {
+            if let Err(error) = resource.call() {
+                pending = Some(stack_disposal_error(pending, error));
+            }
+        }
+        pending.map_or(Ok(Value::Undefined), Err)
+    }).with_builtin_signature(dispose_name, 0);
+    proto.insert_hidden(js_text(dispose_name), dispose.clone());
+    let symbols = proto.symbols.get_or_insert_with(Default::default);
+    symbols.define_data(sym, dispose, PropertyAttributes { writable: true, enumerable: false, configurable: true });
+    symbols.define_data(
         SYM_TO_STRING_TAG,
         Value::text_vec(name.encode_utf16().collect()),
         PropertyAttributes { writable: false, enumerable: false, configurable: true },
     );
+
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, move |_, new_target, _| {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {name} requires 'new'"))));
         }
-        let stack: Rc<RefCell<Vec<(Value, Option<Value>)>>> = Rc::new(RefCell::new(Vec::new()));
-        let disposed = Rc::new(Cell::new(false));
-        let obj = Value::object();
-        if let Value::Object(s) = &obj {
-            let mut s = s.borrow_mut();
-            let st1 = stack.clone();
-            let d1 = disposed.clone();
-            s.insert_hidden(js_text("use"), Value::compiled_function(false, move |_, _, args| {
-                if d1.get() { return Err(JsError::Thrown(Value::error("ReferenceError", "DisposableStack already disposed"))); }
-                let val = argument(args, 0);
-                if !matches!(val, Value::Undefined | Value::Null) {
-                    let method = get(&val, &Value::Symbol(sym))?;
-                    if !method.is_callable() {
-                        return Err(JsError::Thrown(Value::error("TypeError", "Resource is not disposable")));
-                    }
-                    st1.borrow_mut().push((val.clone(), Some(method)));
-                }
-                Ok(val)
-            }));
-            let st2 = stack.clone();
-            let d2 = disposed.clone();
-            s.insert_hidden(js_text("defer"), Value::compiled_function(false, move |_, _, args| {
-                if d2.get() { return Err(JsError::Thrown(Value::error("ReferenceError", "DisposableStack already disposed"))); }
-                let cb = argument(args, 0);
-                if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "defer callback must be callable"))); }
-                st2.borrow_mut().push((Value::Undefined, Some(cb)));
-                Ok(Value::Undefined)
-            }));
-            let st3 = stack.clone();
-            let d3 = disposed.clone();
-            let dispose_fn = Value::compiled_function(false, move |_, _, _| {
-                if d3.replace(true) {
-                    return Ok(if async_mode { promise::resolved(Value::Undefined) } else { Value::Undefined });
-                }
-                let items: Vec<_> = st3.borrow_mut().drain(..).rev().collect();
-                for (recv, method) in items {
-                    if let Some(m) = method {
-                        m.call_with_receiver(recv, &[])?;
-                    }
-                }
-                Ok(if async_mode { promise::resolved(Value::Undefined) } else { Value::Undefined })
-            });
-            s.insert_hidden(js_text(if async_mode { "disposeAsync" } else { "dispose" }), dispose_fn.clone());
-            s.symbols.get_or_insert_with(Default::default).define_data(sym, dispose_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
-        }
-        Ok(obj)
-    }).with_builtin_signature(name, 0);
+        let prototype = super::new_target_prototype(&new_target, || disposable_stack_prototype(async_mode))?;
+        Ok(new_disposable_stack(prototype, async_mode, DisposableResources::default()))
+    }).with_self_allocating_constructor().with_builtin_signature(name, 0);
     if let Value::Function(f) = &mut ctor {
         f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
     }

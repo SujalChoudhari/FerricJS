@@ -452,6 +452,7 @@ pub struct ObjectStorage {
     error_stack: Option<JsText>,
     raw_json: Option<Box<JsText>>,
     wrapped_iterator: Option<Box<IteratorRecord>>,
+    disposable_stack: Option<Box<extras::DisposableStackState>>,
     generator_step: Option<(bool, generator::GeneratorStep)>,
     non_extensible: bool,
     is_arguments: bool,
@@ -985,6 +986,9 @@ impl ObjectStorage {
         if let Some(proto) = &self.prototype {
             proto.trace_gc(out);
         }
+        if let Some(stack) = &self.disposable_stack {
+            stack.trace_gc(out);
+        }
         if let Some(record) = &self.wrapped_iterator {
             record.iterator.trace_gc(out);
             record.next_method.trace_gc(out);
@@ -1012,6 +1016,7 @@ impl ObjectStorage {
     }
 
     pub(crate) fn clear_for_gc(&mut self) {
+        self.disposable_stack = None;
         self.values.clear();
         self.insertion_order.clear();
         self.attributes = None;
@@ -1575,6 +1580,56 @@ impl Value {
     }
 }
 
+fn new_target_prototype(new_target: &Value, default: impl FnOnce() -> Value) -> JsResult<Value> {
+    let prototype = get(new_target, &Value::static_text(PROTOTYPE_KEY))?;
+    Ok(if prototype.is_object() { prototype } else { default() })
+}
+
+fn malformed_uri() -> JsError {
+    JsError::Thrown(Value::error("URIError", "URI malformed"))
+}
+
+fn encode_uri(args: &[Value], component: bool) -> JsResult<Value> {
+    let units = to_string(argument(args, 0))?.primitive_text()?;
+    let text = String::from_utf16(&units).map_err(|_| malformed_uri())?;
+    Ok(Value::text_vec(date::encode_uri_impl(&text, component)?.encode_utf16().collect()))
+}
+
+fn decode_uri(args: &[Value], component: bool) -> JsResult<Value> {
+    let input = to_string(argument(args, 0))?.primitive_text()?;
+    let mut output = Vec::with_capacity(input.len());
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    while let Some(&unit) = input.get(offset) {
+        if unit != u16::from(b'%') {
+            output.push(unit);
+            offset += 1;
+            continue;
+        }
+        let mut escaped = offset;
+        bytes.clear();
+        while input.get(offset) == Some(&u16::from(b'%')) {
+            let nibble = |index| {
+                input.get(index).and_then(|&unit| char::from_u32(u32::from(unit)))
+                    .and_then(|ch| ch.to_digit(16))
+                    .ok_or_else(malformed_uri)
+            };
+            bytes.push((nibble(offset + 1)? * 16 + nibble(offset + 2)?) as u8);
+            offset += 3;
+        }
+        for ch in std::str::from_utf8(&bytes).map_err(|_| malformed_uri())?.chars() {
+            let end = escaped + 3 * ch.len_utf8();
+            if !component && ch.is_ascii() && b";/?:@&=+$,#".contains(&(ch as u8)) {
+                output.extend_from_slice(&input[escaped..end]);
+            } else {
+                output.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            }
+            escaped = end;
+        }
+    }
+    Ok(Value::text_vec(output))
+}
+
 pub fn global_this() -> Value {
     let global = GLOBAL_THIS.with(Clone::clone);
     GLOBAL_BUILTINS_INIT.with(|init| {
@@ -1610,25 +1665,14 @@ pub fn global_this() -> Value {
                     ("AsyncDisposableStack", extras::async_disposable_stack_function()),
                     ("AggregateError", date::aggregate_error_constructor()),
                     ("SuppressedError", date::suppressed_error_constructor()),
+                    ("parseInt", parse_int_function()),
                     ("isNaN", Value::function(date::global_is_nan).with_builtin_signature("isNaN", 1)),
                     ("isFinite", Value::function(date::global_is_finite).with_builtin_signature("isFinite", 1)),
                     ("parseFloat", Value::function(date::global_parse_float).with_builtin_signature("parseFloat", 1)),
-                    ("encodeURI", Value::function(|args| {
-                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-                        Ok(Value::text_vec(date::encode_uri_impl(&s, false)?.encode_utf16().collect()))
-                    }).with_builtin_signature("encodeURI", 1)),
-                    ("decodeURI", Value::function(|args| {
-                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-                        Ok(Value::text_vec(date::decode_uri_impl(&s)?.encode_utf16().collect()))
-                    }).with_builtin_signature("decodeURI", 1)),
-                    ("encodeURIComponent", Value::function(|args| {
-                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-                        Ok(Value::text_vec(date::encode_uri_impl(&s, true)?.encode_utf16().collect()))
-                    }).with_builtin_signature("encodeURIComponent", 1)),
-                    ("decodeURIComponent", Value::function(|args| {
-                        let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-                        Ok(Value::text_vec(date::decode_uri_impl(&s)?.encode_utf16().collect()))
-                    }).with_builtin_signature("decodeURIComponent", 1)),
+                    ("encodeURI", Value::function(|args| encode_uri(args, false)).with_builtin_signature("encodeURI", 1)),
+                    ("decodeURI", Value::function(|args| decode_uri(args, false)).with_builtin_signature("decodeURI", 1)),
+                    ("encodeURIComponent", Value::function(|args| encode_uri(args, true)).with_builtin_signature("encodeURIComponent", 1)),
+                    ("decodeURIComponent", Value::function(|args| decode_uri(args, true)).with_builtin_signature("decodeURIComponent", 1)),
                     ("ArrayBuffer", typed_array::array_buffer_function()),
                     ("SharedArrayBuffer", typed_array::shared_array_buffer_function()),
                     ("DataView", typed_array::data_view_function()),
@@ -5143,7 +5187,7 @@ pub fn parse_int_function() -> Value {
 }
 
 pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
-    let text_u16 = value.primitive_text()?;
+    let text_u16 = to_string(value)?.primitive_text()?;
     let text = String::from_utf16_lossy(&text_u16);
     let trimmed = text.trim_start();
     let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
@@ -5155,7 +5199,7 @@ pub fn parse_int(value: Value, radix: Option<Value>) -> JsResult<f64> {
     };
     let mut rad = match radix {
         None | Some(Value::Undefined) => 0i32,
-        Some(v) => to_i32(v.number()?),
+        Some(v) => to_i32(to_number(&v)?),
     };
     let mut digits = rest;
     if rad == 0 {
