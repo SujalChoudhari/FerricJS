@@ -552,11 +552,11 @@ thread_local! {
         object.borrow_mut().insert_hidden(JsText::Static(JOIN_KEY),
             Value::compiled_function(false, |receiver, _, args| array_join(receiver, argument(args, 0)))
                 .with_builtin_signature("join", 1));
-        for (name, len) in [("push", 1u8), ("pop", 0), ("indexOf", 1), ("includes", 1), ("reverse", 0)] {
+        for (name, len) in [("push", 1u8), ("pop", 0), ("indexOf", 1), ("includes", 1), ("reverse", 0), ("fill", 1)] {
             object.borrow_mut().insert_hidden(
                 JsText::Owned(Rc::new(name.encode_utf16().collect())),
                 Value::compiled_function(false, move |receiver, _, args| {
-                    prepare_method(receiver, name)?.invoke(args.to_vec())
+                    array_builtin(receiver, name, args)
                 }).with_builtin_signature(name, len),
             );
         }
@@ -2152,7 +2152,13 @@ impl ArrayHandle {
     }
 
     pub fn own_push(&self) -> Option<Value> {
-        self.named(&[112, 117, 115, 104])
+        let named = self.0.named.borrow();
+        let named = named.as_ref()?;
+        let key = &[112, 117, 115, 104];
+        if named.accessor(key).is_some() {
+            return None;
+        }
+        named.get(key).cloned()
     }
 
     pub fn packed(values: Vec<f64>) -> Self {
@@ -2339,15 +2345,9 @@ impl ArrayHandle {
 
     #[inline]
     pub fn push_number(&self, number: f64) -> JsResult<Value> {
-        if self.0.length_read_only.get() || self.0.non_extensible.get() || self.has_indexed_metadata() || self.is_sparse() {
-            return described_array_method(self, Value::Array(self.clone()), "push", &[Value::Number(number)]);
-        }
-        let mut storage = self.0.elements.borrow_mut();
-        match &mut *storage {
-            ArrayStorage::Packed(values) => values.push(number),
-            ArrayStorage::General(values) => values.push(Value::Number(number)),
-        }
-        Ok(Value::Number(storage.len() as f64))
+        let receiver = Value::Array(self.clone());
+        let callee = get(&receiver, &Value::static_text(&[112, 117, 115, 104]))?;
+        callee.call_with_receiver(receiver, &[Value::Number(number)])
     }
 
     fn push(&self, args: &[Value]) -> Value {
@@ -3024,6 +3024,52 @@ fn next_array_iteration_index(target: &Value, start: u64, end: u64) -> JsResult<
         parent = get_prototype_of(parent)?;
     }
     Ok(next)
+}
+
+// Recompute after each observable read or callback so added and deleted keys are visible.
+fn previous_array_iteration_index(target: &Value, end: usize, sparse_scan: bool) -> JsResult<Option<usize>> {
+    if end == 0 {
+        return Ok(None);
+    }
+    if !sparse_scan {
+        return Ok(Some(end - 1));
+    }
+
+    let mut previous = None;
+    let mut current = target.clone();
+    while !matches!(current, Value::Null) {
+        if !matches!(current, Value::Object(_) | Value::Error(_) | Value::Function(_) | Value::Array(_)) {
+            // A proxy can report a property even when it does not enumerate that key.
+            return Ok(Some(end - 1));
+        }
+        if let Value::Array(array) = &current
+            && end <= array.0.elements.borrow().len()
+        {
+            return Ok(Some(end - 1));
+        }
+        for key in collect_own_property_keys(&current, true)? {
+            if let Value::Text(text) = key
+                && let Some(index) = array_like_index(&text)
+                && index < end
+            {
+                previous = previous.max(Some(index));
+            }
+        }
+        current = lookup_prototype(&current)?;
+    }
+    Ok(previous)
+}
+
+fn array_like_index(key: &[u16]) -> Option<usize> {
+    if key.is_empty() || key.len() > 16 || key.len() > 1 && key[0] == u16::from(b'0') {
+        return None;
+    }
+    let mut index = 0u64;
+    for &unit in key {
+        let digit = unit.checked_sub(u16::from(b'0')).filter(|&digit| digit <= 9)?;
+        index = index * 10 + u64::from(digit);
+    }
+    usize::try_from(index).ok()
 }
 
 pub fn object_prototype() -> Value {
@@ -4560,6 +4606,12 @@ impl MethodCall {
 }
 
 pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCall> {
+    if matches!(receiver, Value::Array(_))
+        && matches!(name, "push" | "pop" | "indexOf" | "includes" | "reverse" | "fill")
+    {
+        let callee = get(&receiver, &Value::text_vec(name.encode_utf16().collect()))?;
+        return Ok(MethodCall::Property { receiver, callee });
+    }
     if let Value::Array(array) = &receiver
         && let Some(callee) = array.named_method(name)
     {
@@ -4579,23 +4631,22 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
 }
 
 pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Value> {
-    if matches!(target, Value::Array(_)) && matches!(key, "slice" | "splice" | "map" | "filter" | "concat") {
+    if matches!(target, Value::Array(_)) && matches!(key, "slice" | "splice" | "map" | "filter" | "concat" | "push" | "pop" | "indexOf" | "includes" | "reverse" | "fill") {
         let callee = get(&target, &Value::text_vec(key.encode_utf16().collect()))?;
         return callee.call_with_receiver(target, &args);
     }
     if let Value::Array(array) = &target
+        && key == "shift"
         && (array.has_indexed_metadata() || array.0.length_read_only.get() || array.0.non_extensible.get()
             || array.is_sparse())
     {
-        return described_array_method(array, target.clone(), key, &args);
+        return array_property_method(target, key, &args);
     }
     if matches!(target, Value::Promise(_)) {
         let callee = get(&target, &Value::text_vec(key.encode_utf16().collect()))?;
         return callee.call_with_receiver(target, &args);
     }
     match (target, key, args.as_slice()) {
-        (Value::Array(values), "push", args) => Ok(values.push(args)),
-        (Value::Array(values), "pop", []) => Ok(values.pop()),
         (Value::Text(text), "trim", []) => {
             let whitespace = |unit: &u16| matches!(*unit, 9..=13 | 32 | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028..=0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff);
             let start = text
@@ -4757,54 +4808,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
             out.extend_from_slice(&text[i..]);
             Ok(Value::text(&out))
         }
-        (Value::Array(values), "fill", args) => {
-            let val = args.first().cloned().unwrap_or(Value::Undefined);
-            let mut storage = values.0.elements.borrow_mut();
-            if let ArrayStorage::Packed(nums) = &mut *storage
-                && let Value::Number(n) = val
-            {
-                nums.fill(n);
-            } else {
-                storage.generalize().fill(val);
-            }
-            Ok(Value::Array(values.clone()))
-        }
-        (Value::Array(values), "indexOf", args) => {
-            let target = args.first().cloned().unwrap_or(Value::Undefined);
-            let storage = values.0.elements.borrow();
-            let found = match &*storage {
-                ArrayStorage::Packed(nums) => match target {
-                    Value::Number(n) => nums.iter().position(|x| *x == n),
-                    _ => None,
-                },
-                ArrayStorage::General(vals) => vals.iter().position(|v| v.equals(&target)),
-            };
-            Ok(Value::Number(found.map_or(-1.0, |i| i as f64)))
-        }
-        (Value::Array(values), "includes", args) => {
-            let target = args.first().cloned().unwrap_or(Value::Undefined);
-            let storage = values.0.elements.borrow();
-            let found = match &*storage {
-                ArrayStorage::Packed(nums) => match target {
-                    Value::Number(n) => nums.iter().any(|x| *x == n || (x.is_nan() && n.is_nan())),
-                    _ => false,
-                },
-                ArrayStorage::General(vals) => vals.iter().any(|v| {
-                    v.equals(&target)
-                        || matches!((v, &target), (Value::Hole, Value::Undefined))
-                        || matches!((v, &target), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
-                }),
-            };
-            Ok(Value::Bool(found))
-        }
-        (Value::Array(values), "reverse", []) => {
-            let mut storage = values.0.elements.borrow_mut();
-            match &mut *storage {
-                ArrayStorage::Packed(nums) => nums.reverse(),
-                ArrayStorage::General(vals) => vals.reverse(),
-            }
-            Ok(Value::Array(values.clone()))
-        }
         (Value::Array(values), "shift", []) => {
             let mut storage = values.0.elements.borrow_mut();
             let first = match &mut *storage {
@@ -4838,8 +4841,96 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
     }
 }
 
-fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args: &[Value]) -> JsResult<Value> {
-    let length = array.len_int();
+fn array_builtin(receiver: Value, method: &str, args: &[Value]) -> JsResult<Value> {
+    let target = object_receiver(receiver)?;
+    if let Value::Array(values) = &target
+        && !values.has_indexed_metadata()
+        && !values.is_sparse()
+        && !values.0.length_read_only.get()
+        && !values.0.non_extensible.get()
+        && (method != "push" && matches!(*values.0.elements.borrow(), ArrayStorage::Packed(_))
+            || !array_has_indexed_prototype()?)
+    {
+        match method {
+            "push" if values.len_int() as u64 + args.len() as u64 <= u32::MAX as u64 => {
+                return Ok(values.push(args));
+            }
+            "pop" => return Ok(values.pop()),
+            "fill" if args.len() <= 1 => {
+                let val = args.first().cloned().unwrap_or(Value::Undefined);
+                let mut storage = values.0.elements.borrow_mut();
+                if let ArrayStorage::Packed(nums) = &mut *storage
+                    && let Value::Number(n) = val
+                {
+                    nums.fill(n);
+                } else {
+                    storage.generalize().fill(val);
+                }
+                return Ok(Value::Array(values.clone()));
+            }
+            "indexOf" if args.len() <= 1 => {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let storage = values.0.elements.borrow();
+                let found = match &*storage {
+                    ArrayStorage::Packed(nums) => match target {
+                        Value::Number(n) => nums.iter().position(|x| *x == n),
+                        _ => None,
+                    },
+                    ArrayStorage::General(vals) => vals.iter().position(|v| v.equals(&target)),
+                };
+                return Ok(Value::Number(found.map_or(-1.0, |i| i as f64)));
+            }
+            "includes" if args.len() <= 1 => {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let storage = values.0.elements.borrow();
+                let found = match &*storage {
+                    ArrayStorage::Packed(nums) => match target {
+                        Value::Number(n) => nums.iter().any(|x| *x == n || (x.is_nan() && n.is_nan())),
+                        _ => false,
+                    },
+                    ArrayStorage::General(vals) => vals.iter().any(|v| {
+                        v.equals(&target)
+                            || matches!((v, &target), (Value::Hole, Value::Undefined))
+                            || matches!((v, &target), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+                    }),
+                };
+                return Ok(Value::Bool(found));
+            }
+            "reverse" => {
+                let mut storage = values.0.elements.borrow_mut();
+                match &mut *storage {
+                    ArrayStorage::Packed(nums) => nums.reverse(),
+                    ArrayStorage::General(vals) => vals.reverse(),
+                }
+                return Ok(Value::Array(values.clone()));
+            }
+            _ => {}
+        }
+    }
+    array_property_method(target, method, args)
+}
+
+fn array_has_indexed_prototype() -> JsResult<bool> {
+    let mut parent = array_prototype();
+    while !matches!(parent, Value::Null) {
+        let (Value::Object(storage) | Value::Error(storage)) = &parent else {
+            return Ok(true);
+        };
+        {
+            let storage = storage.borrow();
+            if matches!(storage.boxed_primitive, Some(Value::Text(_)))
+                || storage.insertion_order.iter().any(|key| index(key).is_some())
+            {
+                return Ok(true);
+            }
+        }
+        parent = lookup_prototype(&parent)?;
+    }
+    Ok(false)
+}
+
+fn array_property_method(target: Value, method: &str, args: &[Value]) -> JsResult<Value> {
+    let length = length_of_array_like(&target)? as i64;
     let number_key = |index: i64| Value::Number(index as f64);
     let has = |index| has_property(number_key(index), target.clone()).map(|value| value.truthy());
     let read = |index| get(&target, &number_key(index));
@@ -4852,12 +4943,12 @@ fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args
     };
     match method {
         "push" => {
+            let next = checked_array_like_growth(length as usize, args.len())?;
             for (offset, value) in args.iter().enumerate() {
                 write(length + offset as i64, value.clone())?;
             }
-            let next = length + args.len() as i64;
-            resize(next)?;
-            Ok(number_key(next))
+            resize(next as i64)?;
+            Ok(number_key(next as i64))
         }
         "pop" | "shift" if length == 0 => {
             resize(0)?;
@@ -4918,6 +5009,9 @@ fn described_array_method(array: &ArrayHandle, target: Value, method: &str, args
             Ok(target)
         }
         "indexOf" | "includes" => {
+            if length == 0 {
+                return Ok(if method == "indexOf" { Value::Number(-1.0) } else { Value::Bool(false) });
+            }
             let needle = argument(args, 0);
             let start = relative_index(&argument(args, 1))?;
             let mut cursor = start as u64;
@@ -6899,6 +6993,99 @@ fn array_species_create(original: &Value, length: usize) -> JsResult<Value> {
     array_new(vec![length])
 }
 
+async fn array_from_async(constructor: Value, items: Value, mapfn: Value, this_arg: Value) -> JsResult<Value> {
+    let mapping = !matches!(mapfn, Value::Undefined);
+    if mapping && !mapfn.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Array.fromAsync mapfn is not callable")));
+    }
+    let async_method = get(&items, &Value::Symbol(SYM_ASYNC_ITERATOR))?;
+    let is_async = !matches!(async_method, Value::Undefined | Value::Null);
+    let method = if is_async { async_method } else { get(&items, &Value::Symbol(SYM_ITERATOR))? };
+    let map_value = async |value, index: usize| {
+        if mapping {
+            let mapped = mapfn.clone().call_with_receiver(this_arg.clone(), &[value, Value::Number(index as f64)])?;
+            promise::await_value(mapped).await
+        } else {
+            Ok(value)
+        }
+    };
+
+    if matches!(method, Value::Undefined | Value::Null) {
+        let items = object_receiver(items)?;
+        let length = length_of_array_like(&items)?;
+        let length_value = Value::Number(length as f64);
+        let result = if constructor.is_constructor() {
+            constructor.construct(&[length_value.clone()])?
+        } else {
+            array_new(vec![length_value.clone()])?
+        };
+        for index in 0..length {
+            let value = get(&items, &Value::Number(index as f64))?;
+            let value = promise::await_value(value).await?;
+            define_data_property_or_throw(&result, index, map_value(value, index).await?)?;
+        }
+        set_property(&result, &Value::static_text(LENGTH_KEY), length_value, true)?;
+        return Ok(result);
+    }
+    if !method.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "Array.fromAsync iterator method is not callable")));
+    }
+
+    let mut iterator = get_iterator_from_method(&items, method)?;
+    let outcome = async {
+        let result = if constructor.is_constructor() {
+            constructor.construct(&[])?
+        } else {
+            Value::array(Vec::new())
+        };
+        let mut index = 0;
+        loop {
+            let next_index = checked_array_like_growth(index, 1)?;
+            let next = iterator.next_method.clone().call_with_receiver(iterator.iterator.clone(), &[])?;
+            let next = if is_async { promise::await_value(next).await? } else { next };
+            if !next.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
+            }
+            let done = get(&next, &Value::static_text(&[100, 111, 110, 101]))?.truthy();
+            if done {
+                iterator.done = true;
+            }
+            // Async-from-sync iterators also unwrap the value of a completed result.
+            let value = if !done || !is_async {
+                promise::await_value(get(&next, &Value::static_text(&[118, 97, 108, 117, 101]))?).await?
+            } else {
+                Value::Undefined
+            };
+            if done {
+                break;
+            }
+            define_data_property_or_throw(&result, index, map_value(value, index).await?)?;
+            index = next_index;
+        }
+        set_property(&result, &Value::static_text(LENGTH_KEY), Value::Number(index as f64), true)?;
+        Ok(result)
+    }.await;
+    if outcome.is_err() && !iterator.done {
+        let _ = close_array_from_async_iterator(iterator, is_async).await;
+    }
+    outcome
+}
+
+async fn close_array_from_async_iterator(iterator: IteratorRecord, is_async: bool) -> JsResult<()> {
+    let method = get(&iterator.iterator, &Value::static_text(&[114, 101, 116, 117, 114, 110]))?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return Ok(());
+    }
+    let result = method.call_with_receiver(iterator.iterator, &[])?;
+    if is_async {
+        promise::await_value(result).await?;
+    } else if result.is_object() {
+        get(&result, &Value::static_text(&[100, 111, 110, 101]))?;
+        promise::await_value(get(&result, &Value::static_text(&[118, 97, 108, 117, 101]))?).await?;
+    }
+    Ok(())
+}
+
 fn make_array_constructor() -> Value {
     let mut constructor = Value::compiled_function(true, |_, _, args| {
         array_new(args.to_vec())
@@ -7005,6 +7192,12 @@ fn make_array_constructor() -> Value {
                 set_property(&result, &Value::static_text(LENGTH_KEY), Value::Number(length as f64), true)?;
                 Ok(result)
             }).with_builtin_signature("from", 1),
+        );
+        props.insert_hidden(
+            JsText::Owned(Rc::new("fromAsync".encode_utf16().collect())),
+            Value::compiled_function(false, |receiver, _, args| {
+                Ok(promise::spawn(array_from_async(receiver, argument(args, 0), argument(args, 1), argument(args, 2))))
+            }).with_builtin_signature("fromAsync", 1),
         );
         if let Value::Object(proto_obj) = &proto {
             proto_obj.borrow_mut().insert_hidden(JsText::Static(CONSTRUCTOR_KEY), Value::Function(function.clone()));
@@ -7495,6 +7688,14 @@ fn array_like_len(receiver: &Value) -> JsResult<usize> {
     Ok(length_of_array_like(receiver)?.min(u32::MAX as usize))
 }
 
+const MAX_ARRAY_LIKE_LENGTH: u64 = 9_007_199_254_740_991;
+
+fn checked_array_like_growth(length: usize, count: usize) -> JsResult<usize> {
+    length.checked_add(count)
+        .filter(|&length| length as u64 <= MAX_ARRAY_LIKE_LENGTH)
+        .ok_or_else(|| JsError::Thrown(Value::error("TypeError", "Invalid array length")))
+}
+
 fn length_of_array_like(receiver: &Value) -> JsResult<usize> {
     to_length(&get(receiver, &Value::static_text(LENGTH_KEY))?)
 }
@@ -7716,33 +7917,23 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("reduceRight"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let mut end = length_of_array_like(&o)?;
+        let sparse_scan = end > 1_000_000;
         let cb = argument(args, 0);
         if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "reduceRight callback must be callable"))); }
-        let mut k = len as isize - 1;
-        let mut acc = if args.len() >= 2 {
-            args[1].clone()
-        } else {
-            let mut found = None;
-            while k >= 0 {
-                let key = Value::Number(k as f64);
-                k -= 1;
-                if has_property(key.clone(), o.clone())?.truthy() {
-                    found = Some(get(&o, &key)?);
-                    break;
-                }
-            }
-            found.ok_or_else(|| JsError::Thrown(Value::error("TypeError", "Reduce of empty array with no initial value")))?
-        };
-        while k >= 0 {
-            let key = Value::Number(k as f64);
+        let mut acc = args.get(1).cloned();
+        while let Some(index) = previous_array_iteration_index(&o, end, sparse_scan)? {
+            end = index;
+            let key = Value::Number(index as f64);
             if has_property(key.clone(), o.clone())?.truthy() {
-                let v = get(&o, &key)?;
-                acc = cb.clone().call(&[acc, v, key, o.clone()])?;
+                let value = get(&o, &key)?;
+                acc = Some(match acc {
+                    Some(acc) => cb.clone().call(&[acc, value, key, o.clone()])?,
+                    None => value,
+                });
             }
-            k -= 1;
         }
-        Ok(acc)
+        acc.ok_or_else(|| JsError::Thrown(Value::error("TypeError", "Reduce of empty array with no initial value")))
     }).with_builtin_signature("reduceRight", 1));
 
     p.insert_hidden(js("find"), Value::compiled_function(false, |r, _, args| {
@@ -7858,8 +8049,9 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("unshift"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         let ac = args.len();
+        let new_len = checked_array_like_growth(len, ac)? as f64;
         if ac > 0 {
             for k in (0..len).rev() {
                 let from = Value::Number(k as f64);
@@ -7874,7 +8066,6 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
                 set_property(&o, &Value::Number(j as f64), val.clone(), true)?;
             }
         }
-        let new_len = (len + ac) as f64;
         set_property(&o, &Value::static_text(LENGTH_KEY), Value::Number(new_len), true)?;
         Ok(Value::Number(new_len))
     }).with_builtin_signature("unshift", 1));
@@ -8005,21 +8196,24 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
 
     p.insert_hidden(js("lastIndexOf"), Value::compiled_function(false, |r, _, args| {
         let o = object_receiver(r)?;
-        let len = array_like_len(&o)?;
+        let len = length_of_array_like(&o)?;
         if len == 0 { return Ok(Value::Number(-1.0)); }
         let search = argument(args, 0);
-        let mut k = if args.len() >= 2 {
-            let n = to_number(&args[1])?.trunc();
-            if n.is_nan() { 0 } else if n >= 0.0 { (n as isize).min(len as isize - 1) } else { len as isize + n as isize }
-        } else {
-            len as isize - 1
+        let mut end = match args.get(1) {
+            None => len,
+            Some(from) => {
+                let n = to_number(from)?.trunc();
+                if n.is_nan() { 1 }
+                else if n < 0.0 { ((len as f64 + n) + 1.0).max(0.0) as usize }
+                else { (n as usize).min(len - 1) + 1 }
+            }
         };
-        while k >= 0 {
-            let key = Value::Number(k as f64);
+        while let Some(index) = previous_array_iteration_index(&o, end, len > 1_000_000)? {
+            end = index;
+            let key = Value::Number(index as f64);
             if has_property(key.clone(), o.clone())?.truthy() && get(&o, &key)?.equals(&search) {
                 return Ok(key);
             }
-            k -= 1;
         }
         Ok(Value::Number(-1.0))
     }).with_builtin_signature("lastIndexOf", 1));
