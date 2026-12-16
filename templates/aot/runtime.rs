@@ -454,11 +454,12 @@ thread_local! {
     static OBJECT_INTRINSICS: (ObjectHandle, Value) = {
         let mut storage = ObjectStorage::default();
         storage.insert_hidden(JsText::Static(&[116, 111, 83, 116, 114, 105, 110, 103]),
-            Value::compiled_function(false, |receiver, _, _| Ok(object_to_string(&receiver)))
+            Value::compiled_function(false, |receiver, _, _| object_to_string(&receiver))
                 .with_builtin_signature("toString", 0));
         storage.insert_hidden(JsText::Owned(Rc::new("toLocaleString".encode_utf16().collect())),
             Value::compiled_function(false, |receiver, _, _| {
-                let method = get(&receiver, &Value::static_text(TOSTRING_KEY))?;
+                let object = object_receiver(receiver.clone())?;
+                let method = get_with_receiver(&object, &Value::static_text(TOSTRING_KEY), &receiver)?;
                 method.call_with_receiver(receiver, &[])
             }).with_builtin_signature("toLocaleString", 0));
         storage.insert_hidden(
@@ -516,6 +517,18 @@ thread_local! {
                 }
             }).with_builtin_signature("isPrototypeOf", 1),
         );
+        for (name, getter) in [("__defineGetter__", true), ("__defineSetter__", false)] {
+            storage.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |receiver, _, args| {
+                    define_legacy_accessor(receiver, args, getter)
+                }).with_builtin_signature(name, 2));
+        }
+        for (name, getter) in [("__lookupGetter__", true), ("__lookupSetter__", false)] {
+            storage.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Value::compiled_function(false, move |receiver, _, args| {
+                    lookup_legacy_accessor(receiver, argument(args, 0), getter)
+                }).with_builtin_signature(name, 1));
+        }
         let prototype = Rc::new(RefCell::new(storage));
         let constructor = make_object_constructor(&prototype);
         (prototype, constructor)
@@ -565,10 +578,10 @@ thread_local! {
             Value::compiled_function(false, |receiver, _, _| {
                 let receiver = object_receiver(receiver)?;
                 let join = get(&receiver, &Value::static_text(JOIN_KEY))?;
-                if matches!(join, Value::Function(_)) {
+                if join.is_callable() {
                     join.call_with_receiver(receiver, &[])
                 } else {
-                    Ok(object_to_string(&receiver))
+                    object_to_string(&receiver)
                 }
             }).with_builtin_signature("toString", 0));
         object.borrow_mut().symbols.get_or_insert_with(Default::default).define_data(
@@ -2906,52 +2919,71 @@ pub fn json_object() -> Value {
     JSON.with(Clone::clone)
 }
 
-fn object_to_string(value: &Value) -> Value {
-    let tag = match value {
-        Value::Undefined | Value::Hole => "Undefined",
-        Value::Null => "Null",
-        Value::Bool(_) => "Boolean",
-        Value::Number(_) => "Number",
-        Value::Text(_) => "String",
-        Value::BigInt(_) => "BigInt",
-        Value::Symbol(_) => "Symbol",
-        Value::Array(_) => "Array",
-        Value::Function(_) => "Function",
-        Value::Error(_) => "Error",
-        Value::Promise(_) => "Promise",
-        Value::ArrayBuffer(buf) => if buf.shared { "SharedArrayBuffer" } else { "ArrayBuffer" },
-        Value::TypedArray(ta) => ta.kind.name(),
-        Value::DataView(_) => "DataView",
-        Value::Proxy(p) => if p.callable { "Function" } else { "Object" },
-        Value::Map(_) => "Map",
-        Value::Set(_) => "Set",
-        Value::WeakMap(_) => "WeakMap",
-        Value::WeakSet(_) => "WeakSet",
-        Value::WeakRef(_) => "WeakRef",
-        Value::FinalizationRegistry(_) => "FinalizationRegistry",
-        Value::RegExp(_) => "RegExp",
-        Value::Date(_) => "Date",
-        Value::Temporal(_) => "Object",
-        Value::Namespace(_) => "Module",
-        Value::Object(object) => match &object.borrow().boxed_primitive {
-            Some(Value::Bool(_)) => "Boolean",
-            Some(Value::Number(_)) => "Number",
-            Some(Value::BigInt(_)) => "BigInt",
-            Some(Value::Text(_)) => "String",
-            Some(Value::Symbol(_)) => "Symbol",
-            _ if object.borrow().is_arguments => "Arguments",
-            _ => "Object",
-        },
+fn object_to_string(value: &Value) -> JsResult<Value> {
+    let object = match value {
+        Value::Undefined | Value::Hole => return Ok(Value::text_vec("[object Undefined]".encode_utf16().collect())),
+        Value::Null => return Ok(Value::text_vec("[object Null]".encode_utf16().collect())),
+        _ => object_receiver(value.clone())?,
     };
-    if !matches!(value, Value::Undefined | Value::Null | Value::Hole) {
-        if let Ok(obj) = object_receiver(value.clone()) {
-            if let Ok(Value::Text(custom)) = get(&obj, &Value::Symbol(SYM_TO_STRING_TAG)) {
-                let s = String::from_utf16_lossy(&custom);
-                return Value::text_vec(format!("[object {s}]").encode_utf16().collect());
+    let tag = if is_array(&object)? {
+        "Array"
+    } else {
+        match &object {
+            Value::Function(_) => "Function",
+            Value::Proxy(proxy) if proxy.callable => "Function",
+            Value::Error(_) => "Error",
+            Value::RegExp(_) => "RegExp",
+            Value::Date(_) => "Date",
+            Value::Object(object) => {
+                let storage = object.borrow();
+                match &storage.boxed_primitive {
+                    Some(Value::Bool(_)) => "Boolean",
+                    Some(Value::Number(_)) => "Number",
+                    Some(Value::Text(_)) => "String",
+                    _ if storage.is_arguments => "Arguments",
+                    _ => "Object",
+                }
             }
+            _ => "Object",
         }
+    };
+    let mut result: Vec<u16> = "[object ".encode_utf16().collect();
+    if let Value::Text(custom) = get(&object, &Value::Symbol(SYM_TO_STRING_TAG))? {
+        result.extend_from_slice(&custom);
+    } else {
+        result.extend(tag.encode_utf16());
     }
-    Value::text_vec(format!("[object {tag}]").encode_utf16().collect())
+    result.push(b']' as u16);
+    Ok(Value::text_vec(result))
+}
+
+fn define_legacy_accessor(receiver: Value, args: &[Value], getter: bool) -> JsResult<Value> {
+    let object = object_receiver(receiver)?;
+    let method = argument(args, 1);
+    if !method.is_callable() {
+        return Err(JsError::Thrown(Value::error("TypeError", "legacy accessor must be callable")));
+    }
+    let key = property_key(argument(args, 0))?;
+    let mut update = PropertyUpdate {
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Default::default()
+    };
+    if getter {
+        update.getter = Some(method);
+    } else {
+        update.setter = Some(method);
+    }
+    apply_property_update(&object, key, update)?;
+    Ok(Value::Undefined)
+}
+
+fn lookup_legacy_accessor(receiver: Value, key: Value, getter: bool) -> JsResult<Value> {
+    let object = object_receiver(receiver)?;
+    let key = property_key(key)?;
+    Ok(lookup_property_key(&object, key.as_ref())?
+        .and_then(|property| property.accessor)
+        .map_or(Value::Undefined, |accessor| if getter { accessor.getter } else { accessor.setter }))
 }
 
 fn map_array_like(receiver: Value, args: &[Value]) -> JsResult<Value> {
@@ -3097,21 +3129,7 @@ fn make_object_constructor(prototype: &ObjectHandle) -> Value {
         ("keys", 1, |args| object_keys(argument(args, 0))),
         ("values", 1, |args| object_enumerate(argument(args, 0), false)),
         ("entries", 1, |args| object_enumerate(argument(args, 0), true)),
-        ("fromEntries", 1, |args| {
-            let mut iter = get_iterator(&argument(args, 0))?;
-            let obj = Value::object();
-            while let Some(entry) = iter.step()? {
-                if !entry.is_object() {
-                    let _ = iter.close();
-                    return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
-                }
-                let k = get(&entry, &Value::Number(0.0))?;
-                let v = get(&entry, &Value::Number(1.0))?;
-                let pk = property_key(k)?;
-                define_literal_property(&obj, pk, v, true)?;
-            }
-            Ok(obj)
-        }),
+        ("fromEntries", 1, |args| object_from_entries(argument(args, 0))),
         ("groupBy", 2, |args| {
             let items = argument(args, 0);
             let cb = argument(args, 1);
@@ -3276,90 +3294,43 @@ fn try_prevent_extensions(target: &Value) -> JsResult<bool> {
 }
 
 fn set_integrity_level(target: Value, frozen: bool) -> JsResult<Value> {
+    if !target.is_object() {
+        return Ok(target);
+    }
     prevent_extensions(target.clone())?;
-    if let Some(storage) = ordinary_storage(&target) {
-        let mut storage = storage.borrow_mut();
-        for key in storage.insertion_order.clone() {
-            let mut attributes = storage.attributes(&key);
-            attributes.configurable = false;
-            attributes.writable &= !frozen;
-            storage.set_attributes(key, attributes);
-        }
-        if let Some(symbols) = &mut storage.symbols {
-            for key in symbols.insertion_order.clone() {
-                let mut attributes = symbols.attributes(key);
-                attributes.configurable = false;
-                attributes.writable &= !frozen;
-                symbols.set_attributes(key, attributes);
+    for key in collect_all_own_keys(&target)? {
+        let key = property_key(key)?;
+        let mut update = PropertyUpdate {
+            configurable: Some(false),
+            ..Default::default()
+        };
+        if frozen {
+            let Some(property) = own_property_key(&target, key.as_ref())? else { continue };
+            if property.accessor.is_none() {
+                update.writable = Some(false);
             }
         }
-    } else if let Value::Array(array) = &target {
-        let Value::Array(keys) = own_property_keys(target.clone(), true)? else { unreachable!() };
-        for position in 0..keys.len_int() {
-            let Some(Value::Text(key)) = keys.own_element(position as usize) else { unreachable!() };
-            if length_key(&key) {
-                if frozen {
-                    array.0.length_read_only.set(true);
-                }
-            } else if let Some(index) = index(&key) {
-                let Some(property) = own_property(&target, &key)? else { continue };
-                let attributes = PropertyAttributes {
-                    writable: property.writable && !frozen,
-                    enumerable: property.enumerable,
-                    configurable: false,
-                };
-                array.define_index(index, property, attributes)?;
-            } else if let Some(named) = array.0.named.borrow_mut().as_mut() {
-                let mut attributes = named.attributes(&key);
-                attributes.configurable = false;
-                attributes.writable &= !frozen;
-                named.set_attributes(key, attributes);
-            }
-        }
-    } else if frozen && let Value::Namespace(exports) = &target && !exports.is_empty() {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot freeze a module namespace with exports")));
+        apply_property_update(&target, key, update)?;
     }
     Ok(target)
 }
 
 fn test_integrity_level(target: Value, frozen: bool) -> JsResult<bool> {
+    if !target.is_object() {
+        return Ok(true);
+    }
     if is_extensible(&target)? {
         return Ok(false);
     }
-    if let Value::Array(_) = &target {
-        let Value::Array(keys) = own_property_keys(target.clone(), true)? else { unreachable!() };
-        for index in 0..keys.len_int() {
-            let Some(Value::Text(key)) = keys.own_element(index as usize) else { unreachable!() };
-            if let Some(property) = own_property(&target, &key)?
-                && (property.configurable || frozen && property.writable)
-            {
-                return Ok(false);
-            }
+    for key in collect_all_own_keys(&target)? {
+        let key = property_key(key)?;
+        if let Some(property) = own_property_key(&target, key.as_ref())?
+            && (property.configurable || frozen && property.writable)
+        {
+            return Ok(false);
         }
-        return Ok(true);
     }
-    if let Some(storage) = ordinary_storage(&target) {
-        let (keys, sym_keys) = {
-            let borrowed = storage.borrow();
-            (borrowed.insertion_order.clone(), borrowed.symbol_keys(true))
-        };
-        for key in keys {
-            if let Some(property) = own_property(&target, &key)?
-                && (property.configurable || frozen && property.writable)
-            {
-                return Ok(false);
-            }
-        }
-        for key in sym_keys {
-            if let Some(property) = own_property_key(&target, PropKey::Symbol(key))?
-                && (property.configurable || frozen && property.writable)
-            {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    Ok(!frozen || !matches!(target, Value::Namespace(exports) if !exports.is_empty()))
+    Ok(true)
 }
 
 pub fn bigint_function() -> Value {
@@ -3792,9 +3763,7 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
 }
 
 fn get_own_property_descriptor(target: Value, key: Value) -> JsResult<Value> {
-    if matches!(target, Value::Undefined | Value::Null) {
-        return Err(JsError::Thrown(Value::error("TypeError", "cannot inspect null or undefined")));
-    }
+    let target = object_receiver(target)?;
     let key = property_key(key)?;
     Ok(own_property_key(&target, key.as_ref())?.map_or(Value::Undefined, OwnProperty::into_object))
 }
@@ -4057,6 +4026,20 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
     if let (Value::Array(array), OwnedPropKey::Text(text)) = (target, &key) && length_key(text) {
         return array.define_length(update);
     }
+    if let (Value::TypedArray(array), OwnedPropKey::Text(text)) = (target, &key)
+        && let Some(index) = index(text)
+    {
+        if array.read_element(index).is_none() || update.configurable == Some(false)
+            || update.enumerable == Some(false) || update.writable == Some(false)
+            || update.getter.is_some() || update.setter.is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(value) = update.value {
+            array.write_element(index, &value)?;
+        }
+        return Ok(true);
+    }
     let current = own_property_key(target, key.as_ref())?;
     if current.is_none() && !is_extensible(target)? {
         return Ok(false);
@@ -4064,6 +4047,11 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
     let next = update.complete(current.as_ref());
     if current.as_ref().is_some_and(|current| !descriptor_compatible(current, &next)) {
         return Ok(false);
+    }
+    if matches!(target, Value::Namespace(_)) {
+        return Ok(current.is_some_and(|property| {
+            property.writable == next.writable && same_value(&property.value, &next.value)
+        }));
     }
     let attributes = PropertyAttributes {
         writable: next.writable, enumerable: next.enumerable, configurable: next.configurable,
@@ -4618,11 +4606,18 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         return Ok(MethodCall::Property { receiver, callee });
     }
     let is_intrinsic = match receiver {
-        Value::Array(_) => !matches!(name, "join" | "toString" | "toLocaleString" | "propertyIsEnumerable"),
+        _ if matches!(name, "toLocaleString" | "__defineGetter__" | "__defineSetter__"
+            | "__lookupGetter__" | "__lookupSetter__") => false,
+        Value::Array(_) => !matches!(name, "join" | "toString" | "propertyIsEnumerable"),
         Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"),
         _ => false,
     };
     if is_intrinsic {
+        if let Value::Array(array) = &receiver
+            && let Some(callee) = array.named_method(name)
+        {
+            return Ok(MethodCall::Property { receiver, callee });
+        }
         Ok(MethodCall::Intrinsic { receiver, name })
     } else {
         let callee = get(&receiver, &Value::text_vec(name.encode_utf16().collect()))?;
@@ -5298,6 +5293,26 @@ fn own_symbol_keys(target: Value) -> JsResult<Value> {
     Ok(Value::array(symbols.into_iter().map(Value::Symbol).collect()))
 }
 
+fn object_from_entries(items: Value) -> JsResult<Value> {
+    let mut iterator = get_iterator(&items)?;
+    let object = Value::object();
+    while let Some(entry) = iterator.step()? {
+        let result = (|| {
+            if !entry.is_object() {
+                return Err(JsError::Thrown(Value::error("TypeError", "Iterator value is not an entry object")));
+            }
+            let key = get(&entry, &Value::Number(0.0))?;
+            let value = get(&entry, &Value::Number(1.0))?;
+            define_literal_property(&object, property_key(key)?, value, false)
+        })();
+        if let Err(error) = result {
+            let _ = iterator.close();
+            return Err(error);
+        }
+    }
+    Ok(object)
+}
+
 fn object_enumerate(target: Value, entries: bool) -> JsResult<Value> {
     let target = object_receiver(target)?;
     let mut result = Vec::new();
@@ -5399,7 +5414,7 @@ pub fn to_primitive(value: Value, hint: Option<&str>) -> JsResult<Value> {
 fn ordinary_to_primitive(value: &Value, methods: [&'static [u16]; 2]) -> JsResult<Value> {
     for key in methods {
         let method = get(value, &Value::static_text(key))?;
-        if matches!(method, Value::Function(_)) {
+        if method.is_callable() {
             let result = method.call_with_receiver(value.clone(), &[])?;
             if !result.is_object() {
                 return Ok(result);
