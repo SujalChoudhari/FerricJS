@@ -13,7 +13,7 @@ use temporal_rs::{
         OffsetDisambiguation, Overflow, RelativeTo, RoundingIncrement, RoundingMode,
         RoundingOptions, ToStringRoundingOptions, Unit,
     },
-    parsed_intermediates::ParsedZonedDateTime,
+    parsed_intermediates::{ParsedDate, ParsedZonedDateTime},
     parsers::Precision,
     partial::{PartialDate, PartialDateTime, PartialDuration, PartialTime, PartialYearMonth, PartialZonedDateTime},
     provider::{
@@ -136,6 +136,15 @@ fn wrap_temporal(kind: TemporalKind, proto: Value) -> Value {
         kind,
         properties: RefCell::new(ObjectStorage { prototype: Some(proto), ..ObjectStorage::default() }),
     }))
+}
+
+fn new_target_prototype(new_target: &Value, default: &'static std::thread::LocalKey<(ObjectHandle, Value)>) -> JsResult<Value> {
+    let proto = get(new_target, &Value::static_text(super::PROTOTYPE_KEY))?;
+    Ok(if proto.is_object() {
+        proto
+    } else {
+        default.with(|(proto, _)| Value::Object(proto.clone()))
+    })
 }
 
 fn install_getter(proto: &mut ObjectStorage, name: &str, f: impl Fn(Value) -> JsResult<Value> + 'static) {
@@ -477,10 +486,12 @@ fn make_instant_intrinsics() -> (ObjectHandle, Value) {
         let s = inst.to_ixdtf_string_with_provider(None, ts, &tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_inst(r)?.to_ixdtf_string_with_provider(None, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_inst(r)?.to_ixdtf_string_with_provider(None, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         let a = get_inst(r)?;
         let b = to_instant(&argument(args, 0))?;
@@ -535,8 +546,8 @@ fn make_instant_intrinsics() -> (ObjectHandle, Value) {
         }
         let ns = i128_from_val(&argument(args, 0))?;
         let inst = Instant::try_new(ns).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("Instant", 1);
+        Ok(wrap_temporal(TemporalKind::Instant(inst), new_target_prototype(&new_target, &INSTANT_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("Instant", 1);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -707,6 +718,12 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
         Ok(d.clone())
     };
     install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_pd(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "era", move |r| {
+        Ok(get_pd(r)?.era().map_or(Value::Undefined, |era| Value::text_vec(era.as_str().encode_utf16().collect())))
+    });
+    install_getter(&mut proto, "eraYear", move |r| {
+        Ok(get_pd(r)?.era_year().map_or(Value::Undefined, |year| Value::Number(f64::from(year))))
+    });
     install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_pd(r)?.year() as f64)));
     install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_pd(r)?.month() as f64)));
     install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_pd(r)?.month_code().as_str().encode_utf16().collect())));
@@ -726,10 +743,12 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
         let s = pd.to_ixdtf_string(cal);
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pd(r)?.to_ixdtf_string(DisplayCalendar::Auto);
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_pd(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pd(r)? == to_plain_date(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
@@ -821,8 +840,8 @@ fn make_plain_date_intrinsics() -> (ObjectHandle, Value) {
         let d = i64_from_val(&argument(args, 2))? as u8;
         let cal = parse_calendar(&argument(args, 3))?;
         let pd = PlainDate::new_with_overflow(y, m, d, cal, Overflow::Reject).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("PlainDate", 3);
+        Ok(wrap_temporal(TemporalKind::PlainDate(pd), new_target_prototype(&new_target, &PLAIN_DATE_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("PlainDate", 3);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -864,10 +883,12 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
         let s = pt.to_ixdtf_string(ts).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pt(r)?.to_ixdtf_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_pt(r)?.to_ixdtf_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pt(r)? == to_plain_time(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
@@ -931,8 +952,8 @@ fn make_plain_time_intrinsics() -> (ObjectHandle, Value) {
         let us = arg(4)? as u16;
         let ns = arg(5)? as u16;
         let pt = PlainTime::new_with_overflow(h, m, s, ms, us, ns, Overflow::Reject).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::PlainTime(pt), PLAIN_TIME_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("PlainTime", 0);
+        Ok(wrap_temporal(TemporalKind::PlainTime(pt), new_target_prototype(&new_target, &PLAIN_TIME_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("PlainTime", 0);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -963,6 +984,12 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
         Ok(d.clone())
     };
     install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_pdt(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "era", move |r| {
+        Ok(get_pdt(r)?.era().map_or(Value::Undefined, |era| Value::text_vec(era.as_str().encode_utf16().collect())))
+    });
+    install_getter(&mut proto, "eraYear", move |r| {
+        Ok(get_pdt(r)?.era_year().map_or(Value::Undefined, |year| Value::Number(f64::from(year))))
+    });
     install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_pdt(r)?.year() as f64)));
     install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_pdt(r)?.month() as f64)));
     install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_pdt(r)?.month_code().as_str().encode_utf16().collect())));
@@ -988,10 +1015,12 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
         let s = pdt.to_ixdtf_string(ts, cal).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_pdt(r)?.to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto).map_err(map_temporal_err)?;
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_pdt(r)?.to_ixdtf_string(ToStringRoundingOptions::default(), DisplayCalendar::Auto).map_err(map_temporal_err)?;
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         Ok(Value::Bool(get_pdt(r)? == to_plain_dt(&argument(args, 0))?))
     }).with_builtin_signature("equals", 1));
@@ -1094,8 +1123,8 @@ fn make_plain_dt_intrinsics() -> (ObjectHandle, Value) {
         let ns = arg(8)? as u16;
         let cal = if args.len() < 10 { Calendar::ISO } else { parse_calendar(&args[9])? };
         let pdt = PlainDateTime::new_with_overflow(y, m, d, h, min, s, ms, us, ns, cal, Overflow::Reject).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), PLAIN_DT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("PlainDateTime", 3);
+        Ok(wrap_temporal(TemporalKind::PlainDateTime(pdt), new_target_prototype(&new_target, &PLAIN_DT_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("PlainDateTime", 3);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -1207,27 +1236,72 @@ fn read_era_fields(item: &Value, calendar: &Calendar, fields: &mut CalendarField
     Ok(())
 }
 
-fn date_fields(item: &Value, calendar: &Calendar, read_day: bool, read_month: bool, read_year: bool) -> JsResult<CalendarFields> {
+fn read_month_code(item: &Value) -> JsResult<Option<temporal_rs::MonthCode>> {
+    temporal_string_field(item, "monthCode")?.map(|code| {
+        code.parse().map_err(|_| temporal_field_error("monthCode"))
+    }).transpose()
+}
+
+fn require_date_fields(
+    fields: &CalendarFields, has_year: bool,
+    require_day: bool, require_year: bool,
+) -> JsResult<()> {
+    let missing = if require_day && fields.day.is_none() {
+        "day"
+    } else if require_year && !has_year && !(fields.era.is_some() && fields.era_year.is_some()) {
+        "year"
+    } else if fields.month.is_none() && fields.month_code.is_none() {
+        "month or monthCode"
+    } else {
+        return Ok(());
+    };
+    Err(JsError::Thrown(Value::error("TypeError", format!("Missing required Temporal field: {missing}"))))
+}
+
+struct PreparedDateFields {
+    fields: CalendarFields,
+    year: Option<f64>,
+}
+
+impl PreparedDateFields {
+    fn resolve(self, require_day: bool, require_year: bool, iso_month_day: bool) -> JsResult<CalendarFields> {
+        let Self { mut fields, year } = self;
+        if require_day || require_year {
+            require_date_fields(&fields, year.is_some(), require_day, require_year)?;
+        }
+        fields.year = year.map(|year| {
+            if !year.is_finite() {
+                return Err(temporal_field_error("year"));
+            }
+            if iso_month_day {
+                // ISO month-day uses the supplied year only to determine leap-year status.
+                return Ok((year.trunc() % 400.0) as i32);
+            }
+            i32::try_from(year.trunc() as i64).map_err(|_| temporal_field_error("year"))
+        }).transpose()?;
+        Ok(fields)
+    }
+}
+
+fn prepare_date_fields(
+    item: &Value, calendar: &Calendar, read_day: bool, read_month: bool,
+) -> JsResult<PreparedDateFields> {
     let mut fields = CalendarFields::new();
     if read_day {
         fields.day = date_field(item, "day")?;
     }
-    if read_year {
-        read_era_fields(item, calendar, &mut fields)?;
-    }
+    read_era_fields(item, calendar, &mut fields)?;
     if read_month {
         fields.month = date_field(item, "month")?;
-        fields.month_code = temporal_string_field(item, "monthCode")?.map(|code| {
-            code.parse().map_err(|_| temporal_field_error("monthCode"))
-        }).transpose()?;
+        fields.month_code = read_month_code(item)?;
     }
-    if read_year {
-        fields.year = date_year(item, "year")?;
-    }
-    Ok(fields)
+    let year = f64_opt_prop(item, "year")?;
+    Ok(PreparedDateFields { fields, year })
 }
 
-fn zoned_fields(item: &Value, calendar: &Calendar, include_timezone: bool) -> JsResult<(PartialZonedDateTime, Option<&'static str>)> {
+fn zoned_fields(
+    item: &Value, calendar: &Calendar, include_timezone: bool,
+) -> JsResult<(PartialZonedDateTime, PreparedDateFields, Option<&'static str>)> {
     let mut negative_time_field = None;
     let mut time_field = |name| -> JsResult<Option<u16>> {
         i64_opt_prop(item, name)?.map(|value| {
@@ -1245,9 +1319,7 @@ fn zoned_fields(item: &Value, calendar: &Calendar, include_timezone: bool) -> Js
     let millisecond = time_field("millisecond")?;
     let minute = time_field("minute")?.map(|n| n.min(u16::from(u8::MAX)) as u8);
     calendar_fields.month = date_field(item, "month")?;
-    calendar_fields.month_code = temporal_string_field(item, "monthCode")?.map(|code| {
-        code.parse().map_err(|_| temporal_field_error("monthCode"))
-    }).transpose()?;
+    calendar_fields.month_code = read_month_code(item)?;
     let nanosecond = time_field("nanosecond")?;
     let offset = temporal_string_field(item, "offset")?.map(|s| {
         UtcOffset::from_utf8(s.as_bytes()).map_err(map_temporal_err)
@@ -1258,13 +1330,14 @@ fn zoned_fields(item: &Value, calendar: &Calendar, include_timezone: bool) -> Js
     } else {
         None
     };
-    calendar_fields.year = date_year(item, "year")?;
+    let year = f64_opt_prop(item, "year")?;
+    let date = PreparedDateFields { fields: calendar_fields, year };
     let fields = ZonedDateTimeFields {
-        calendar_fields,
+        calendar_fields: CalendarFields::new(),
         time: PartialTime { hour, minute, second, millisecond, microsecond, nanosecond },
         offset,
     };
-    Ok((PartialZonedDateTime { fields, timezone, calendar: calendar.clone() }, negative_time_field))
+    Ok((PartialZonedDateTime { fields, timezone, calendar: calendar.clone() }, date, negative_time_field))
 }
 
 fn zoned_options(opts: &Value, default_offset: OffsetDisambiguation) -> JsResult<(Disambiguation, OffsetDisambiguation, Option<Overflow>)> {
@@ -1280,8 +1353,9 @@ fn to_zoned_date_time(item: &Value, opts: &Value) -> JsResult<ZonedDateTime> {
     let provider = tz_provider();
     if item.is_object() {
         let calendar = calendar_from_bag(item)?;
-        let (partial, negative_time_field) = zoned_fields(item, &calendar, true)?;
+        let (mut partial, date, negative_time_field) = zoned_fields(item, &calendar, true)?;
         let (disambiguation, offset, overflow) = zoned_options(opts, OffsetDisambiguation::Reject)?;
+        partial.fields.calendar_fields = date.resolve(true, true, false)?;
         if let Some(field) = negative_time_field && overflow == Some(Overflow::Reject) {
             return Err(temporal_field_error(field));
         }
@@ -1299,28 +1373,38 @@ fn wrap_zoned_date_time(zdt: ZonedDateTime) -> Value {
     wrap_temporal(TemporalKind::ZonedDateTime(zdt), ZDT_INTRINSICS.with(|(p, _)| Value::Object(p.clone())))
 }
 
-fn to_year_month(item: &Value, overflow: Option<Overflow>) -> JsResult<PlainYearMonth> {
+fn to_year_month(item: &Value, opts: &Value) -> JsResult<PlainYearMonth> {
     if let Value::Temporal(t) = item && let TemporalKind::PlainYearMonth(ym) = &t.kind {
+        parse_overflow(&opt_obj(opts)?)?;
         return Ok(ym.clone());
     }
     if item.is_object() {
         let calendar = calendar_from_bag(item)?;
-        let fields = date_fields(item, &calendar, false, true, true)?;
+        let fields = prepare_date_fields(item, &calendar, false, true)?;
+        let overflow = parse_overflow(&opt_obj(opts)?)?;
+        let fields = fields.resolve(false, true, false)?;
         return PlainYearMonth::from_partial(PartialYearMonth { calendar_fields: fields.into(), calendar }, overflow).map_err(map_temporal_err);
     }
-    PlainYearMonth::from_utf8(string_only_arg(item)?.as_bytes()).map_err(map_temporal_err)
+    let parsed = ParsedDate::year_month_from_utf8(string_only_arg(item)?.as_bytes()).map_err(map_temporal_err)?;
+    parse_overflow(&opt_obj(opts)?)?;
+    PlainYearMonth::from_parsed(parsed).map_err(map_temporal_err)
 }
 
-fn to_month_day(item: &Value, overflow: Option<Overflow>) -> JsResult<PlainMonthDay> {
+fn to_month_day(item: &Value, opts: &Value) -> JsResult<PlainMonthDay> {
     if let Value::Temporal(t) = item && let TemporalKind::PlainMonthDay(md) = &t.kind {
+        parse_overflow(&opt_obj(opts)?)?;
         return Ok(md.clone());
     }
     if item.is_object() {
         let calendar = calendar_from_bag(item)?;
-        let calendar_fields = date_fields(item, &calendar, true, true, true)?;
+        let fields = prepare_date_fields(item, &calendar, true, true)?;
+        let overflow = parse_overflow(&opt_obj(opts)?)?;
+        let calendar_fields = fields.resolve(true, false, calendar == Calendar::ISO)?;
         return PlainMonthDay::from_partial(PartialDate { calendar_fields, calendar }, overflow).map_err(map_temporal_err);
     }
-    PlainMonthDay::from_utf8(string_only_arg(item)?.as_bytes()).map_err(map_temporal_err)
+    let parsed = ParsedDate::month_day_from_utf8(string_only_arg(item)?.as_bytes()).map_err(map_temporal_err)?;
+    parse_overflow(&opt_obj(opts)?)?;
+    PlainMonthDay::from_parsed(parsed).map_err(map_temporal_err)
 }
 
 fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
@@ -1335,6 +1419,12 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         Ok(z.clone())
     };
     install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_zdt(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "era", move |r| {
+        Ok(get_zdt(r)?.era().map_or(Value::Undefined, |era| Value::text_vec(era.as_str().encode_utf16().collect())))
+    });
+    install_getter(&mut proto, "eraYear", move |r| {
+        Ok(get_zdt(r)?.era_year().map_or(Value::Undefined, |year| Value::Number(f64::from(year))))
+    });
     install_getter(&mut proto, "timeZoneId", move |r| {
         let id = get_zdt(r)?.time_zone().identifier_with_provider(&tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(id.encode_utf16().collect()))
@@ -1374,10 +1464,12 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         let s = zdt.to_ixdtf_string_with_provider(offset, tz, cal, ts, &tz_provider()).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_zdt(r)?.to_ixdtf_string_with_provider(DisplayOffset::Auto, DisplayTimeZone::Auto, DisplayCalendar::Auto, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_zdt(r)?.to_ixdtf_string_with_provider(DisplayOffset::Auto, DisplayTimeZone::Auto, DisplayCalendar::Auto, ToStringRoundingOptions::default(), &tz_provider()).map_err(map_temporal_err)?;
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         let a = get_zdt(r)?;
         let b = to_zoned_date_time(&argument(args, 0), &Value::Undefined)?;
@@ -1387,7 +1479,8 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         let zdt = get_zdt(r)?;
         let item = argument(args, 0);
         require_partial_temporal(&item)?;
-        let (partial, negative_time_field) = zoned_fields(&item, zdt.calendar(), false)?;
+        let (mut partial, date, negative_time_field) = zoned_fields(&item, zdt.calendar(), false)?;
+        partial.fields.calendar_fields = date.resolve(false, false, false)?;
         if partial.fields.is_empty() {
             return Err(JsError::Thrown(Value::error("TypeError", "At least one Temporal field is required")));
         }
@@ -1504,8 +1597,8 @@ fn make_zdt_intrinsics() -> (ObjectHandle, Value) {
         let tz = TimeZone::try_from_identifier_str_with_provider(&tz, &tz_provider()).map_err(map_temporal_err)?;
         let cal = iso_calendar_arg(&argument(args, 2))?;
         let zdt = ZonedDateTime::try_new_with_provider(ns, tz, cal, &tz_provider()).map_err(map_temporal_err)?;
-        Ok(wrap_zoned_date_time(zdt))
-    }).with_builtin_signature("ZonedDateTime", 2);
+        Ok(wrap_temporal(TemporalKind::ZonedDateTime(zdt), new_target_prototype(&new_target, &ZDT_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("ZonedDateTime", 2);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -1539,6 +1632,12 @@ fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
         Ok(ym.clone())
     };
     install_getter(&mut proto, "calendarId", move |r| Ok(Value::text_vec(get_ym(r)?.calendar().identifier().encode_utf16().collect())));
+    install_getter(&mut proto, "era", move |r| {
+        Ok(get_ym(r)?.era().map_or(Value::Undefined, |era| Value::text_vec(era.as_str().encode_utf16().collect())))
+    });
+    install_getter(&mut proto, "eraYear", move |r| {
+        Ok(get_ym(r)?.era_year().map_or(Value::Undefined, |year| Value::Number(f64::from(year))))
+    });
     install_getter(&mut proto, "year", move |r| Ok(Value::Number(get_ym(r)?.year() as f64)));
     install_getter(&mut proto, "month", move |r| Ok(Value::Number(get_ym(r)?.month() as f64)));
     install_getter(&mut proto, "monthCode", move |r| Ok(Value::text_vec(get_ym(r)?.month_code().as_str().encode_utf16().collect())));
@@ -1552,13 +1651,15 @@ fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
         let s = ym.to_ixdtf_string(cal);
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_ym(r)?.to_ixdtf_string(DisplayCalendar::Auto);
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_ym(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         let a = get_ym(r)?;
-        let b = to_year_month(&argument(args, 0), None)?;
+        let b = to_year_month(&argument(args, 0), &Value::Undefined)?;
         Ok(Value::Bool(a == b))
     }).with_builtin_signature("equals", 1));
     proto.insert_hidden(js_text("add"), Value::compiled_function(false, move |r, _, args| {
@@ -1577,13 +1678,13 @@ fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
     }).with_builtin_signature("subtract", 1));
     proto.insert_hidden(js_text("until"), Value::compiled_function(false, move |r, _, args| {
         let a = get_ym(r)?;
-        let b = to_year_month(&argument(args, 0), None)?;
+        let b = to_year_month(&argument(args, 0), &Value::Undefined)?;
         let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
         Ok(wrap_duration(a.until(&b, ds).map_err(map_temporal_err)?))
     }).with_builtin_signature("until", 1));
     proto.insert_hidden(js_text("since"), Value::compiled_function(false, move |r, _, args| {
         let a = get_ym(r)?;
-        let b = to_year_month(&argument(args, 0), None)?;
+        let b = to_year_month(&argument(args, 0), &Value::Undefined)?;
         let ds = parse_diff_settings(&opt_obj(&argument(args, 1))?)?;
         Ok(wrap_duration(a.since(&b, ds).map_err(map_temporal_err)?))
     }).with_builtin_signature("since", 1));
@@ -1591,7 +1692,7 @@ fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
         let ym = get_ym(r)?;
         let item = argument(args, 0);
         require_partial_temporal(&item)?;
-        let fields = date_fields(&item, ym.calendar(), false, true, true)?;
+        let fields = prepare_date_fields(&item, ym.calendar(), false, true)?.resolve(false, false, false)?;
         let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
         let next = ym.with(fields.into(), overflow).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainYearMonth(next), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
@@ -1621,20 +1722,18 @@ fn make_plain_ym_intrinsics() -> (ObjectHandle, Value) {
             value => Some(constructor_integer(&value, "referenceISODay")?),
         };
         let ym = PlainYearMonth::new_with_overflow(y, m, reference_day, cal, Overflow::Reject).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("PlainYearMonth", 2);
+        Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), new_target_prototype(&new_target, &PLAIN_YM_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("PlainYearMonth", 2);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let arg0 = argument(args, 0);
-            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
-            let ym = to_year_month(&arg0, overflow)?;
+            let ym = to_year_month(&argument(args, 0), &argument(args, 1))?;
             Ok(wrap_temporal(TemporalKind::PlainYearMonth(ym), PLAIN_YM_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
         props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
-            let a = to_year_month(&argument(args, 0), None)?;
-            let b = to_year_month(&argument(args, 1), None)?;
+            let a = to_year_month(&argument(args, 0), &Value::Undefined)?;
+            let b = to_year_month(&argument(args, 1), &Value::Undefined)?;
             Ok(Value::Number(match a.compare_iso(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
         }).with_builtin_signature("compare", 2));
     }
@@ -1662,20 +1761,22 @@ fn make_plain_md_intrinsics() -> (ObjectHandle, Value) {
         let s = md.to_ixdtf_string(cal);
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
-    proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, move |r, _, _| {
-        let s = get_md(r)?.to_ixdtf_string(DisplayCalendar::Auto);
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toJSON", 0));
+    for name in ["toJSON", "toLocaleString"] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let s = get_md(r)?.to_ixdtf_string(DisplayCalendar::Auto);
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature(name, 0));
+    }
     proto.insert_hidden(js_text("equals"), Value::compiled_function(false, move |r, _, args| {
         let a = get_md(r)?;
-        let b = to_month_day(&argument(args, 0), None)?;
+        let b = to_month_day(&argument(args, 0), &Value::Undefined)?;
         Ok(Value::Bool(a == b))
     }).with_builtin_signature("equals", 1));
     proto.insert_hidden(js_text("with"), Value::compiled_function(false, move |r, _, args| {
         let md = get_md(r)?;
         let item = argument(args, 0);
         require_partial_temporal(&item)?;
-        let fields = date_fields(&item, md.calendar(), true, true, true)?;
+        let fields = prepare_date_fields(&item, md.calendar(), true, true)?.resolve(false, false, false)?;
         let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
         let next = md.with(fields, overflow).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainMonthDay(next), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
@@ -1686,7 +1787,7 @@ fn make_plain_md_intrinsics() -> (ObjectHandle, Value) {
         if !item.is_object() {
             return Err(JsError::Thrown(Value::error("TypeError", "PlainMonthDay.prototype.toPlainDate requires an object")));
         }
-        let fields = date_fields(&item, md.calendar(), false, false, true)?;
+        let fields = prepare_date_fields(&item, md.calendar(), false, false)?.resolve(false, false, false)?;
         let pd = md.to_plain_date(Some(fields)).map_err(map_temporal_err)?;
         Ok(wrap_temporal(TemporalKind::PlainDate(pd), PLAIN_DATE_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
     }).with_builtin_signature("toPlainDate", 1));
@@ -1705,15 +1806,13 @@ fn make_plain_md_intrinsics() -> (ObjectHandle, Value) {
             value => Some(constructor_integer(&value, "referenceISOYear")?),
         };
         let md = PlainMonthDay::new_with_overflow(m, d, cal, Overflow::Reject, reference_year).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("PlainMonthDay", 2);
+        Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), new_target_prototype(&new_target, &PLAIN_MD_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("PlainMonthDay", 2);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
         props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let arg0 = argument(args, 0);
-            let overflow = parse_overflow(&opt_obj(&argument(args, 1))?)?;
-            let md = to_month_day(&arg0, overflow)?;
+            let md = to_month_day(&argument(args, 0), &argument(args, 1))?;
             Ok(wrap_temporal(TemporalKind::PlainMonthDay(md), PLAIN_MD_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
         }).with_builtin_signature("from", 1));
     }
@@ -1750,6 +1849,10 @@ fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         let s = dur.as_temporal_string(ts).map_err(map_temporal_err)?;
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
+    proto.insert_hidden(js_text("toLocaleString"), Value::compiled_function(false, move |r, _, _| {
+        let s = get_dur(r)?.as_temporal_string(ToStringRoundingOptions::default()).map_err(map_temporal_err)?;
+        Ok(Value::text_vec(s.encode_utf16().collect()))
+    }).with_builtin_signature("toLocaleString", 0));
     proto.insert_hidden(js_text("negated"), Value::compiled_function(false, move |r, _, _| {
         Ok(wrap_duration(get_dur(r)?.negated()))
     }).with_builtin_signature("negated", 0));
@@ -1821,8 +1924,8 @@ fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         let dur = Duration::new(
             arg(0)?, arg(1)?, arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)?, arg(7)?, arg(8)? as i128, arg(9)? as i128,
         ).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::Duration(dur), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-    }).with_builtin_signature("Duration", 0);
+        Ok(wrap_temporal(TemporalKind::Duration(dur), new_target_prototype(&new_target, &DURATION_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("Duration", 0);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });

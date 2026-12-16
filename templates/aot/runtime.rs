@@ -194,6 +194,7 @@ pub struct Callable {
     parent: Option<Value>,
     fixed_prototype: bool,
     no_prototype: bool,
+    allocates_receiver: bool,
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
@@ -1217,7 +1218,14 @@ impl Value {
             parent: None,
             fixed_prototype: false,
             no_prototype: false,
+            allocates_receiver: false,
         }))
+    }
+
+    fn with_self_allocating_constructor(self) -> Self {
+        let Self::Function(mut function) = self else { unreachable!() };
+        Rc::get_mut(&mut function).unwrap().allocates_receiver = true;
+        Self::Function(function)
     }
 
     fn with_builtin_signature(self, name: &str, length: u8) -> Self {
@@ -1318,8 +1326,8 @@ impl Value {
         if !function.constructable {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
         }
-        // Promise validates its executor before reading newTarget.prototype.
-        if self.equals(&promise::promise_function()) {
+        // These constructors validate arguments before reading newTarget.prototype.
+        if function.allocates_receiver || self.equals(&promise::promise_function()) {
             return (function.body)(Self::Undefined, new_target.clone(), args);
         }
         let prototype = get(new_target, &Self::static_text(PROTOTYPE_KEY))?;
@@ -2495,6 +2503,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         parent: Some(object_prototype()),
         fixed_prototype: false,
         no_prototype: false,
+        allocates_receiver: false,
     })).with_builtin_signature("", 0);
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
@@ -2505,6 +2514,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         parent: Some(prototype.clone()),
         fixed_prototype: true,
         no_prototype: false,
+        allocates_receiver: false,
     })).with_builtin_signature("Function", 1);
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
@@ -2567,6 +2577,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 parent,
                 fixed_prototype: false,
                 no_prototype: true,
+                allocates_receiver: false,
             }));
             Ok(bound
                 .with_function_length(bound_len)
@@ -2652,6 +2663,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             parent: intrinsics.get("Error").cloned(),
             fixed_prototype: true,
             no_prototype: false,
+            allocates_receiver: false,
         }));
         {
             let mut storage = prototype.borrow_mut();
@@ -7541,6 +7553,7 @@ pub fn class_constructor(
         parent,
         fixed_prototype: true,
         no_prototype: false,
+        allocates_receiver: false,
     }));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(
