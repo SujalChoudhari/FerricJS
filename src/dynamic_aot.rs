@@ -5780,6 +5780,9 @@ impl<'a> Compiler<'a> {
         for object in &compiler.with_scopes {
             writeln!(expression, "let {object} = {object}.clone();").unwrap();
         }
+        if self.home_object == Some("home_object") {
+            writeln!(expression, "let home_object = home_object.clone();").unwrap();
+        }
         if arrow && names.receiver {
             writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
         }

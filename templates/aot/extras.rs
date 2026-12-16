@@ -715,20 +715,20 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         let skipped_arg = argument(args, 1);
         let skipped = if matches!(skipped_arg, Value::Undefined) {
             0.0
-        } else {
-            match super::to_number(&skipped_arg) {
-                Ok(n) => n,
-                Err(e) => {
-                    close_on_err(&r);
-                    return Err(e);
-                }
+        } else if let Value::Number(n) = skipped_arg {
+            if n.is_nan() || (n.is_finite() && n.fract() != 0.0) {
+                close_on_err(&r);
+                return Err(JsError::Thrown(Value::error("TypeError", "skippedElements must be an integer")));
             }
-        };
-        let skipped = if skipped.is_nan() { 0.0 } else { skipped.trunc() };
-        if skipped < 0.0 {
+            if n < 0.0 || !n.is_finite() || n > 9007199254740991.0 {
+                close_on_err(&r);
+                return Err(JsError::Thrown(Value::error("RangeError", "skippedElements out of range")));
+            }
+            n
+        } else {
             close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("RangeError", "skippedElements must be non-negative")));
-        }
+            return Err(JsError::Thrown(Value::error("TypeError", "skippedElements must be a number")));
+        };
         let mut it = get_iterator_direct(&r)?;
         let mut remaining = skipped;
         while remaining > 0.0 {

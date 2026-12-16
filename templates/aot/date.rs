@@ -212,6 +212,9 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("toISOString"), Value::compiled_function(false, |r, _, _| {
         Ok(Value::text_vec(format_iso(this_date_time(&r)?)?.encode_utf16().collect()))
     }).with_builtin_signature("toISOString", 0));
+    proto.insert_hidden(js_text("toTemporalInstant"), Value::compiled_function(false, |r, _, _| {
+        super::temporal::instant_from_epoch_ms(this_date_time(&r)?)
+    }).with_builtin_signature("toTemporalInstant", 0));
     proto.insert_hidden(js_text("toJSON"), Value::compiled_function(false, |r, _, _| {
         let r = super::object_receiver(r)?;
         if matches!(super::to_primitive(r.clone(), Some("number"))?, Value::Number(n) if !n.is_finite()) {

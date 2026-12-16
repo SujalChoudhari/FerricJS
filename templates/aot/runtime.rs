@@ -6388,9 +6388,18 @@ fn make_array_iterator(target: Value) -> Value {
         let value = get(&target, &Value::Number(idx as f64))?;
         Ok(iter_result(value, false))
     }).with_builtin_signature("next", 0);
+    thread_local! {
+        static ARRAY_ITERATOR_PROTOTYPE: Value = {
+            let p = Value::object();
+            if let Value::Object(s) = &p {
+                s.borrow_mut().prototype = Some(extras::iterator_prototype());
+            }
+            p
+        };
+    }
     if let Value::Object(storage) = &iter {
         let mut s = storage.borrow_mut();
-        s.prototype = Some(extras::iterator_prototype());
+        s.prototype = Some(ARRAY_ITERATOR_PROTOTYPE.with(|p| p.clone()));
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             next_fn,
@@ -6420,9 +6429,18 @@ fn make_string_iterator(string_val: Value) -> Value {
         pos.set(i + step);
         Ok(iter_result(Value::text(&text[i..i + step]), false))
     }).with_builtin_signature("next", 0);
+    thread_local! {
+        static STRING_ITERATOR_PROTOTYPE: Value = {
+            let p = Value::object();
+            if let Value::Object(s) = &p {
+                s.borrow_mut().prototype = Some(extras::iterator_prototype());
+            }
+            p
+        };
+    }
     if let Value::Object(storage) = &iter {
         let mut s = storage.borrow_mut();
-        s.prototype = Some(extras::iterator_prototype());
+        s.prototype = Some(STRING_ITERATOR_PROTOTYPE.with(|p| p.clone()));
         s.insert_hidden(
             JsText::Owned(Rc::new("next".encode_utf16().collect())),
             next_fn,

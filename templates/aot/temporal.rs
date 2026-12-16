@@ -122,6 +122,15 @@ thread_local! {
 
 pub fn temporal_object() -> Value { TEMPORAL_OBJ.with(Clone::clone) }
 
+pub fn instant_from_epoch_ms(ms: f64) -> JsResult<Value> {
+    if !ms.is_finite() {
+        return Err(JsError::Thrown(Value::error("RangeError", "Invalid Date")));
+    }
+    let ns = (ms.trunc() as i128) * 1_000_000;
+    let inst = Instant::try_new(ns).map_err(map_temporal_err)?;
+    Ok(wrap_temporal(TemporalKind::Instant(inst), INSTANT_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+}
+
 fn wrap_temporal(kind: TemporalKind, proto: Value) -> Value {
     Value::Temporal(Rc::new(TemporalData {
         kind,
