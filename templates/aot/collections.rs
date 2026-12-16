@@ -22,6 +22,7 @@ pub struct SetData {
 
 #[derive(Clone)]
 pub enum WeakTarget {
+    Symbol(u64),
     Object(Weak<RefCell<ObjectStorage>>),
     Array(Weak<ArrayData>),
     Callable(Weak<super::Callable>),
@@ -33,11 +34,18 @@ pub enum WeakTarget {
     Set(Weak<RefCell<SetData>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeakTargetId {
+    Symbol(u64),
+    Object(usize),
+}
+
 type TypedArrayDataAlias = super::typed_array::TypedArrayData;
 
 impl WeakTarget {
     pub fn from_value(value: &Value) -> JsResult<Self> {
         match value {
+            Value::Symbol(id) if !super::is_registered_symbol(*id) => Ok(Self::Symbol(*id)),
             Value::Object(o) | Value::Error(o) => Ok(Self::Object(Rc::downgrade(o))),
             Value::Array(a) => Ok(Self::Array(Rc::downgrade(&a.0))),
             Value::Function(f) => Ok(Self::Callable(Rc::downgrade(f))),
@@ -51,8 +59,9 @@ impl WeakTarget {
         }
     }
 
-    pub fn ptr_id(&self) -> usize {
-        match self {
+    fn identity(&self) -> WeakTargetId {
+        let address = match self {
+            Self::Symbol(id) => return WeakTargetId::Symbol(*id),
             Self::Object(w) => w.as_ptr() as usize,
             Self::Array(w) => w.as_ptr() as usize,
             Self::Callable(w) => w.as_ptr() as usize,
@@ -62,11 +71,13 @@ impl WeakTarget {
             Self::DataView(w) => w.as_ptr() as usize,
             Self::Map(w) => w.as_ptr() as usize,
             Self::Set(w) => w.as_ptr() as usize,
-        }
+        };
+        WeakTargetId::Object(address)
     }
 
     pub fn is_alive(&self) -> bool {
         match self {
+            Self::Symbol(_) => true,
             Self::Object(w) => w.strong_count() > 0,
             Self::Array(w) => w.strong_count() > 0,
             Self::Callable(w) => w.strong_count() > 0,
@@ -81,6 +92,7 @@ impl WeakTarget {
 
     pub fn upgrade(&self) -> Option<Value> {
         match self {
+            Self::Symbol(id) => Some(Value::Symbol(*id)),
             Self::Object(w) => w.upgrade().map(Value::Object),
             Self::Array(w) => w.upgrade().map(|a| Value::Array(super::ArrayHandle(a))),
             Self::Callable(w) => w.upgrade().map(Value::Function),
@@ -112,7 +124,7 @@ pub struct WeakRefData {
 struct FinalizerEntry {
     target: WeakTarget,
     held_value: Value,
-    unregister_token: Option<usize>,
+    unregister_token: Option<WeakTargetId>,
 }
 
 pub struct FinalizationRegistryData {
@@ -154,6 +166,11 @@ pub fn weakref_prototype() -> Value { WEAKREF_INTRINSICS.with(|(p, _)| Value::Ob
 pub fn finalization_registry_function() -> Value { FINALIZATION_INTRINSICS.with(|(_, c)| c.clone()) }
 pub fn finalization_registry_prototype() -> Value { FINALIZATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
 
+thread_local! {
+    static MAP_ITERATOR_PROTOTYPE: Value = super::extras::tagged_iterator_prototype("Map Iterator");
+    static SET_ITERATOR_PROTOTYPE: Value = super::extras::tagged_iterator_prototype("Set Iterator");
+}
+
 fn make_map_iterator(map: Rc<RefCell<MapData>>, kind: u8) -> Value {
     let idx = Rc::new(std::cell::Cell::new(0usize));
     let iter = Value::object();
@@ -174,7 +191,7 @@ fn make_map_iterator(map: Rc<RefCell<MapData>>, kind: u8) -> Value {
     }).with_builtin_signature("next", 0);
     if let Value::Object(s) = &iter {
         let mut s = s.borrow_mut();
-        s.prototype = Some(super::extras::iterator_prototype());
+        s.prototype = Some(MAP_ITERATOR_PROTOTYPE.with(Clone::clone));
         s.insert_hidden(js_text("next"), next);
         s.symbols.get_or_insert_with(Default::default).define_data(
             SYM_ITERATOR,
@@ -201,7 +218,7 @@ fn make_set_iterator(set: Rc<RefCell<SetData>>, kind: u8) -> Value {
     }).with_builtin_signature("next", 0);
     if let Value::Object(s) = &iter {
         let mut s = s.borrow_mut();
-        s.prototype = Some(super::extras::iterator_prototype());
+        s.prototype = Some(SET_ITERATOR_PROTOTYPE.with(Clone::clone));
         s.insert_hidden(js_text("next"), next);
         s.symbols.get_or_insert_with(Default::default).define_data(
             SYM_ITERATOR,
@@ -733,19 +750,19 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("get"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.get requires a WeakMap"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Undefined); };
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut map = wm.borrow_mut();
         map.entries.retain(|(k, _)| k.is_alive());
-        Ok(map.entries.iter().find(|(k, _)| k.ptr_id() == id).map_or(Value::Undefined, |(_, v)| v.clone()))
+        Ok(map.entries.iter().find(|(k, _)| k.identity() == id).map_or(Value::Undefined, |(_, v)| v.clone()))
     }).with_builtin_signature("get", 1));
     proto.insert_hidden(js_text("set"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakMap(wm) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.set requires a WeakMap"))); };
         let target = WeakTarget::from_value(&argument(args, 0))?;
-        let id = target.ptr_id();
+        let id = target.identity();
         let val = argument(args, 1);
         let mut map = wm.borrow_mut();
         map.entries.retain(|(k, _)| k.is_alive());
-        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.ptr_id() == id) {
+        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
             slot.1 = val;
         } else {
             map.entries.push((target, val));
@@ -756,18 +773,18 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.has requires a WeakMap"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut map = wm.borrow_mut();
         map.entries.retain(|(k, _)| k.is_alive());
-        Ok(Value::Bool(map.entries.iter().any(|(k, _)| k.ptr_id() == id)))
+        Ok(Value::Bool(map.entries.iter().any(|(k, _)| k.identity() == id)))
     }).with_builtin_signature("has", 1));
     proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.delete requires a WeakMap"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut map = wm.borrow_mut();
         map.entries.retain(|(k, _)| k.is_alive());
-        if let Some(pos) = map.entries.iter().position(|(k, _)| k.ptr_id() == id) {
+        if let Some(pos) = map.entries.iter().position(|(k, _)| k.identity() == id) {
             map.entries.remove(pos);
             Ok(Value::Bool(true))
         } else {
@@ -795,9 +812,9 @@ fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
                 let k = super::get(&item, &Value::Number(0.0))?;
                 let v = super::get(&item, &Value::Number(1.0))?;
                 let target = WeakTarget::from_value(&k)?;
-                let id = target.ptr_id();
+                let id = target.identity();
                 let mut m = wm.borrow_mut();
-                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| ek.ptr_id() == id) {
+                if let Some(slot) = m.entries.iter_mut().find(|(ek, _)| ek.identity() == id) {
                     slot.1 = v;
                 } else {
                     m.entries.push((target, v));
@@ -853,10 +870,10 @@ fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("add"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakSet(ws) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.add requires a WeakSet"))); };
         let target = WeakTarget::from_value(&argument(args, 0))?;
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut set = ws.borrow_mut();
         set.entries.retain(WeakTarget::is_alive);
-        if !set.entries.iter().any(|k| k.ptr_id() == id) {
+        if !set.entries.iter().any(|k| k.identity() == id) {
             set.entries.push(target);
         }
         drop(set);
@@ -865,18 +882,18 @@ fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
     proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakSet(ws) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.has requires a WeakSet"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut set = ws.borrow_mut();
         set.entries.retain(WeakTarget::is_alive);
-        Ok(Value::Bool(set.entries.iter().any(|k| k.ptr_id() == id)))
+        Ok(Value::Bool(set.entries.iter().any(|k| k.identity() == id)))
     }).with_builtin_signature("has", 1));
     proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
         let Value::WeakSet(ws) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakSet.prototype.delete requires a WeakSet"))); };
         let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.ptr_id();
+        let id = target.identity();
         let mut set = ws.borrow_mut();
         set.entries.retain(WeakTarget::is_alive);
-        if let Some(pos) = set.entries.iter().position(|k| k.ptr_id() == id) {
+        if let Some(pos) = set.entries.iter().position(|k| k.identity() == id) {
             set.entries.remove(pos);
             Ok(Value::Bool(true))
         } else {
@@ -898,9 +915,9 @@ fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
             let mut iter = get_iterator(&init)?;
             while let Some(v) = iter.step()? {
                 let target = WeakTarget::from_value(&v)?;
-                let id = target.ptr_id();
+                let id = target.identity();
                 let mut s = ws.borrow_mut();
-                if !s.entries.iter().any(|k| k.ptr_id() == id) {
+                if !s.entries.iter().any(|k| k.identity() == id) {
                     s.entries.push(target);
                 }
             }
@@ -1020,14 +1037,14 @@ fn make_finalization_intrinsics() -> (ObjectHandle, Value) {
         }
         let token = match args.get(2) {
             None | Some(Value::Undefined) => None,
-            Some(v) => Some(WeakTarget::from_value(v)?.ptr_id()),
+            Some(v) => Some(WeakTarget::from_value(v)?.identity()),
         };
         reg.entries.borrow_mut().push(FinalizerEntry { target, held_value, unregister_token: token });
         Ok(Value::Undefined)
     }).with_builtin_signature("register", 2));
     proto.insert_hidden(js_text("unregister"), Value::compiled_function(false, |r, _, args| {
         let Value::FinalizationRegistry(reg) = r else { return Err(JsError::Thrown(Value::error("TypeError", "FinalizationRegistry.prototype.unregister requires a FinalizationRegistry"))); };
-        let token_id = WeakTarget::from_value(&argument(args, 0))?.ptr_id();
+        let token_id = WeakTarget::from_value(&argument(args, 0))?.identity();
         let mut entries = reg.entries.borrow_mut();
         let before = entries.len();
         entries.retain(|e| e.unregister_token != Some(token_id));

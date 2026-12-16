@@ -1130,6 +1130,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
         fixed_prototype: true,
         no_prototype: false,
         allocates_receiver: false,
+        generator_kind: None,
     })).with_builtin_signature(kind.name(), 3);
 
     if let Value::Function(function) = &mut ctor {

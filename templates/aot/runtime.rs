@@ -195,6 +195,7 @@ pub struct Callable {
     fixed_prototype: bool,
     no_prototype: bool,
     allocates_receiver: bool,
+    generator_kind: Option<bool>,
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
@@ -250,6 +251,10 @@ impl OwnedPropKey {
             Self::Symbol(id) => Value::Symbol(id),
         }
     }
+}
+
+fn is_registered_symbol(id: u64) -> bool {
+    SYMBOL_REGISTRY.with(|registry| registry.borrow().global_key.contains_key(&id))
 }
 
 struct SymbolRegistry {
@@ -683,6 +688,7 @@ thread_local! {
         let object = Value::object();
         if let Value::Object(storage) = &object {
             let mut storage = storage.borrow_mut();
+            storage.set_to_string_tag("JSON");
             storage.insert_hidden(JsText::Static(&[112, 97, 114, 115, 101]),
                 Value::function(json_parse).with_builtin_signature("parse", 2));
             storage.insert_hidden(JsText::Static(&[115, 116, 114, 105, 110, 103, 105, 102, 121]),
@@ -839,6 +845,14 @@ thread_local! {
 }
 
 impl ObjectStorage {
+    fn set_to_string_tag(&mut self, tag: &str) {
+        self.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG,
+            Value::text_vec(tag.encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+    }
+
     fn get(&self, key: &[u16]) -> Option<&Value> {
         self.values.get(key)
     }
@@ -1010,6 +1024,9 @@ impl ObjectStorage {
 
 impl ArrayData {
     pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
+        if let Some(prototype) = self.prototype.borrow().as_ref() {
+            prototype.trace_gc(out);
+        }
         if let ArrayStorage::General(items) = &*self.elements.borrow() {
             for v in items {
                 v.trace_gc(out);
@@ -1026,6 +1043,7 @@ impl ArrayData {
     }
 
     pub(crate) fn clear_for_gc(&self) {
+        *self.prototype.borrow_mut() = None;
         *self.elements.borrow_mut() = ArrayStorage::General(Vec::new());
         *self.sparse.borrow_mut() = None;
         *self.named.borrow_mut() = None;
@@ -1219,7 +1237,24 @@ impl Value {
             fixed_prototype: false,
             no_prototype: false,
             allocates_receiver: false,
+            generator_kind: None,
         }))
+    }
+
+    pub fn with_function_kind_prototype(self, asynchronous: bool, generator: bool) -> Self {
+        let Self::Function(mut function) = self else { unreachable!() };
+        let callable = Rc::get_mut(&mut function).unwrap();
+        callable.parent = Some(generator::function_kind_prototype(asynchronous, generator));
+        if generator {
+            callable.generator_kind = Some(asynchronous);
+            let prototype = generator::generator_prototype(asynchronous);
+            callable.properties.get_mut().define_data(
+                JsText::Static(PROTOTYPE_KEY),
+                object_create(prototype).unwrap_or_else(|_| unreachable!()),
+                PropertyAttributes { writable: true, enumerable: false, configurable: false },
+            );
+        }
+        Self::Function(function)
     }
 
     fn with_self_allocating_constructor(self) -> Self {
@@ -1284,7 +1319,18 @@ impl Value {
 
     pub fn call_with_receiver(self, receiver: Self, args: &[Value]) -> JsResult<Value> {
         match self {
-            Self::Function(function) => (function.body)(receiver, Self::Undefined, args),
+            Self::Function(function) => {
+                let result = (function.body)(receiver, Self::Undefined, args)?;
+                if let Some(asynchronous) = function.generator_kind
+                    && let Self::Object(storage) = &result
+                {
+                    let properties = function.properties.borrow();
+                    let prototype = properties.get(PROTOTYPE_KEY).filter(|value| value.is_object());
+                    storage.borrow_mut().prototype =
+                        Some(prototype.cloned().unwrap_or_else(|| generator::generator_prototype(asynchronous)));
+                }
+                Ok(result)
+            }
             Self::Proxy(proxy) => {
                 if !proxy.callable {
                     return Err(JsError::Thrown(Self::error("TypeError", "Proxy target is not callable")));
@@ -1480,9 +1526,8 @@ impl Value {
                 .unwrap_or_else(|| parse_number(&String::from_utf16_lossy(value))),
             Self::BigInt(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert a BigInt value to a number"))),
             Self::Symbol(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot convert a Symbol value to a number"))),
-            Self::Object(object) if object.borrow().boxed_primitive.is_some() =>
-                object.borrow().boxed_primitive.as_ref().unwrap().number()?,
-            _ => return Err("object-to-number conversion is outside the native subset".into()),
+            // ToPrimitive rejects object results, including boxed primitives.
+            _ => return to_primitive(self.clone(), Some("number"))?.number(),
         })
     }
 
@@ -1957,6 +2002,8 @@ pub struct ArrayHandle(Rc<ArrayData>);
 
 pub struct ArrayData {
     elements: RefCell<ArrayStorage>,
+    // None uses the intrinsic Array prototype. An explicit null is stored as a value.
+    prototype: RefCell<Option<Value>>,
     named: RefCell<Option<Box<ObjectStorage>>>,
     indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
     length_read_only: Cell<bool>,
@@ -2033,6 +2080,7 @@ impl ArrayHandle {
     fn new(storage: ArrayStorage) -> Self {
         let arr = Rc::new(ArrayData {
             elements: RefCell::new(storage),
+            prototype: RefCell::new(None),
             named: RefCell::new(None),
             indexed: RefCell::new(None),
             length_read_only: Cell::new(false),
@@ -2504,6 +2552,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         fixed_prototype: false,
         no_prototype: false,
         allocates_receiver: false,
+        generator_kind: None,
     })).with_builtin_signature("", 0);
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
@@ -2515,6 +2564,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         fixed_prototype: true,
         no_prototype: false,
         allocates_receiver: false,
+        generator_kind: None,
     })).with_builtin_signature("Function", 1);
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
@@ -2578,6 +2628,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 fixed_prototype: false,
                 no_prototype: true,
                 allocates_receiver: false,
+                generator_kind: None,
             }));
             Ok(bound
                 .with_function_length(bound_len)
@@ -2664,6 +2715,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             fixed_prototype: true,
             no_prototype: false,
             allocates_receiver: false,
+            generator_kind: None,
         }));
         {
             let mut storage = prototype.borrow_mut();
@@ -3045,7 +3097,7 @@ fn next_array_iteration_index(target: &Value, start: u64, end: u64) -> JsResult<
     {
         next = Some(next.map_or(index as u64, |current| current.min(index as u64)));
     }
-    let mut parent = array_prototype();
+    let mut parent = lookup_prototype(target)?;
     while !matches!(parent, Value::Null) {
         if !matches!(parent, Value::Object(_) | Value::Function(_) | Value::Error(_)) {
             return Ok(Some(start));
@@ -3407,7 +3459,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
     }
     match value {
         Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
-        Value::Array(_) => Ok(array_prototype()),
+        Value::Array(array) => Ok(array.0.prototype.borrow().clone().unwrap_or_else(array_prototype)),
         Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Promise(p) => Ok(p.0.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::ArrayBuffer(buf) => Ok(buf.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
@@ -3458,10 +3510,16 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
     if same_value(&get_prototype_of(target.clone())?, &requested) {
         return Ok(true);
     }
-    let (Value::Object(object) | Value::Error(object)) = target else {
-        return Ok(false);
-    };
-    if object.borrow().non_extensible || OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) {
+    match target {
+        Value::Object(object) | Value::Error(object) => {
+            if OBJECT_INTRINSICS.with(|(root, _)| Rc::ptr_eq(object, root)) {
+                return Ok(false);
+            }
+        }
+        Value::Array(_) => {}
+        _ => return Ok(false),
+    }
+    if !is_extensible(target)? {
         return Ok(false);
     }
     let mut parent = requested;
@@ -3471,7 +3529,11 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
         }
         parent = get_prototype_of(parent)?;
     }
-    object.borrow_mut().prototype = prototype;
+    match target {
+        Value::Object(object) | Value::Error(object) => object.borrow_mut().prototype = prototype,
+        Value::Array(array) => *array.0.prototype.borrow_mut() = Some(prototype.unwrap_or(Value::Null)),
+        _ => unreachable!(),
+    }
     Ok(true)
 }
 
@@ -4606,8 +4668,9 @@ impl MethodCall {
 }
 
 pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCall> {
-    if matches!(receiver, Value::Array(_))
-        && matches!(name, "push" | "pop" | "indexOf" | "includes" | "reverse" | "fill")
+    if let Value::Array(array) = &receiver
+        && (array.0.prototype.borrow().is_some()
+            || matches!(name, "push" | "pop" | "indexOf" | "includes" | "reverse" | "fill"))
     {
         let callee = get(&receiver, &Value::text_vec(name.encode_utf16().collect()))?;
         return Ok(MethodCall::Property { receiver, callee });
@@ -4856,7 +4919,7 @@ fn array_builtin(receiver: Value, method: &str, args: &[Value]) -> JsResult<Valu
         && !values.0.length_read_only.get()
         && !values.0.non_extensible.get()
         && (method != "push" && matches!(*values.0.elements.borrow(), ArrayStorage::Packed(_))
-            || !array_has_indexed_prototype()?)
+            || !array_has_indexed_prototype(&target)?)
     {
         match method {
             "push" if values.len_int() as u64 + args.len() as u64 <= u32::MAX as u64 => {
@@ -4917,8 +4980,8 @@ fn array_builtin(receiver: Value, method: &str, args: &[Value]) -> JsResult<Valu
     array_property_method(target, method, args)
 }
 
-fn array_has_indexed_prototype() -> JsResult<bool> {
-    let mut parent = array_prototype();
+fn array_has_indexed_prototype(target: &Value) -> JsResult<bool> {
+    let mut parent = lookup_prototype(target)?;
     while !matches!(parent, Value::Null) {
         let (Value::Object(storage) | Value::Error(storage)) = &parent else {
             return Ok(true);
@@ -5393,10 +5456,7 @@ fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
 
 #[inline]
 pub fn to_number(value: &Value) -> JsResult<f64> {
-    if !value.is_object() {
-        return value.number();
-    }
-    to_primitive(value.clone(), Some("number"))?.number()
+    value.number()
 }
 
 pub fn to_primitive(value: Value, hint: Option<&str>) -> JsResult<Value> {
@@ -5826,7 +5886,7 @@ pub fn monotonic_millis() -> Value {
 
 fn json_parse(args: &[Value]) -> JsResult<Value> {
     let Value::Text(text) = to_string(argument(args, 0))? else { unreachable!() };
-    let reviver = args.get(1).filter(|value| matches!(value, Value::Function(_)));
+    let reviver = args.get(1).filter(|value| value.is_callable());
     let mut parser = JsonParser { text: &text, position: 0, track_sources: reviver.is_some() };
     let node = parser.value(0)?;
     parser.skip_space();
@@ -5906,8 +5966,9 @@ fn json_revive(
             }
             Ok(())
         };
-        if let Value::Array(array) = &value {
-            for index in 0..array.len_int() {
+        if is_array(&value)? {
+            let length = length_of_array_like(&value)?;
+            for index in 0..length {
                 visit(JsText::Owned(Rc::new(index.to_string().encode_utf16().collect())))?;
             }
         } else {
@@ -5929,20 +5990,13 @@ fn json_revive(
 }
 
 fn json_replace_property(holder: &Value, key: JsText, value: Value) -> JsResult<()> {
-    let can_replace = match own_property(holder, &key)? {
-        Some(property) => property.configurable,
-        None => is_extensible(holder)?,
-    };
-    if !can_replace {
-        return Ok(());
-    }
-    if let Value::Array(array) = holder && let Some(index) = index(&key) {
-        if array.can_write_index(index) {
-            array.define_index(index, OwnProperty::new(value, true, true, true), PropertyAttributes::default())?;
-        }
-    } else if let Some(storage) = ordinary_storage(holder) {
-        storage.borrow_mut().define_data(key, value, PropertyAttributes::default());
-    }
+    try_apply_property_update(holder, OwnedPropKey::Text(key), PropertyUpdate {
+        value: Some(value),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Default::default()
+    })?;
     Ok(())
 }
 
@@ -6145,13 +6199,14 @@ impl JsonParser<'_> {
 
 fn json_stringify(args: &[Value]) -> JsResult<Value> {
     let replacer = argument(args, 1);
-    let keys = match &replacer {
-        Value::Array(array) => Some(json_property_list(array)?),
-        _ => None,
+    let keys = if !replacer.is_callable() && is_array(&replacer)? {
+        Some(json_property_list(&replacer)?)
+    } else {
+        None
     };
     let gap = json_gap(argument(args, 2))?;
     let mut writer = JsonWriter {
-        replacer: matches!(replacer, Value::Function(_)).then_some(replacer),
+        replacer: replacer.is_callable().then_some(replacer),
         keys,
         gap,
         output: Vec::new(),
@@ -6174,13 +6229,12 @@ fn json_boxed_value(value: &Value) -> Option<Value> {
     }
 }
 
-fn json_property_list(array: &ArrayHandle) -> JsResult<Vec<Value>> {
+fn json_property_list(array: &Value) -> JsResult<Vec<Value>> {
     let mut keys = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let array = Value::Array(array.clone());
-    let Value::Number(length) = get(&array, &Value::static_text(LENGTH_KEY))? else { unreachable!() };
-    for index in 0..length as u64 {
-        let value = get(&array, &Value::Number(index as f64))?;
+    let length = length_of_array_like(array)?;
+    for index in 0..length {
+        let value = get(array, &Value::Number(index as f64))?;
         if matches!(value, Value::Text(_) | Value::Number(_))
             || matches!(json_boxed_value(&value), Some(Value::Text(_) | Value::Number(_)))
         {
@@ -6229,7 +6283,7 @@ impl JsonWriter {
         let mut value = get(holder, key)?;
         if value.is_object() {
             let method = get(&value, &Value::static_text(&[116, 111, 74, 83, 79, 78]))?;
-            if matches!(method, Value::Function(_)) {
+            if method.is_callable() {
                 value = method.call_with_receiver(value, std::slice::from_ref(key))?;
             }
         }
@@ -6248,7 +6302,8 @@ impl JsonWriter {
             };
         }
         match &value {
-            Value::Undefined | Value::Hole | Value::Function(_) => return Ok(false),
+            Value::Undefined | Value::Hole => return Ok(false),
+            _ if value.is_callable() => return Ok(false),
             Value::Text(text) => json_quote(text, &mut self.output),
             Value::Number(number) if !number.is_finite() => self.output.extend([110, 117, 108, 108]),
             _ if value.is_object() => self.container(value)?,
@@ -6266,9 +6321,9 @@ impl JsonWriter {
         }
         self.ancestors.push(value.clone());
         let depth = self.ancestors.len();
-        if let Value::Array(array) = &value {
+        if is_array(&value)? {
             self.output.push(91);
-            let length = array.len_int();
+            let length = length_of_array_like(&value)?;
             for index in 0..length {
                 if index != 0 {
                     self.output.push(44);
@@ -6510,13 +6565,8 @@ fn make_array_iterator(target: Value) -> Value {
         Ok(iter_result(value, false))
     }).with_builtin_signature("next", 0);
     thread_local! {
-        static ARRAY_ITERATOR_PROTOTYPE: Value = {
-            let p = Value::object();
-            if let Value::Object(s) = &p {
-                s.borrow_mut().prototype = Some(extras::iterator_prototype());
-            }
-            p
-        };
+        static ARRAY_ITERATOR_PROTOTYPE: Value =
+            extras::tagged_iterator_prototype("Array Iterator");
     }
     if let Value::Object(storage) = &iter {
         let mut s = storage.borrow_mut();
@@ -6551,13 +6601,8 @@ fn make_string_iterator(string_val: Value) -> Value {
         Ok(iter_result(Value::text(&text[i..i + step]), false))
     }).with_builtin_signature("next", 0);
     thread_local! {
-        static STRING_ITERATOR_PROTOTYPE: Value = {
-            let p = Value::object();
-            if let Value::Object(s) = &p {
-                s.borrow_mut().prototype = Some(extras::iterator_prototype());
-            }
-            p
-        };
+        static STRING_ITERATOR_PROTOTYPE: Value =
+            extras::tagged_iterator_prototype("String Iterator");
     }
     if let Value::Object(storage) = &iter {
         let mut s = storage.borrow_mut();
@@ -6988,6 +7033,86 @@ pub fn array_function() -> Value {
     ARRAY_CONSTRUCTOR.with(Clone::clone)
 }
 
+fn f16_round(value: f64) -> f64 {
+    let magnitude = value.abs();
+    if !value.is_finite() {
+        return value;
+    }
+    if magnitude >= 65520.0 {
+        return f64::INFINITY.copysign(value);
+    }
+    // Binary16 subnormals use the same spacing as the smallest normal binade.
+    let exponent = ((magnitude.to_bits() >> 52) as i32 - 1023).max(-14);
+    let spacing = f64::from_bits(((exponent - 10 + 1023) as u64) << 52);
+    ((magnitude / spacing).round_ties_even() * spacing).copysign(value)
+}
+
+fn math_sum_precise(args: &[Value]) -> JsResult<Value> {
+    use num_bigint::{BigInt, Sign};
+
+    let input = argument(args, 0);
+    if matches!(input, Value::Undefined | Value::Null) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Math.sumPrecise requires an iterable")));
+    }
+    let mut iterator = get_iterator(&input)?;
+    // Accumulate exactly in units of the smallest positive binary64 subnormal.
+    let mut total = BigInt::default();
+    let mut negative_zero = true;
+    let mut nan = false;
+    let mut positive_infinity = false;
+    let mut negative_infinity = false;
+    let mut count = 0u64;
+    while let Some(value) = iterator.step()? {
+        count += 1;
+        if count >= 1 << 53 {
+            let _ = iterator.close();
+            return Err(JsError::Thrown(Value::error("RangeError", "Math.sumPrecise iterable is too long")));
+        }
+        let Value::Number(number) = value else {
+            let _ = iterator.close();
+            return Err(JsError::Thrown(Value::error("TypeError", "Math.sumPrecise requires numbers")));
+        };
+        if !number.is_finite() {
+            nan |= number.is_nan();
+            positive_infinity |= number == f64::INFINITY;
+            negative_infinity |= number == f64::NEG_INFINITY;
+        } else if number != 0.0 {
+            negative_zero = false;
+            let bits = number.abs().to_bits();
+            let exponent = (bits >> 52) as usize;
+            let fraction = bits & ((1 << 52) - 1);
+            let significand = if exponent == 0 { fraction } else { fraction | (1 << 52) };
+            let term = BigInt::from(significand) << exponent.saturating_sub(1);
+            if number.is_sign_negative() { total -= term; } else { total += term; }
+        } else if number.is_sign_positive() {
+            negative_zero = false;
+        }
+    }
+    if nan || (positive_infinity && negative_infinity) {
+        return Ok(Value::Number(f64::NAN));
+    }
+    if positive_infinity || negative_infinity {
+        return Ok(Value::Number(if positive_infinity { f64::INFINITY } else { f64::NEG_INFINITY }));
+    }
+    if negative_zero {
+        return Ok(Value::Number(-0.0));
+    }
+
+    let magnitude = total.magnitude();
+    let shift = magnitude.bits().saturating_sub(53);
+    let mut significand = (magnitude >> shift).iter_u64_digits().next().unwrap_or(0);
+    if shift > 0 && magnitude.bit(shift - 1)
+        && (significand & 1 != 0 || magnitude.trailing_zeros().unwrap() < shift - 1)
+    {
+        significand += 1;
+    }
+    // The leading significand bit contributes to the biased exponent, including
+    // a carry when rounding moves the sum into the next binade.
+    let bits = ((shift << 52) + significand).min(f64::INFINITY.to_bits());
+    let sign = if total.sign() == Sign::Minus { 1 << 63 } else { 0 };
+    Ok(Value::Number(f64::from_bits(sign | bits)))
+}
+
 pub fn math_object() -> Value {
     MATH_OBJECT.with(Clone::clone)
 }
@@ -7079,7 +7204,8 @@ async fn array_from_async(constructor: Value, items: Value, mapfn: Value, this_a
             }
             // Async-from-sync iterators also unwrap the value of a completed result.
             let value = if !done || !is_async {
-                promise::await_value(get(&next, &Value::static_text(&[118, 97, 108, 117, 101]))?).await?
+                let value = get(&next, &Value::static_text(&[118, 97, 108, 117, 101]))?;
+                if !is_async || mapping { promise::await_value(value).await? } else { value }
             } else {
                 Value::Undefined
             };
@@ -7287,7 +7413,7 @@ fn make_math_object() -> Value {
                 }).with_builtin_signature(name, 1),
             );
         }
-        let unary2: [(&str, fn(f64) -> f64); 8] = [
+        let unary2: [(&str, fn(f64) -> f64); 9] = [
             ("round", |x| if x.is_nan() || x.is_infinite() || x == 0.0 { x } else if x < 0.0 && x >= -0.5 { -0.0 } else { (x + 0.5).floor() }),
             ("sign", |x| if x.is_nan() || x == 0.0 { x } else { x.signum() }),
             ("sin", f64::sin),
@@ -7296,6 +7422,7 @@ fn make_math_object() -> Value {
             ("tan", f64::tan),
             ("tanh", f64::tanh),
             ("trunc", f64::trunc),
+            ("f16round", f16_round),
         ];
         for (name, f) in unary2 {
             storage.insert_hidden(
@@ -7306,12 +7433,16 @@ fn make_math_object() -> Value {
             );
         }
         storage.insert_hidden(
+            JsText::Owned(Rc::new("sumPrecise".encode_utf16().collect())),
+            Value::function(math_sum_precise).with_builtin_signature("sumPrecise", 1),
+        );
+        storage.insert_hidden(
             JsText::Owned(Rc::new("max".encode_utf16().collect())),
             Value::compiled_function(false, |_, _, args| {
                 let mut res = f64::NEG_INFINITY;
                 for arg in args {
                     let n = to_number(arg)?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
+                    if n.is_nan() { res = n; }
                     if n > res || (n == 0.0 && res == 0.0 && n.is_sign_positive()) { res = n; }
                 }
                 Ok(Value::Number(res))
@@ -7323,7 +7454,7 @@ fn make_math_object() -> Value {
                 let mut res = f64::INFINITY;
                 for arg in args {
                     let n = to_number(arg)?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
+                    if n.is_nan() { res = n; }
                     if n < res || (n == 0.0 && res == 0.0 && n.is_sign_negative()) { res = n; }
                 }
                 Ok(Value::Number(res))
@@ -7554,6 +7685,7 @@ pub fn class_constructor(
         fixed_prototype: true,
         no_prototype: false,
         allocates_receiver: false,
+        generator_kind: None,
     }));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(

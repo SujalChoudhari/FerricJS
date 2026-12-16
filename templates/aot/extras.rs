@@ -137,6 +137,12 @@ thread_local! {
 
 pub fn atomics_object() -> Value { ATOMICS_OBJECT.with(Clone::clone) }
 pub fn iterator_function() -> Value { ITERATOR_INTRINSICS.with(|(_, c)| c.clone()) }
+pub(super) fn tagged_iterator_prototype(tag: &str) -> Value {
+    let mut storage = ObjectStorage { prototype: Some(iterator_prototype()), ..Default::default() };
+    storage.set_to_string_tag(tag);
+    Value::Object(Rc::new(RefCell::new(storage)))
+}
+
 pub fn iterator_prototype() -> Value { ITERATOR_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
 pub fn async_iterator_prototype() -> Value { ASYNC_ITERATOR_PROTOTYPE.with(Clone::clone) }
 pub fn disposable_stack_function() -> Value { DISPOSABLE_STACK_INTRINSICS.with(|(_, c)| c.clone()) }

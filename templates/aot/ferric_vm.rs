@@ -613,38 +613,7 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
             let _ = runtime::set(&obj, &Value::text(&"log".encode_utf16().collect::<Vec<_>>()), log);
             Some(obj)
         }
-        "Math" => {
-            let obj = Value::object();
-            let floor = Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Number(args.first().unwrap_or(&Value::Undefined).number()?.floor()))
-            });
-            let abs = Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Number(args.first().unwrap_or(&Value::Undefined).number()?.abs()))
-            });
-            let max = Value::compiled_function(false, |_, _, args| {
-                let mut m = f64::NEG_INFINITY;
-                for a in args {
-                    let n = a.number()?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
-                    if n > m { m = n; }
-                }
-                Ok(Value::Number(m))
-            });
-            let min = Value::compiled_function(false, |_, _, args| {
-                let mut m = f64::INFINITY;
-                for a in args {
-                    let n = a.number()?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
-                    if n < m { m = n; }
-                }
-                Ok(Value::Number(m))
-            });
-            let _ = runtime::set(&obj, &Value::text(&"floor".encode_utf16().collect::<Vec<_>>()), floor);
-            let _ = runtime::set(&obj, &Value::text(&"abs".encode_utf16().collect::<Vec<_>>()), abs);
-            let _ = runtime::set(&obj, &Value::text(&"max".encode_utf16().collect::<Vec<_>>()), max);
-            let _ = runtime::set(&obj, &Value::text(&"min".encode_utf16().collect::<Vec<_>>()), min);
-            Some(obj)
-        }
+        "Math" => Some(runtime::math_object()),
         _ => None,
     }
 }
@@ -661,6 +630,12 @@ pub fn make_callable(bc: Rc<Bytecode>, bindings: Vec<Binding>) -> Value {
         }
         exec_bytecode(bc.clone(), this, args, bindings.clone())
     });
+    let fn_val = match kind {
+        FunctionKind::Normal => fn_val,
+        FunctionKind::Async => fn_val.with_function_kind_prototype(true, false),
+        FunctionKind::Generator => fn_val.with_function_kind_prototype(false, true),
+        FunctionKind::AsyncGenerator => fn_val.with_function_kind_prototype(true, true),
+    };
     if let Some(src) = source {
         let to_str = Value::compiled_function(false, move |_, _, _| {
             Ok(Value::text_vec(src.encode_utf16().collect()))

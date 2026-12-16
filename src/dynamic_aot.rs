@@ -4873,7 +4873,7 @@ impl<'a> Compiler<'a> {
                                 fallback
                             }
                         } else if matches!(target_name, Some(
-                            "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy"
+                            "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy" | "Math"
                             | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Temporal" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
                             | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
                             | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
@@ -5920,7 +5920,11 @@ impl<'a> Compiler<'a> {
             expression.push_str("}))\n");
         }
         let expected_len = parameters.as_ref().iter().take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
-        writeln!(expression, "}}).with_function_length({expected_len})\n}}").unwrap();
+        write!(expression, "}}).with_function_length({expected_len})").unwrap();
+        if asynchronous || generator {
+            write!(expression, ".with_function_kind_prototype({asynchronous}, {generator})").unwrap();
+        }
+        expression.push_str("\n}");
         if compiler.uses_ferric_vm.get() {
             self.uses_ferric_vm.set(true);
         }
@@ -6493,32 +6497,6 @@ fn math_call(method: &str, args: &[String]) -> Option<String> {
         ("imul", [a, b]) => format!(
             "Value::Number(f64::from(runtime::to_i32(({a}).number()?).wrapping_mul(runtime::to_i32(({b}).number()?))))"
         ),
-        ("min", []) => "Value::Number(f64::INFINITY)".into(),
-        ("max", []) => "Value::Number(f64::NEG_INFINITY)".into(),
-        ("min", [a, b]) => format!(
-            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.min(y) }} }})"
-        ),
-        ("max", [a, b]) => format!(
-            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.max(y) }} }})"
-        ),
-        ("min", many) => {
-            let mut s = String::from("{ let mut _m = f64::INFINITY;");
-            for a in many {
-                use std::fmt::Write;
-                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v < _m {{ _m = _v; }}").unwrap();
-            }
-            s.push_str(" Value::Number(_m) }");
-            s
-        }
-        ("max", many) => {
-            let mut s = String::from("{ let mut _m = f64::NEG_INFINITY;");
-            for a in many {
-                use std::fmt::Write;
-                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v > _m {{ _m = _v; }}").unwrap();
-            }
-            s.push_str(" Value::Number(_m) }");
-            s
-        }
         _ => return None,
     })
 }

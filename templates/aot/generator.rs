@@ -8,8 +8,8 @@ use std::{
 };
 
 use super::{
-    JsError, JsResult, JsText, ObjectStorage, PropertyAttributes, SYM_ASYNC_ITERATOR,
-    SYM_TO_STRING_TAG, Value, get, get_iterator, get_iterator_from_method, iter_result, promise,
+    JsError, JsResult, JsText, ObjectStorage, SYM_ASYNC_ITERATOR,
+    Value, get, get_iterator, get_iterator_from_method, iter_result, promise,
 };
 
 #[derive(Default)]
@@ -167,6 +167,34 @@ thread_local! {
     static ASYNC_GENERATOR_PROTOTYPE: Value = make_generator_prototype(true);
 }
 
+thread_local! {
+    static GENERATOR_FUNCTION_PROTOTYPE: Value = make_function_kind_prototype("GeneratorFunction", Some(false));
+    static ASYNC_FUNCTION_PROTOTYPE: Value = make_function_kind_prototype("AsyncFunction", None);
+    static ASYNC_GENERATOR_FUNCTION_PROTOTYPE: Value = make_function_kind_prototype("AsyncGeneratorFunction", Some(true));
+}
+
+fn make_function_kind_prototype(tag: &str, generator: Option<bool>) -> Value {
+    let mut storage = ObjectStorage { prototype: Some(super::function_prototype()), ..Default::default() };
+    storage.set_to_string_tag(tag);
+    if let Some(asynchronous) = generator {
+        storage.define_data(
+            JsText::Static(super::PROTOTYPE_KEY),
+            generator_prototype(asynchronous),
+            super::PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+    }
+    Value::Object(Rc::new(RefCell::new(storage)))
+}
+
+pub(super) fn function_kind_prototype(asynchronous: bool, generator: bool) -> Value {
+    match (asynchronous, generator) {
+        (false, true) => GENERATOR_FUNCTION_PROTOTYPE.with(Clone::clone),
+        (true, false) => ASYNC_FUNCTION_PROTOTYPE.with(Clone::clone),
+        (true, true) => ASYNC_GENERATOR_FUNCTION_PROTOTYPE.with(Clone::clone),
+        (false, false) => super::function_prototype(),
+    }
+}
+
 fn make_generator_prototype(asynchronous: bool) -> Value {
     let (parent, tag) = if asynchronous {
         (super::extras::async_iterator_prototype(), "AsyncGenerator")
@@ -174,11 +202,7 @@ fn make_generator_prototype(asynchronous: bool) -> Value {
         (super::extras::iterator_prototype(), "Generator")
     };
     let mut proto = ObjectStorage { prototype: Some(parent), ..ObjectStorage::default() };
-    proto.symbols.get_or_insert_with(Default::default).define_data(
-        SYM_TO_STRING_TAG,
-        Value::text_vec(tag.encode_utf16().collect()),
-        PropertyAttributes { writable: false, enumerable: false, configurable: true },
-    );
+    proto.set_to_string_tag(tag);
     type ResumeMethod = fn(Value) -> JsResult<Resume>;
     for (name, resume) in [
         ("next", (|value| Ok(Resume::Next(value))) as ResumeMethod),
@@ -212,12 +236,16 @@ fn make_generator_prototype(asynchronous: bool) -> Value {
     Value::Object(Rc::new(RefCell::new(proto)))
 }
 
-fn generator_object(asynchronous: bool, step: GeneratorStep) -> Value {
-    let prototype = if asynchronous {
+pub(super) fn generator_prototype(asynchronous: bool) -> Value {
+    if asynchronous {
         ASYNC_GENERATOR_PROTOTYPE.with(Clone::clone)
     } else {
         GENERATOR_PROTOTYPE.with(Clone::clone)
-    };
+    }
+}
+
+fn generator_object(asynchronous: bool, step: GeneratorStep) -> Value {
+    let prototype = generator_prototype(asynchronous);
     let generator = Value::object();
     if let Value::Object(storage) = &generator {
         let mut storage = storage.borrow_mut();
