@@ -592,7 +592,6 @@ impl<'a> Compiler<'a> {
             last_index_of: interner.get("lastIndexOf"),
             substring: interner.get("substring"),
             string: interner.get("String"),
-            from_char_code: interner.get("fromCharCode"),
         };
         Self {
             intrinsics,
@@ -4853,9 +4852,6 @@ impl<'a> Compiler<'a> {
                         let shortcut = match (target_name, method, args.as_slice()) {
                             (Some("console"), "log", [value]) => Some(format!("runtime::log({value})?")),
                             (Some("performance"), "now", []) => Some("runtime::monotonic_millis()".into()),
-                            (Some("String"), "fromCharCode", [value]) => {
-                                Some(format!("Value::text(&[runtime::to_u32(({value}).number()?) as u16])"))
-                            }
                             (Some("Math"), _, _) if receiver_id.is_some_and(|id| !locals.contains_key(&id)) => {
                                 math_call(method, &args)
                             }
@@ -4873,7 +4869,7 @@ impl<'a> Compiler<'a> {
                                 fallback
                             }
                         } else if matches!(target_name, Some(
-                            "Object" | "Number" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy" | "Math"
+                            "Object" | "Number" | "String" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy" | "Math"
                             | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Temporal" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
                             | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
                             | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"

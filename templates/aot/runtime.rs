@@ -205,6 +205,8 @@ const TOSTRING_KEY: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
 const VALUE_OF_KEY: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
 const JOIN_KEY: &[u16] = &[106, 111, 105, 110];
 const NAME_KEY: &[u16] = &[110, 97, 109, 101];
+const RAW_KEY: &[u16] = &[114, 97, 119];
+const STACK_KEY: &[u16] = &[115, 116, 97, 99, 107];
 const LENGTH_KEY: &[u16] = &[108, 101, 110, 103, 116, 104];
 const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
@@ -447,6 +449,7 @@ pub struct ObjectStorage {
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
     boxed_primitive: Option<Value>,
+    error_stack: Option<JsText>,
     raw_json: Option<Box<JsText>>,
     wrapped_iterator: Option<Box<IteratorRecord>>,
     generator_step: Option<(bool, generator::GeneratorStep)>,
@@ -667,6 +670,7 @@ thread_local! {
         if let Value::Function(function) = &mut constructor {
             Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
             function.ensure_prototype();
+            install_string_statics(&mut function.properties.borrow_mut());
             if let Some(Value::Object(prototype)) = function.properties.borrow().get(PROTOTYPE_KEY) {
                 let mut prototype = prototype.borrow_mut();
                 let default = Value::static_text(&[]);
@@ -2726,6 +2730,44 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
                 storage.insert_hidden(JsText::Static(TOSTRING_KEY),
                     Value::compiled_function(false, |receiver, _, _| error_to_string(receiver))
                         .with_builtin_signature("toString", 0));
+                storage.define_accessor(
+                    JsText::Static(STACK_KEY),
+                    Accessor {
+                        getter: Value::compiled_function(false, |receiver, _, _| {
+                            if !receiver.is_object() {
+                                return Err(JsError::Thrown(Value::error("TypeError", "Error.prototype.stack requires an object")));
+                            }
+                            Ok(match receiver {
+                                Value::Error(error) => error.borrow().error_stack.clone().map_or(Value::Undefined, Value::Text),
+                                _ => Value::Undefined,
+                            })
+                        }).with_builtin_signature("get stack", 0),
+                        setter: Value::compiled_function(false, |receiver, _, args| {
+                            let value = argument(args, 0);
+                            if !receiver.is_object() || !matches!(value, Value::Text(_)) {
+                                return Err(JsError::Thrown(Value::error("TypeError", "Error.prototype.stack requires an object receiver and a string value")));
+                            }
+                            let error = error_constructor("Error");
+                            let prototype = get(&error, &Value::static_text(PROTOTYPE_KEY))?;
+                            if receiver.equals(&prototype) {
+                                return Err(JsError::Thrown(Value::error("TypeError", "Cannot assign to Error.prototype.stack")));
+                            }
+                            if own_property(&receiver, STACK_KEY)?.is_some() {
+                                set_property(&receiver, &Value::static_text(STACK_KEY), value, true)?;
+                            } else {
+                                apply_property_update(&receiver, OwnedPropKey::Text(JsText::Static(STACK_KEY)), PropertyUpdate {
+                                    value: Some(value),
+                                    writable: Some(true),
+                                    enumerable: Some(true),
+                                    configurable: Some(true),
+                                    ..Default::default()
+                                })?;
+                            }
+                            Ok(Value::Undefined)
+                        }).with_builtin_signature("set stack", 1),
+                    },
+                    PropertyAttributes { writable: false, enumerable: false, configurable: true },
+                );
             }
         }
         if name == "Error" {
@@ -2742,9 +2784,15 @@ fn create_error(name: &'static str, message: Option<Value>, cause: Option<Value>
         unreachable!("error intrinsics require their original prototype");
     };
     let mut storage = ObjectStorage { prototype: Some(Value::Object(prototype)), ..ObjectStorage::default() };
+    let mut stack: Vec<u16> = name.encode_utf16().collect();
     if let Some(message) = message {
+        if let Value::Text(text) = &message && !text.is_empty() {
+            stack.extend([b':' as u16, b' ' as u16]);
+            stack.extend_from_slice(text);
+        }
         storage.insert_hidden(JsText::Static(MESSAGE_KEY), message);
     }
+    storage.error_stack = Some(JsText::Owned(Rc::new(stack)));
     if let Some(cause) = cause {
         storage.insert_hidden(JsText::Static(CAUSE_KEY), cause);
     }
@@ -4684,7 +4732,8 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         _ if matches!(name, "toLocaleString" | "__defineGetter__" | "__defineSetter__"
             | "__lookupGetter__" | "__lookupSetter__") => false,
         Value::Array(_) => !matches!(name, "join" | "toString" | "propertyIsEnumerable"),
-        Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"),
+        Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"
+            | "charAt" | "endsWith" | "includes" | "lastIndexOf" | "match" | "replaceAll" | "split"),
         _ => false,
     };
     if is_intrinsic {
@@ -4729,33 +4778,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 .map_or(start, |index| index + 1);
             Ok(Value::Text(text.slice_range(start, end)))
         }
-        (Value::Text(text), "split", [Value::Text(separator)]) => {
-            if separator.is_empty() {
-                return Ok(Value::array(
-                    text.iter().map(|unit| Value::text(&[*unit])).collect(),
-                ));
-            }
-            let slice = &text[..];
-            let mut pos = 0;
-            let mut parts = Vec::new();
-            if separator.len() == 1 {
-                let sep = separator[0];
-                while let Some(rel) = slice[pos..].iter().position(|&u| u == sep) {
-                    parts.push(Value::Text(text.slice_range(pos, pos + rel)));
-                    pos += rel + 1;
-                }
-            } else {
-                while let Some(rel) = slice[pos..]
-                    .windows(separator.len())
-                    .position(|window| window == &separator[..])
-                {
-                    parts.push(Value::Text(text.slice_range(pos, pos + rel)));
-                    pos += rel + separator.len();
-                }
-            }
-            parts.push(Value::Text(text.slice_range(pos, slice.len())));
-            Ok(Value::array(parts))
-        }
         (Value::Text(text), "charCodeAt", args) => {
             let idx = match args.first() {
                 None => 0.0,
@@ -4767,19 +4789,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 Ok(Value::Number(f64::from(unit)))
             } else {
                 Ok(Value::Number(f64::NAN))
-            }
-        }
-        (Value::Text(text), "charAt", args) => {
-            let idx = match args.first() {
-                None => 0.0,
-                Some(v) => v.number()?,
-            };
-            if let Some(i) = numeric_index(idx)
-                && let Some(&unit) = text.get(i)
-            {
-                Ok(Value::text(&[unit]))
-            } else {
-                Ok(Value::text(&[]))
             }
         }
         (Value::Text(text), "slice" | "substring", args) => {
@@ -4838,45 +4847,6 @@ pub fn method(target: Value, key: &'static str, args: Vec<Value>) -> JsResult<Va
                 None => "undefined".encode_utf16().collect(),
             };
             Ok(Value::Bool(text.starts_with(&sub)))
-        }
-        (Value::Text(text), "endsWith", args) => {
-            let sub = match args.first() {
-                Some(v) => to_string(v.clone())?.primitive_text()?,
-                None => "undefined".encode_utf16().collect(),
-            };
-            Ok(Value::Bool(text.ends_with(&sub)))
-        }
-        (Value::Text(text), "includes", args) => {
-            let sub = match args.first() {
-                Some(v) => to_string(v.clone())?.primitive_text()?,
-                None => "undefined".encode_utf16().collect(),
-            };
-            if sub.is_empty() {
-                return Ok(Value::Bool(true));
-            }
-            Ok(Value::Bool(
-                text.windows(sub.len()).any(|w| w == sub.as_slice()),
-            ))
-        }
-        (Value::Text(text), "replaceAll", [from, to]) => {
-            let a = to_string(from.clone())?.primitive_text()?;
-            let b = to_string(to.clone())?.primitive_text()?;
-            if a.is_empty() {
-                return Ok(Value::Text(text));
-            }
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i + a.len() <= text.len() {
-                if &text[i..i + a.len()] == a.as_slice() {
-                    out.extend_from_slice(&b);
-                    i += a.len();
-                } else {
-                    out.push(text[i]);
-                    i += 1;
-                }
-            }
-            out.extend_from_slice(&text[i..]);
-            Ok(Value::text(&out))
         }
         (Value::Array(values), "shift", []) => {
             let mut storage = values.0.elements.borrow_mut();
@@ -7653,7 +7623,10 @@ pub fn freeze_array(arr: &Value) -> JsResult<()> {
 }
 
 pub fn set_template_raw(tmpl: &Value, raw: Value) -> JsResult<()> {
-    define_literal_property(tmpl, OwnedPropKey::Text(JsText::Owned(Rc::new("raw".encode_utf16().collect()))), raw, false)?;
+    apply_property_update(tmpl, OwnedPropKey::Text(JsText::Static(RAW_KEY)), PropertyUpdate {
+        value: Some(raw),
+        ..Default::default()
+    })?;
     let _ = set_integrity_level(tmpl.clone(), true)?;
     Ok(())
 }
@@ -8464,20 +8437,145 @@ fn install_extra_array_methods(proto: &ObjectHandle) {
     }
 }
 
+fn install_string_statics(properties: &mut ObjectStorage) {
+    let js = |s: &str| JsText::Owned(Rc::new(s.encode_utf16().collect()));
+    properties.insert_hidden(js("fromCharCode"), Value::compiled_function(false, |_, _, args| {
+        let units = args.iter().map(|arg| Ok(to_u32(to_number(arg)?) as u16))
+            .collect::<JsResult<Vec<_>>>()?;
+        Ok(Value::text_vec(units))
+    }).with_builtin_signature("fromCharCode", 1));
+
+    properties.insert_hidden(js("fromCodePoint"), Value::compiled_function(false, |_, _, args| {
+        let mut units = Vec::new();
+        for arg in args {
+            let point = to_number(arg)?;
+            if !(0.0..=0x10FFFF as f64).contains(&point) || point.trunc() != point {
+                return Err(JsError::Thrown(Value::error("RangeError", "Invalid code point")));
+            }
+            let point = point as u32;
+            if point <= 0xFFFF {
+                units.push(point as u16);
+            } else {
+                let offset = point - 0x10000;
+                units.push(0xD800 | (offset >> 10) as u16);
+                units.push(0xDC00 | (offset & 0x3FF) as u16);
+            }
+        }
+        Ok(Value::text_vec(units))
+    }).with_builtin_signature("fromCodePoint", 1));
+
+    properties.insert_hidden(js("raw"), Value::compiled_function(false, |_, _, args| {
+        let template = to_with_object(argument(args, 0))?;
+        let raw = to_with_object(get(&template, &Value::static_text(RAW_KEY))?)?;
+        let length = length_of_array_like(&raw)?;
+        let mut units = Vec::new();
+        for index in 0..length {
+            let segment = get(&raw, &Value::Number(index as f64))?;
+            units.extend(to_string(segment)?.primitive_text()?);
+            if index + 1 < length && let Some(substitution) = args.get(index + 1) {
+                units.extend(to_string(substitution.clone())?.primitive_text()?);
+            }
+        }
+        Ok(Value::text_vec(units))
+    }).with_builtin_signature("raw", 1));
+}
+
+fn is_regexp(value: &Value) -> JsResult<bool> {
+    if !value.is_object() {
+        return Ok(false);
+    }
+    let matcher = get(value, &Value::Symbol(SYM_MATCH))?;
+    Ok(if matches!(matcher, Value::Undefined) {
+        matches!(value, Value::RegExp(_))
+    } else {
+        matcher.truthy()
+    })
+}
+
+fn append_string_replacement(out: &mut Vec<u16>, replacement: &[u16], input: &[u16], start: usize, end: usize) {
+    let mut units = replacement.iter().copied().peekable();
+    while let Some(unit) = units.next() {
+        if unit != u16::from(b'$') {
+            out.push(unit);
+            continue;
+        }
+        match units.peek().copied() {
+            Some(0x24) => out.push(unit),
+            Some(0x26) => out.extend_from_slice(&input[start..end]),
+            Some(0x60) => out.extend_from_slice(&input[..start]),
+            Some(0x27) => out.extend_from_slice(&input[end..]),
+            _ => {
+                out.push(unit);
+                continue;
+            }
+        }
+        units.next();
+    }
+}
+
+fn append_case_mapped(result: &mut Vec<u16>, units: &[u16], uppercase: bool) {
+    let text = String::from_utf16(units).expect("case mapping receives valid UTF-16");
+    let mapped = if uppercase { text.to_uppercase() } else { text.to_lowercase() };
+    result.extend(mapped.encode_utf16());
+}
+
 fn install_extra_string_methods(p: &mut ObjectStorage) {
     let js = |s: &str| JsText::Owned(Rc::new(s.encode_utf16().collect()));
     let str_this = |r: Value| -> JsResult<Vec<u16>> {
-        if matches!(r, Value::Undefined | Value::Null) {
-            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype method called on null or undefined")));
-        }
-        to_string(r)?.primitive_text()
+        to_string(require_object_coercible(r)?)?.primitive_text()
     };
 
-    for (name, len) in [("charAt", 1u8), ("charCodeAt", 1), ("indexOf", 1), ("lastIndexOf", 1), ("startsWith", 1), ("endsWith", 1), ("includes", 1), ("slice", 2), ("substring", 2), ("trim", 0)] {
+    for (name, len) in [("charCodeAt", 1u8), ("indexOf", 1), ("startsWith", 1), ("slice", 2), ("substring", 2), ("trim", 0)] {
         p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
             let s = str_this(r)?;
             MethodCall::Intrinsic { receiver: Value::text(&s), name }.invoke(args.to_vec())
         }).with_builtin_signature(name, len));
+    }
+
+    p.insert_hidden(js("charAt"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let index = to_number(&argument(args, 0))?.trunc();
+        let index = if index.is_nan() { 0.0 } else { index };
+        if index < 0.0 || index >= s.len() as f64 {
+            return Ok(Value::text(&[]));
+        }
+        Ok(Value::text(&[s[index as usize]]))
+    }).with_builtin_signature("charAt", 1));
+
+    p.insert_hidden(js("lastIndexOf"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let search = to_string(argument(args, 0))?.primitive_text()?;
+        let position = to_number(&argument(args, 1))?;
+        let position = if position.is_nan() { f64::INFINITY } else { position.trunc() };
+        let start = position.clamp(0.0, s.len() as f64) as usize;
+        if search.is_empty() {
+            return Ok(Value::Number(start as f64));
+        }
+        let end = start.saturating_add(search.len()).min(s.len());
+        let found = s[..end].windows(search.len()).rposition(|part| part == search);
+        Ok(Value::Number(found.map_or(-1.0, |index| index as f64)))
+    }).with_builtin_signature("lastIndexOf", 1));
+
+    for (name, ends_with) in [("endsWith", true), ("includes", false)] {
+        p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, args| {
+            let s = str_this(r)?;
+            let search = argument(args, 0);
+            if is_regexp(&search)? {
+                return Err(JsError::Thrown(Value::error("TypeError", "Expected a non-RegExp search string")));
+            }
+            let search = to_string(search)?.primitive_text()?;
+            let position = argument(args, 1);
+            let position = if ends_with && matches!(position, Value::Undefined) {
+                s.len()
+            } else {
+                to_number(&position)?.trunc().max(0.0).min(s.len() as f64) as usize
+            };
+            Ok(Value::Bool(if ends_with {
+                s[..position].ends_with(&search)
+            } else {
+                search.is_empty() || s[position..].windows(search.len()).any(|part| part == search)
+            }))
+        }).with_builtin_signature(name, 1));
     }
 
     p.insert_hidden(js("at"), Value::compiled_function(false, move |r, _, args| {
@@ -8532,15 +8630,42 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
         Ok(Value::text(&out))
     }).with_builtin_signature("repeat", 1));
 
-    p.insert_hidden(js("toLowerCase"), Value::compiled_function(false, move |r, _, _| {
-        let s = String::from_utf16_lossy(&str_this(r)?).to_lowercase();
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toLowerCase", 0));
+    for (name, uppercase) in [
+        ("toLowerCase", false), ("toLocaleLowerCase", false),
+        ("toUpperCase", true), ("toLocaleUpperCase", true),
+    ] {
+        p.insert_hidden(js(name), Value::compiled_function(false, move |r, _, _| {
+            let units = str_this(r)?;
+            let mut result = Vec::new();
+            // Apply Unicode casing to runs of valid UTF-16, preserving lone surrogates.
+            let mut start = 0;
+            let mut end = 0;
+            for decoded in char::decode_utf16(units.iter().copied()) {
+                match decoded {
+                    Ok(ch) => end += ch.len_utf16(),
+                    Err(err) => {
+                        append_case_mapped(&mut result, &units[start..end], uppercase);
+                        result.push(err.unpaired_surrogate());
+                        end += 1;
+                        start = end;
+                    }
+                }
+            }
+            append_case_mapped(&mut result, &units[start..], uppercase);
+            Ok(Value::text_vec(result))
+        }).with_builtin_signature(name, 0));
+    }
 
-    p.insert_hidden(js("toUpperCase"), Value::compiled_function(false, move |r, _, _| {
-        let s = String::from_utf16_lossy(&str_this(r)?).to_uppercase();
-        Ok(Value::text_vec(s.encode_utf16().collect()))
-    }).with_builtin_signature("toUpperCase", 0));
+    p.insert_hidden(js("localeCompare"), Value::compiled_function(false, move |r, _, args| {
+        let s = str_this(r)?;
+        let other = to_string(argument(args, 0))?.primitive_text()?;
+        let result = match s.cmp(&other) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        };
+        Ok(Value::Number(result))
+    }).with_builtin_signature("localeCompare", 1));
 
     let trim_start_fn = Value::compiled_function(false, move |r, _, _| {
         let s = str_this(r)?;
@@ -8620,21 +8745,18 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("normalize", 0));
 
     p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {
-        let s = str_this(r)?;
+        let r = require_object_coercible(r)?;
         let re_arg = argument(args, 0);
-        if !matches!(re_arg, Value::Undefined | Value::Null) && re_arg.is_object() {
+        if !matches!(re_arg, Value::Undefined | Value::Null) {
             let sym_match = get(&re_arg, &Value::Symbol(SYM_MATCH))?;
             if !matches!(sym_match, Value::Undefined | Value::Null) {
-                if !sym_match.is_callable() {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Symbol.match is not callable")));
-                }
-                return sym_match.call_with_receiver(re_arg, &[Value::text(&s)]);
+                return sym_match.call_with_receiver(re_arg, &[r]);
             }
         }
-        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
-        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect())])?;
+        let s = to_string(r)?;
+        let re = regexp::regexp_function().construct(&[re_arg])?;
         let sym_match = get(&re, &Value::Symbol(SYM_MATCH))?;
-        sym_match.call_with_receiver(re, &[Value::text(&s)])
+        sym_match.call_with_receiver(re, &[s])
     }).with_builtin_signature("match", 1));
 
     p.insert_hidden(js("matchAll"), Value::compiled_function(false, move |r, _, args| {
@@ -8663,12 +8785,10 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("matchAll", 1));
 
     p.insert_hidden(js("split"), Value::compiled_function(false, move |r, _, args| {
-        if matches!(r, Value::Undefined | Value::Null) {
-            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.split called on null or undefined")));
-        }
+        let r = require_object_coercible(r)?;
         let sep = argument(args, 0);
         let limit_arg = argument(args, 1);
-        if !matches!(sep, Value::Undefined | Value::Null) && sep.is_object() {
+        if !matches!(sep, Value::Undefined | Value::Null) {
             let splitter = get(&sep, &Value::Symbol(SYM_SPLIT))?;
             if !matches!(splitter, Value::Undefined | Value::Null) {
                 if !splitter.is_callable() {
@@ -8678,30 +8798,25 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
             }
         }
         let s = to_string(r)?.primitive_text()?;
-        let lim: usize = if matches!(limit_arg, Value::Undefined) {
-            usize::MAX
+        let lim = if matches!(limit_arg, Value::Undefined) {
+            u32::MAX
         } else {
-            let n = to_number(&limit_arg)?;
-            if n.is_nan() || n.is_infinite() || n == 0.0 {
-                0
-            } else {
-                (n.trunc().rem_euclid(4294967296.0)) as usize
-            }
-        };
+            to_u32(to_number(&limit_arg)?)
+        } as usize;
+        let pat = to_string(sep.clone())?.primitive_text()?;
         if lim == 0 {
             return Ok(Value::array(Vec::new()));
         }
         if matches!(sep, Value::Undefined) {
             return Ok(Value::array(vec![Value::text(&s)]));
         }
-        let pat = to_string(sep)?.primitive_text()?;
         if pat.is_empty() {
             let parts: Vec<Value> = s.iter().take(lim).map(|u| Value::text(&[*u])).collect();
             return Ok(Value::array(parts));
         }
         let mut parts = Vec::new();
         let mut pos = 0usize;
-        while parts.len() + 1 < lim && pos + pat.len() <= s.len() {
+        while parts.len() < lim && pos + pat.len() <= s.len() {
             if let Some(rel) = s[pos..].windows(pat.len()).position(|w| w == pat.as_slice()) {
                 parts.push(Value::text(&s[pos..pos + rel]));
                 pos += rel + pat.len();
@@ -8716,62 +8831,54 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("split", 2));
 
     p.insert_hidden(js("replaceAll"), Value::compiled_function(false, move |r, _, args| {
-        if matches!(r, Value::Undefined | Value::Null) {
-            return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called on null or undefined")));
-        }
+        let r = require_object_coercible(r)?;
         let search = argument(args, 0);
         let replace_val = argument(args, 1);
         if !matches!(search, Value::Undefined | Value::Null) {
-            if let Value::RegExp(re) = &search {
-                if !re.flags.contains('g') {
+            if is_regexp(&search)? {
+                let flags = get(&search, &Value::text_vec("flags".encode_utf16().collect()))?;
+                let flags = to_string(require_object_coercible(flags)?)?.primitive_text()?;
+                if !flags.contains(&(b'g' as u16)) {
                     return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")));
                 }
             }
-            if search.is_object() {
-                let replacer = get(&search, &Value::Symbol(SYM_REPLACE))?;
-                if !matches!(replacer, Value::Undefined | Value::Null) {
-                    if !replacer.is_callable() {
-                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.replace is not callable")));
-                    }
-                    return replacer.call_with_receiver(search, &[r, replace_val]);
-                }
+            let replacer = get(&search, &Value::Symbol(SYM_REPLACE))?;
+            if !matches!(replacer, Value::Undefined | Value::Null) {
+                return replacer.call_with_receiver(search, &[r, replace_val]);
             }
         }
-        let s = to_string(r)?.primitive_text()?;
-        let pat = to_string(search)?.primitive_text()?;
-        let fn_rep = replace_val.is_callable();
-        let rep_str = if fn_rep { Vec::new() } else { to_string(replace_val.clone())?.primitive_text()? };
+        let input = to_string(r)?;
+        let s = input.primitive_text()?;
+        let search = to_string(search)?;
+        let pat = search.primitive_text()?;
+        let replacement = if replace_val.is_callable() {
+            None
+        } else {
+            Some(to_string(replace_val.clone())?.primitive_text()?)
+        };
         let mut out = Vec::new();
-        if pat.is_empty() {
-            for i in 0..=s.len() {
-                if fn_rep {
-                    let r_val = replace_val.clone().call(&[Value::text(&[]), Value::Number(i as f64), Value::text(&s)])?;
-                    out.extend_from_slice(&to_string(r_val)?.primitive_text()?);
-                } else {
-                    out.extend_from_slice(&rep_str);
-                }
-                if i < s.len() { out.push(s[i]); }
-            }
-            return Ok(Value::text(&out));
-        }
-        let mut pos = 0usize;
-        while pos + pat.len() <= s.len() {
-            if let Some(rel) = s[pos..].windows(pat.len()).position(|w| w == pat.as_slice()) {
-                out.extend_from_slice(&s[pos..pos + rel]);
-                let m_pos = pos + rel;
-                if fn_rep {
-                    let r_val = replace_val.clone().call(&[Value::text(&pat), Value::Number(m_pos as f64), Value::text(&s)])?;
-                    out.extend_from_slice(&to_string(r_val)?.primitive_text()?);
-                } else {
-                    out.extend_from_slice(&rep_str);
-                }
-                pos = m_pos + pat.len();
+        let mut end = 0;
+        let mut next = 0;
+        while next <= s.len() {
+            let start = if pat.is_empty() {
+                next
+            } else if let Some(offset) = s[next..].windows(pat.len()).position(|part| part == pat) {
+                next + offset
             } else {
                 break;
+            };
+            out.extend_from_slice(&s[end..start]);
+            end = start + pat.len();
+            if let Some(replacement) = &replacement {
+                append_string_replacement(&mut out, replacement, &s, start, end);
+            } else {
+                let result = replace_val.clone().call(&[search.clone(), Value::Number(start as f64), input.clone()])?;
+                out.extend(to_string(result)?.primitive_text()?);
             }
+            next = start + pat.len().max(1);
         }
-        out.extend_from_slice(&s[pos..]);
-        Ok(Value::text(&out))
+        out.extend_from_slice(&s[end..]);
+        Ok(Value::text_vec(out))
     }).with_builtin_signature("replaceAll", 2));
 
     p.insert_hidden(js("search"), Value::compiled_function(false, move |r, _, args| {
