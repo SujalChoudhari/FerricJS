@@ -4922,7 +4922,7 @@ impl<'a> Compiler<'a> {
                             .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                         let receiver = self.expression(priv_acc.target(), locals)?;
                         format!(
-                            "{{ let receiver = {receiver}; let callee = runtime::get_private_field(&receiver, {id})?; callee.call_with_receiver(receiver, &[{}])? }}",
+                            "{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, {id})?; let _priv_args = [{}]; _priv_callee.call_with_receiver(_priv_recv, &_priv_args)? }}",
                             args.join(", "),
                         )
                     }

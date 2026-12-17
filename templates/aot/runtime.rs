@@ -237,7 +237,7 @@ impl OwnedPropKey {
         }
     }
 
-    pub(crate) fn into_value(self) -> Value {
+    pub fn into_value(self) -> Value {
         match self {
             Self::Text(text) => Value::Text(text),
             Self::Symbol(id) => Value::Symbol(id),
