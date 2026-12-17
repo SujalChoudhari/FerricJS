@@ -4912,7 +4912,7 @@ impl<'a> Compiler<'a> {
                             PropertyAccessField::Expr(e) => self.expression(e, locals)?,
                         };
                         format!(
-                            "{{ let receiver = {}; let callee = runtime::super_get(&{home}, &({key}), &receiver)?; callee.call_with_receiver(receiver, &[{}])? }}",
+                            "{{ let _super_recv = {}; let _super_callee = runtime::super_get(&{home}, &({key}), &_super_recv)?; let _super_args = [{}]; _super_callee.call_with_receiver(_super_recv, &_super_args)? }}",
                             self.receiver,
                             args.join(", "),
                         )
@@ -4935,7 +4935,7 @@ impl<'a> Compiler<'a> {
                                 let receiver = self.expression(property.target(), locals)?;
                                 let key = self.expression(key, locals)?;
                                 return Ok(format!(
-                                    "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                    "{{ let _call_recv = {receiver}; let _call_callee = runtime::get(&_call_recv, &({key}))?; let _call_args = [{}]; _call_callee.call_with_receiver(_call_recv, &_call_args)? }}",
                                     args.join(", "),
                                 ));
                             }
@@ -4959,9 +4959,10 @@ impl<'a> Compiler<'a> {
                             if let Some(lookup) = receiver_id.and_then(|id| self.with_lookup(id)) {
                                 let key = self.text(name.sym());
                                 format!("{{ {lookup} if let Some(__target) = __object {{
-                                    let receiver = runtime::get(__target, &__key)?;
-                                    let callee = runtime::get(&receiver, &({key}))?;
-                                    callee.call_with_receiver(receiver, &[{}])?
+                                    let _call_recv = runtime::get(__target, &__key)?;
+                                    let _call_callee = runtime::get(&_call_recv, &({key}))?;
+                                    let _call_args = [{}];
+                                    _call_callee.call_with_receiver(_call_recv, &_call_args)?
                                 }} else {{ {fallback} }} }}", args.join(", "))
                             } else {
                                 fallback
@@ -5059,7 +5060,7 @@ impl<'a> Compiler<'a> {
                             let receiver = self.expression(property.target(), locals)?;
                             let key = self.text(name.sym());
                             format!(
-                                "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                "{{ let _call_recv = {receiver}; let _call_callee = runtime::get(&_call_recv, &({key}))?; let _call_args = [{}]; _call_callee.call_with_receiver(_call_recv, &_call_args)? }}",
                                 args.join(", "),
                             )
                         } else {
