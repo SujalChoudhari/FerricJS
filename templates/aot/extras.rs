@@ -141,7 +141,6 @@ pub(super) fn tagged_iterator_prototype(tag: &str) -> Value {
     Value::Object(Rc::new(RefCell::new(storage)))
 }
 
-pub use super::typed_array::atomics_object;
 
 pub fn iterator_prototype() -> Value { ITERATOR_INTRINSICS.with(|(p, _)| Value::Object(p.clone())) }
 pub fn async_iterator_prototype() -> Value { ASYNC_ITERATOR_PROTOTYPE.with(Clone::clone) }

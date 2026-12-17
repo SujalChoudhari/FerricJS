@@ -4379,6 +4379,14 @@ pub fn resolve_with<'a>(key: &Value, objects: &[&'a Value]) -> JsResult<Option<&
     Ok(None)
 }
 
+pub fn write_with_binding(target: &Value, key: &Value, value: Value, strict: bool) -> JsResult<Value> {
+    let still_exists = has_property(key.clone(), target.clone())?.truthy();
+    if !still_exists && strict {
+        return Err(unbound_global(key));
+    }
+    set_property(target, key, value, strict)
+}
+
 pub fn update_values(value: Value, delta: f64) -> JsResult<(Value, Value)> {
     let numeric = to_numeric(value)?;
     if let Value::BigInt(value) = numeric {
@@ -7752,6 +7760,7 @@ pub fn derived_constructor_result(value: Value, receiver: Option<Value>) -> JsRe
 pub fn class_constructor(
     parent: Option<Value>,
     proto: Value,
+    length: usize,
     derived: bool,
     body: impl Fn(Value, Value, &[Value]) -> JsResult<Value> + 'static,
 ) -> Value {
@@ -7764,7 +7773,7 @@ pub fn class_constructor(
         no_prototype: false,
         allocates_receiver: derived,
         generator_kind: None,
-    }));
+    })).with_function_length(length).with_function_name(Value::static_text(&[]));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(
             JsText::Static(PROTOTYPE_KEY),

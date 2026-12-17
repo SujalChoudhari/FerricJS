@@ -45,13 +45,13 @@ grep -E 'runtime-created JavaScript source|direct call requires' "$scratch/aot-e
 cmp "$scratch/direct.out" "$scratch/preserved.out"
 
 cat <<'EOF' > "$scratch/unsupported.js"
-with ({}) {}
+Function("return 1")()
 EOF
-if "$shipment" build "$scratch/unsupported.js" -o "$scratch/direct" 2>"$scratch/default-error"; then
-    echo 'Default build silently selected Boa' >&2
+if "$shipment" build "$scratch/unsupported.js" --aot-only -o "$scratch/direct" 2>"$scratch/function-aot-error"; then
+    echo 'Direct-only build unexpectedly accepted Function()' >&2
     exit 1
 fi
-grep -F 'direct compilation unavailable' "$scratch/default-error"
+grep -F 'runtime-created JavaScript source' "$scratch/function-aot-error"
 "$scratch/direct" > "$scratch/preserved.out"
 cmp "$scratch/direct.out" "$scratch/preserved.out"
 

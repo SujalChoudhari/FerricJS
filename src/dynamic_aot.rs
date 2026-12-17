@@ -1792,6 +1792,18 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    fn private_method_name(&self, symbol: Sym, kind: MethodDefinitionKind) -> String {
+        let prefix = match kind {
+            MethodDefinitionKind::Get => "get #",
+            MethodDefinitionKind::Set => "set #",
+            _ => "#",
+        };
+        let units = prefix.encode_utf16()
+            .chain(self.interner.resolve_expect(symbol).utf16().iter().copied())
+            .collect::<Vec<_>>();
+        format!("Value::static_text(&{units:?})")
+    }
+
     fn value_ref_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         let u = unwrap_parens_expr(expr);
         if let Expression::Identifier(name) = u {
@@ -1854,7 +1866,9 @@ impl<'a> Compiler<'a> {
                 }
                 let (target, key) = self.property(property, locals)?;
                 (
-                    format!("let _target = {target}; let _key = runtime::property_key({key})?;"),
+                    format!("let _target = {target}; let _raw_key = {key};
+                        let _target = runtime::require_object_coercible(_target)?;
+                        let _key = runtime::property_key(_raw_key)?;"),
                     "runtime::get_property_key_with_receiver(&_target, &_key, &_target)?".into(),
                     format!("runtime::set_property_key_with_receiver(&_target, _key, _value, &_target, {strict})?"),
                 )
@@ -3575,7 +3589,7 @@ impl<'a> Compiler<'a> {
         };
         format!(
             "{{ let __value = {value}; if let Some(__target) = __object {{
-                runtime::set_property(__target, &__key, __value, {})?
+                runtime::write_with_binding(__target, &__key, __value, {})?
             }} else {{ {fallback} }} }}", self.strict
         )
     }
@@ -3679,7 +3693,7 @@ impl<'a> Compiler<'a> {
                         Some("RegExp") => "runtime::regexp::regexp_function()".into(),
                         Some("Date") => "runtime::date::date_function()".into(),
                         Some("Promise") => "runtime::promise::promise_function()".into(),
-                        Some("Atomics") => "runtime::extras::atomics_object()".into(),
+                        Some("Atomics") => "runtime::typed_array::atomics_object()".into(),
                         Some("Temporal") => "runtime::temporal::temporal_object()".into(),
                         Some("Iterator") => "runtime::extras::iterator_function()".into(),
                         Some("DisposableStack") => "runtime::extras::disposable_stack_function()".into(),
@@ -4816,6 +4830,15 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let has_spread = call.args().iter().any(|arg| matches!(arg, Expression::Spread(_)));
+                if !self.allow_ferric_vm
+                    && let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+                    && !locals.contains_key(&name.sym())
+                    && !self.functions.contains_key(&name.sym())
+                    && self.with_objects(name.sym()).is_empty()
+                    && self.name(name.sym()) == Some("Function")
+                {
+                    return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                }
                 if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
                     && !locals.contains_key(&name.sym())
                     && self.name(name.sym()) == Some("eval")
@@ -5607,7 +5630,8 @@ impl<'a> Compiler<'a> {
                     None,
                 )?;
                 self.merge_vm_usage(&mc);
-                writeln!(code, "let private_method{index} = {{ let home_object = proto.clone(); {method} }};").unwrap();
+                let function_name = self.private_method_name(p.description(), m.kind());
+                writeln!(code, "let private_method{index} = {{ let home_object = proto.clone(); ({method}).with_function_name({function_name}) }};").unwrap();
                 match m.kind() {
                     MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
                         let getter = m.kind() == MethodDefinitionKind::Get;
@@ -5656,6 +5680,8 @@ impl<'a> Compiler<'a> {
         writeln!(code, "move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }} }};").unwrap();
 
         if let Some(ctor_expr) = constructor {
+            let length = ctor_expr.parameters().as_ref().iter()
+                .take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
             let mut cc = class_compiler.clone_for_body(
                 if has_super { "js_this_slot.clone().ok_or_else(|| runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"Must call super constructor in derived class\")))?" } else { "receiver.clone()" },
                 Some("home_object"),
@@ -5736,18 +5762,18 @@ impl<'a> Compiler<'a> {
             if has_super {
                 writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
                 writeln!(code, "let home_object = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), true, move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, true, move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             } else {
                 writeln!(code, "let home_object = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), false, move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, false, move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             }
         } else if has_super {
             writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), true, move |_, new_target, args| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |_, new_target, args| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
             writeln!(code, "let res = super_ctor_clone.clone().construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
         } else {
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), false, move |receiver, new_target, _| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |receiver, new_target, _| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
             writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
         }
@@ -5793,6 +5819,8 @@ impl<'a> Compiler<'a> {
                         }
                         ClassElementName::PrivateName(p) if m.is_static() => {
                             let id = class_compiler.private_ids[&p.description()];
+                            let function_name = self.private_method_name(p.description(), m.kind());
+                            let method = format!("({method}).with_function_name({function_name})");
                             match m.kind() {
                                 MethodDefinitionKind::Get => {
                                     writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, true)?; }}").unwrap();
