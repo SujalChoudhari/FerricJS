@@ -164,7 +164,7 @@ def build_case(case, source_path, args, env):
         module = case.variant in {"module", "raw-module"}
         entry = cwd / (source_path.name if module else "case.js")
         entry.write_bytes(b'"use strict";\n' + original if case.variant == "strict" else original)
-        if module and case.phase != "parse":
+        if (module or "dynamic-import" in case.features) and case.phase != "parse":
             for fixture in source_path.parent.rglob("*"):
                 if fixture != source_path and fixture.suffix in {".js", ".mjs", ".json"} and fixture.is_file():
                     destination = cwd / fixture.relative_to(source_path.parent)
