@@ -434,7 +434,7 @@ pub struct ObjectStorage {
     attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
     accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
     symbols: Option<Box<SymbolStorage>>,
-    private_fields: Option<Box<HashMap<u64, Value, FxBuildHasher>>>,
+    private_fields: Option<Box<HashMap<u64, (Value, bool), FxBuildHasher>>>,
     private_accessors: Option<Box<HashMap<u64, (Option<Value>, Option<Value>), FxBuildHasher>>>,
     global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
     prototype: Option<Value>,
@@ -999,7 +999,7 @@ impl ObjectStorage {
             }
         }
         if let Some(priv_fields) = &self.private_fields {
-            for v in priv_fields.values() {
+            for (v, _) in priv_fields.values() {
                 v.trace_gc(out);
             }
         }
@@ -1831,6 +1831,8 @@ pub fn add(left: Value, right: Value) -> JsResult<Value> {
         right.primitive_text_into(&mut text)?;
         return Ok(Value::text(&text));
     }
+    let left = numeric_from_primitive(left)?;
+    let right = numeric_from_primitive(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         return Ok(Value::BigInt(Rc::new(&**a + &**b)));
     }
@@ -1845,8 +1847,8 @@ pub fn sub(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
         return Ok(Value::Number(a - b));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         return Ok(Value::BigInt(Rc::new(&**a - &**b)));
     }
@@ -1861,8 +1863,8 @@ pub fn mul(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
         return Ok(Value::Number(a * b));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         return Ok(Value::BigInt(Rc::new(&**a * &**b)));
     }
@@ -1877,8 +1879,8 @@ pub fn div(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
         return Ok(Value::Number(a / b));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         if **b == num_bigint::BigInt::from(0) {
             return Err(JsError::Thrown(Value::error("RangeError", "Division by zero")));
@@ -1896,8 +1898,8 @@ pub fn rem(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
         return Ok(Value::Number(a % b));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         if **b == num_bigint::BigInt::from(0) {
             return Err(JsError::Thrown(Value::error("RangeError", "Division by zero")));
@@ -1915,8 +1917,8 @@ pub fn exp(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
         return Ok(Value::Number(a.powf(*b)));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         if **b < num_bigint::BigInt::from(0) {
             return Err(JsError::Thrown(Value::error("RangeError", "Exponent must be positive")));
@@ -2501,13 +2503,17 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
 }
 
 pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsResult<Value> {
+    let key = property_key(key.clone())?;
+    get_property_key_with_receiver(target, &key, receiver)
+}
+
+pub fn get_property_key_with_receiver(target: &Value, key: &OwnedPropKey, receiver: &Value) -> JsResult<Value> {
     if let Value::Proxy(proxy) = target {
-        let key_owned = property_key(key.clone())?;
-        let key_val = key_owned.clone().into_value();
+        let key_val = key.clone().into_value();
         let (inner_target, handler, trap) = proxy.trap("get")?;
         if let Some(trap) = trap {
             let res = trap.call_with_receiver(handler, &[inner_target.clone(), key_val, receiver.clone()])?;
-            if let Some(target_desc) = own_property_key(&inner_target, key_owned.as_ref())? {
+            if let Some(target_desc) = own_property_key(&inner_target, key.as_ref())? {
                 if !target_desc.configurable {
                     if target_desc.accessor.is_none() && !target_desc.writable && !same_value(&res, &target_desc.value) {
                         return Err(JsError::Thrown(Value::error("TypeError", "Proxy get trap invariant violation")));
@@ -2519,13 +2525,8 @@ pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsRes
             }
             return Ok(res);
         }
-        return get_with_receiver(&inner_target, &key_val, receiver);
+        return get_property_key_with_receiver(&inner_target, key, receiver);
     }
-    let key = match key {
-        Value::Text(text) => OwnedPropKey::Text(text.clone()),
-        Value::Symbol(id) => OwnedPropKey::Symbol(*id),
-        _ => property_key(key.clone())?,
-    };
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
@@ -2534,7 +2535,7 @@ pub fn get_with_receiver(target: &Value, key: &Value, receiver: &Value) -> JsRes
         let mut parent = lookup_prototype(target)?;
         while !matches!(parent, Value::Null) {
             if matches!(parent, Value::Proxy(_)) {
-                return get_with_receiver(&parent, &key.into_value(), receiver);
+                return get_property_key_with_receiver(&parent, key, receiver);
             }
             property = own_property_key(&parent, key.as_ref())?;
             if property.is_some() {
@@ -4378,13 +4379,13 @@ pub fn resolve_with<'a>(key: &Value, objects: &[&'a Value]) -> JsResult<Option<&
     Ok(None)
 }
 
-pub fn with_update_values(value: Value, delta: f64) -> JsResult<(Value, Value)> {
-    let primitive = to_primitive(value, Some("number"))?;
-    if let Value::BigInt(value) = primitive {
+pub fn update_values(value: Value, delta: f64) -> JsResult<(Value, Value)> {
+    let numeric = to_numeric(value)?;
+    if let Value::BigInt(value) = numeric {
         let new = Value::BigInt(Rc::new(&*value + num_bigint::BigInt::from(delta as i32)));
         Ok((Value::BigInt(value), new))
     } else {
-        let old = primitive.number()?;
+        let old = numeric.number()?;
         Ok((Value::Number(old), Value::Number(old + delta)))
     }
 }
@@ -4562,7 +4563,7 @@ fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value
     }).map(Value::Bool)
 }
 
-fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
+pub fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value, strict: bool) -> JsResult<Value> {
     if let Value::Proxy(proxy) = target {
         let key_val = key.clone().into_value();
         let (inner, handler, trap) = proxy.trap("set")?;
@@ -4581,7 +4582,7 @@ fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: Valu
             }
             return Ok(value);
         }
-        return set_property_key_with_receiver(&inner, property_key(key_val)?, value, receiver, strict);
+        return set_property_key_with_receiver(&inner, key, value, receiver, strict);
     }
     if matches!(target, Value::Namespace(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
@@ -5462,6 +5463,18 @@ fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
         }
     }
     Ok(result)
+}
+
+#[inline]
+fn numeric_from_primitive(value: Value) -> JsResult<Value> {
+    match value {
+        Value::BigInt(_) | Value::Number(_) => Ok(value),
+        _ => Ok(Value::Number(value.number()?)),
+    }
+}
+
+fn to_numeric(value: Value) -> JsResult<Value> {
+    numeric_from_primitive(to_primitive(value, Some("number"))?)
 }
 
 #[inline]
@@ -7017,8 +7030,8 @@ pub fn bit_op(op: u8, left: Value, right: Value) -> JsResult<Value> {
         };
         return Ok(Value::Number(res));
     }
-    let left = to_primitive(left, Some("number"))?;
-    let right = to_primitive(right, Some("number"))?;
+    let left = to_numeric(left)?;
+    let right = to_numeric(right)?;
     if let (Value::BigInt(a), Value::BigInt(b)) = (&left, &right) {
         let res = match op {
             0 => &**a & &**b,
@@ -7543,13 +7556,21 @@ fn make_math_object() -> Value {
 }
 
 pub fn define_private_field(target: &Value, id: u64, value: Value) -> JsResult<()> {
+    define_private_value(target, id, value, true)
+}
+
+pub fn define_private_method(target: &Value, id: u64, value: Value) -> JsResult<()> {
+    define_private_value(target, id, value, false)
+}
+
+fn define_private_value(target: &Value, id: u64, value: Value, writable: bool) -> JsResult<()> {
     if let Some(storage) = ordinary_storage(target) {
         let mut storage = storage.borrow_mut();
         let fields = storage.private_fields.get_or_insert_with(Default::default);
         if fields.contains_key(&id) {
             return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private field twice on the same object")));
         }
-        fields.insert(id, value);
+        fields.insert(id, (value, writable));
         return Ok(());
     }
     if let Value::Array(arr) = target {
@@ -7559,7 +7580,7 @@ pub fn define_private_field(target: &Value, id: u64, value: Value) -> JsResult<(
         if fields.contains_key(&id) {
             return Err(JsError::Thrown(Value::error("TypeError", "Cannot initialize private field twice on the same object")));
         }
-        fields.insert(id, value);
+        fields.insert(id, (value, writable));
         return Ok(());
     }
     Err(JsError::Thrown(Value::error("TypeError", "Cannot set private field on non-object")))
@@ -7598,7 +7619,7 @@ pub fn define_private_accessor(target: &Value, id: u64, method: Value, is_getter
 pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
     if let Some(storage) = ordinary_storage(target) {
         let s = storage.borrow();
-        if let Some(val) = s.private_fields.as_ref().and_then(|f| f.get(&id)).cloned() {
+        if let Some((val, _)) = s.private_fields.as_ref().and_then(|f| f.get(&id)).cloned() {
             return Ok(val);
         }
         if let Some((getter, _)) = s.private_accessors.as_ref().and_then(|a| a.get(&id)).cloned() {
@@ -7611,7 +7632,7 @@ pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
     }
     if let Value::Array(arr) = target {
         let n = arr.0.named.borrow();
-        if let Some(val) = n.as_ref().and_then(|n| n.private_fields.as_ref()).and_then(|f| f.get(&id)).cloned() {
+        if let Some((val, _)) = n.as_ref().and_then(|n| n.private_fields.as_ref()).and_then(|f| f.get(&id)).cloned() {
             return Ok(val);
         }
         if let Some((getter, _)) = n.as_ref().and_then(|n| n.private_accessors.as_ref()).and_then(|a| a.get(&id)).cloned() {
@@ -7628,7 +7649,10 @@ pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
 pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Value> {
     if let Some(storage) = ordinary_storage(target) {
         let mut s = storage.borrow_mut();
-        if let Some(slot) = s.private_fields.as_mut().and_then(|f| f.get_mut(&id)) {
+        if let Some((slot, writable)) = s.private_fields.as_mut().and_then(|f| f.get_mut(&id)) {
+            if !*writable {
+                return Err(JsError::Thrown(Value::error("TypeError", "Cannot write to a private method")));
+            }
             *slot = value.clone();
             return Ok(value);
         }
@@ -7643,7 +7667,10 @@ pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Valu
     }
     if let Value::Array(arr) = target {
         let mut n = arr.0.named.borrow_mut();
-        if let Some(slot) = n.as_mut().and_then(|n| n.private_fields.as_mut()).and_then(|f| f.get_mut(&id)) {
+        if let Some((slot, writable)) = n.as_mut().and_then(|n| n.private_fields.as_mut()).and_then(|f| f.get_mut(&id)) {
+            if !*writable {
+                return Err(JsError::Thrown(Value::error("TypeError", "Cannot write to a private method")));
+            }
             *slot = value.clone();
             return Ok(value);
         }

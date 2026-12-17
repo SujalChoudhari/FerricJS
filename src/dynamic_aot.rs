@@ -1088,6 +1088,7 @@ impl<'a> Compiler<'a> {
                     let sym = class.name().sym();
                     let val = self.compile_class(
                         Some(sym),
+                        None,
                         class.super_ref(),
                         class.constructor(),
                         class.elements(),
@@ -1793,6 +1794,52 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(format!("&({})", self.expression(expr, locals)?))
+    }
+
+    // Prepare a read/write reference before either the read or the RHS.
+    fn property_assignment_reference(
+        &self,
+        property: &PropertyAccess,
+        locals: &Locals,
+    ) -> Result<(String, String, String)> {
+        let strict = self.strict;
+        Ok(match property {
+            PropertyAccess::Private(access) => {
+                let id = self.private_ids.get(&access.field().description())
+                    .ok_or("undeclared private field")?;
+                let target = self.expression(access.target(), locals)?;
+                (
+                    format!("let _target = {target};"),
+                    format!("runtime::get_private_field(&_target, {id})?"),
+                    format!("runtime::set_private_field(&_target, {id}, _value)?"),
+                )
+            }
+            PropertyAccess::Super(access) => {
+                let home = self.home_object.ok_or("super property write outside method")?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(expr) => self.expression(expr, locals)?,
+                };
+                (
+                    format!("let _receiver = {}; let _key = runtime::property_key({key})?; let _target = runtime::get_prototype_of({home}.clone())?;", self.receiver),
+                    "runtime::get_property_key_with_receiver(&_target, &_key, &_receiver)?".into(),
+                    format!("runtime::set_property_key_with_receiver(&_target, _key, _value, &_receiver, {strict})?"),
+                )
+            }
+            PropertyAccess::Simple(access) => {
+                // Reading an unboxed vector as a Value creates a copy, which
+                // cannot serve as the target of a property write.
+                if self.vec_mode(access.target()).is_some() {
+                    return Err("property write requires a boxed array".into());
+                }
+                let (target, key) = self.property(property, locals)?;
+                (
+                    format!("let _target = {target}; let _key = runtime::property_key({key})?;"),
+                    "runtime::get_property_key_with_receiver(&_target, &_key, &_target)?".into(),
+                    format!("runtime::set_property_key_with_receiver(&_target, _key, _value, &_target, {strict})?"),
+                )
+            }
+        })
     }
 
     fn property_ref(&self, property: &PropertyAccess, locals: &Locals) -> Result<(String, String)> {
@@ -3238,6 +3285,7 @@ impl<'a> Compiler<'a> {
                     UpdateTarget::PropertyAccess(PropertyAccess::Simple(prop)) => {
                         if let PropertyAccessField::Expr(key) = prop.field()
                             && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                            && self.facts.expression(key).is_numeric_or_undef()
                         {
                             let id = sym.get();
                             let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -3669,13 +3717,19 @@ impl<'a> Compiler<'a> {
                 self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Arrow)?
             }
             Expression::FunctionExpression(function) => {
-                self.closure_named(function.name().map(|n| n.sym()), function.parameters(), function.body(), locals, false, false, FunctionKind::Ordinary)?
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, false, false,
+                )?
             }
             Expression::AsyncArrowFunction(function) => {
                 self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Arrow)?
             }
             Expression::AsyncFunctionExpression(function) => {
-                self.closure_named(function.name().map(|n| n.sym()), function.parameters(), function.body(), locals, true, false, FunctionKind::Ordinary)?
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, true, false,
+                )?
             }
             Expression::GeneratorExpression(function)
                 if self.force_ferric_vm && self.with_scopes.is_empty() && !function.has_binding_identifier() =>
@@ -3700,10 +3754,16 @@ impl<'a> Compiler<'a> {
                 )?
             }
             Expression::GeneratorExpression(function) => {
-                self.closure_named(function.name().map(|id| id.sym()), function.parameters(), function.body(), locals, false, true, FunctionKind::Ordinary)?
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, false, true,
+                )?
             }
             Expression::AsyncGeneratorExpression(function) => {
-                self.closure_named(function.name().map(|id| id.sym()), function.parameters(), function.body(), locals, true, true, FunctionKind::Ordinary)?
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, true, true,
+                )?
             }
             Expression::BinaryInPrivate(b) => {
                 let id = self.private_ids.get(&b.lhs().description())
@@ -3927,8 +3987,15 @@ impl<'a> Compiler<'a> {
                 format!("runtime::regexp::make_regexp({pat:?}, {flags:?})?")
             }
             Expression::ClassExpression(class) => {
+                let name = class.name().map(|name| name.sym());
+                let (binding_name, inferred_name) = if class.name_scope().is_some() {
+                    (name, None)
+                } else {
+                    (None, name)
+                };
                 self.compile_class(
-                    class.name().map(|n| n.sym()),
+                    binding_name,
+                    inferred_name,
                     class.super_ref(),
                     class.constructor(),
                     class.elements(),
@@ -4052,11 +4119,30 @@ impl<'a> Compiler<'a> {
                 format!("runtime::get({target}, {key})?")
             }
             Expression::Assign(assign) => {
+                let rhs = || -> Result<String> {
+                    if let AssignTarget::Identifier(name) = assign.lhs()
+                        && matches!(assign.op(), AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce)
+                    {
+                        if let Expression::ClassExpression(class) = unwrap_parens_expr(assign.rhs())
+                            && class.name_scope().is_none()
+                        {
+                            return self.compile_class(
+                                None, Some(name.sym()), class.super_ref(), class.constructor(),
+                                class.elements(), locals,
+                            );
+                        }
+                        if is_anonymous_function_def(assign.rhs()) {
+                            let value = self.expression(assign.rhs(), locals)?;
+                            return Ok(format!("({value}).with_function_name({})", self.text(name.sym())));
+                        }
+                    }
+                    self.expression(assign.rhs(), locals)
+                };
                 if let AssignTarget::Identifier(name) = assign.lhs()
                     && let Some(lookup) = self.with_lookup(name.sym())
                 {
                     let sym = name.sym();
-                    let rhs = self.expression(assign.rhs(), locals)?;
+                    let rhs = rhs()?;
                     let operation = match assign.op() {
                         AssignOp::Assign => self.with_write(sym, locals, &rhs),
                         op => {
@@ -4085,7 +4171,7 @@ impl<'a> Compiler<'a> {
                             let sym = name.sym();
                             let name = sym.get();
                             if self.shared_bindings {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let mutable = locals[&sym];
                                 return Ok(format!("v{name}.set({rhs}, {mutable})?"));
                             }
@@ -4116,7 +4202,7 @@ impl<'a> Compiler<'a> {
                                     "{{ let value = {rhs}; v{name} = value.clone(); Value::Array(value) }}"
                                 )
                             } else {
-                                let value = self.expression(assign.rhs(), locals)?;
+                                let value = rhs()?;
                                 format!(
                                     "{{ let value = {value}; v{name} = value.clone(); value }}"
                                 )
@@ -4126,14 +4212,14 @@ impl<'a> Compiler<'a> {
                             && self.can_resolve_global_property(name.sym()) =>
                         {
                             let key = self.text(name.sym());
-                            let value = self.expression(assign.rhs(), locals)?;
+                            let value = rhs()?;
                             format!("runtime::write_global({key}, {value}, {})?", self.strict)
                         }
                         AssignTarget::Access(PropertyAccess::Private(priv_acc)) => {
                             let id = self.private_ids.get(&priv_acc.field().description())
                                 .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                             let target = self.expression(priv_acc.target(), locals)?;
-                            let value = self.expression(assign.rhs(), locals)?;
+                            let value = rhs()?;
                             format!("runtime::set_private_field(&({target}), {id}, {value})?")
                         }
                         AssignTarget::Access(PropertyAccess::Super(super_acc)) => {
@@ -4142,7 +4228,7 @@ impl<'a> Compiler<'a> {
                                 PropertyAccessField::Const(name) => self.text(name.sym()),
                                 PropertyAccessField::Expr(e) => self.expression(e, locals)?,
                             };
-                            let value = self.expression(assign.rhs(), locals)?;
+                            let value = rhs()?;
                             format!("runtime::super_set(&{home}, &({key}), {value}, &({}), {})?", self.receiver, self.strict)
                         }
                         AssignTarget::Access(property) => {
@@ -4177,7 +4263,7 @@ impl<'a> Compiler<'a> {
                                     "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(runtime::vec_set({mut_code}, _idx, _val)?) }}"
                                 ));
                             }
-                            let value = self.expression(assign.rhs(), locals)?;
+                            let value = rhs()?;
                             if let Some((receiver, index)) =
                                 self.numeric_array_access(property, locals)?
                             {
@@ -4187,7 +4273,7 @@ impl<'a> Compiler<'a> {
                             format!("runtime::set_property({target}, {key}, {value}, {})?", self.strict)
                         }
                         AssignTarget::Pattern(pattern) => {
-                            let rhs = self.expression(assign.rhs(), locals)?;
+                            let rhs = rhs()?;
                             let mut code = format!("{{ let rhs_val = {rhs};\n");
                             self.emit_bind_pattern(pattern, "rhs_val.clone()", locals, BindMode::AssignExpr, &mut code)?;
                             code.push_str("rhs_val }");
@@ -4208,12 +4294,32 @@ impl<'a> Compiler<'a> {
                         {
                             let sym = name.sym();
                             let id = sym.get();
+                            if matches!(bin_op, BinaryOp::Logical(_)) {
+                                let read = self.with_read(*name, locals);
+                                let write = if self.shared_bindings {
+                                    format!("v{id}.set({}, {})?", rhs()?, locals[&sym])
+                                } else {
+                                    let fact = self.facts.binding(sym);
+                                    if matches!(fact, Fact::Int | Fact::Number | Fact::NumberOrUndefined | Fact::Boolean)
+                                        || fact.is_array()
+                                    {
+                                        return Err(at(expr, "logical assignment requires a dynamic binding"));
+                                    }
+                                    format!("{{ let _value = {}; v{id} = _value.clone(); _value }}", rhs()?)
+                                };
+                                return binary_code(bin_op, &read, &write).ok_or_else(unsupported);
+                            }
                             if self.shared_bindings {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let value = binary_code(bin_op, &format!("v{id}.get()?"), &rhs)
                                     .ok_or_else(unsupported)?;
                                 let mutable = locals[&sym];
                                 return Ok(format!("v{id}.set({value}, {mutable})?"));
+                            }
+                            if self.facts.binding(sym).is_numeric_or_undef()
+                                && !self.facts.expression(assign.rhs()).is_numeric_or_undef()
+                            {
+                                return Err(at(expr, "compound assignment requires a dynamic binding"));
                             }
                             if self.facts.binding(sym) == Fact::Int {
                                 if let Some(int_expr) = int_compound_code(
@@ -4260,17 +4366,30 @@ impl<'a> Compiler<'a> {
                                     rendered.join(", ")
                                 )
                             } else {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let op_expr = binary_code(bin_op, &format!("v{id}.clone()"), &rhs)
                                     .ok_or_else(unsupported)?;
                                 format!("{{ let value = {op_expr}; v{id} = value.clone(); value }}")
                             }
                         }
+                        AssignTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                            && self.can_resolve_global_property(name.sym()) =>
+                        {
+                            let key = self.text(name.sym());
+                            let read = "runtime::read_global(_key.clone(), false)?";
+                            let write = format!("runtime::write_global(_key, _value, {})?", self.strict);
+                            let operation = compound_assignment_code(bin_op, read, &rhs()?, &write)
+                                .ok_or_else(unsupported)?;
+                            format!("{{ let _key = {key}; {operation} }}")
+                        }
                         AssignTarget::Access(property) => {
-                            if let PropertyAccess::Simple(prop) = property
+                            if !matches!(bin_op, BinaryOp::Logical(_))
+                                && let PropertyAccess::Simple(prop) = property
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && let Some((sym, mode)) = self.vec_mode(prop.target())
                                 && matches!(mode, VecMode::MutRef | VecMode::I32MutRef)
+                                && self.facts.expression(key).is_numeric_or_undef()
+                                && self.facts.expression(assign.rhs()).is_numeric_or_undef()
                             {
                                 let id = sym.get();
                                 let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -4333,8 +4452,11 @@ impl<'a> Compiler<'a> {
                                     "{{ let _idx = {idx}; let _cur = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(runtime::vec_set({ref_code}, _idx, _nv)?) }}"
                                 ));
                             }
-                            if let PropertyAccess::Simple(prop) = property
+                            if !matches!(bin_op, BinaryOp::Logical(_))
+                                && let PropertyAccess::Simple(prop) = property
+                                && self.vec_mode(prop.target()).is_none()
                                 && self.facts.expression(prop.target()).is_number_array()
+                                && self.facts.expression(assign.rhs()).is_number()
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && self.facts.expression(key).is_numeric_or_undef()
                             {
@@ -4345,40 +4467,13 @@ impl<'a> Compiler<'a> {
                                         .ok_or_else(unsupported)?;
                                 let receiver = self.array_ref_expression(prop.target(), locals)?;
                                 return Ok(format!(
-                                    "{{ let _idx = {idx}; let _cur = ({receiver}).get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(({receiver}).set_number(_idx, _nv, {})?) }}", self.strict
+                                    "{{ let _receiver = ({receiver}).clone(); let _idx = {idx}; let _cur = _receiver.get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(_receiver.set_number(_idx, _nv, {})?) }}", self.strict
                                 ));
                             }
-                            match property {
-                                PropertyAccess::Private(priv_acc) => {
-                                    let id = self.private_ids.get(&priv_acc.field().description())
-                                        .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
-                                    let target = self.expression(priv_acc.target(), locals)?;
-                                    let rhs = self.expression(assign.rhs(), locals)?;
-                                    let cur = format!("runtime::get_private_field(&_t, {id})?");
-                                    let op_expr = binary_code(bin_op, &cur, &rhs).ok_or_else(unsupported)?;
-                                    format!("{{ let _t = {target}; let _v = {op_expr}; runtime::set_private_field(&_t, {id}, _v)? }}")
-                                }
-                                PropertyAccess::Super(super_acc) => {
-                                    let home = self.home_object.ok_or_else(|| at(expr, "super property write outside method"))?;
-                                    let key = match super_acc.field() {
-                                        PropertyAccessField::Const(name) => self.text(name.sym()),
-                                        PropertyAccessField::Expr(e) => self.expression(e, locals)?,
-                                    };
-                                    let rhs = self.expression(assign.rhs(), locals)?;
-                                    let cur = format!("runtime::super_get(&{home}, &_k, &({}))?", self.receiver);
-                                    let op_expr = binary_code(bin_op, &cur, &rhs).ok_or_else(unsupported)?;
-                                    format!("{{ let _k = {key}; let _v = {op_expr}; runtime::super_set(&{home}, &_k, _v, &({}), {})? }}", self.receiver, self.strict)
-                                }
-                                _ => {
-                                    let (target, key) = self.property(property, locals)?;
-                                    let rhs = self.expression(assign.rhs(), locals)?;
-                                    let cur = "runtime::get(&_t, &_k)?";
-                                    let op_expr = binary_code(bin_op, cur, &rhs).ok_or_else(unsupported)?;
-                                    format!(
-                                        "{{ let _t = {target}; let _k = {key}; let _v = {op_expr}; runtime::set_property(&_t, &_k, _v, {})? }}", self.strict
-                                    )
-                                }
-                            }
+                            let (setup, read, write) = self.property_assignment_reference(property, locals)?;
+                            let operation = compound_assignment_code(bin_op, &read, &rhs()?, &write)
+                                .ok_or_else(unsupported)?;
+                            format!("{{ {setup} {operation} }}")
                         }
                         _ => {
                             return Err(at(
@@ -4399,6 +4494,7 @@ impl<'a> Compiler<'a> {
                     update.op(),
                     UpdateOp::IncrementPost | UpdateOp::DecrementPost
                 );
+                let result = if is_post { "_old" } else { "_new" };
                 match update.target() {
                     UpdateTarget::Identifier(name) if !self.with_objects(name.sym()).is_empty() => {
                         let sym = name.sym();
@@ -4410,7 +4506,7 @@ impl<'a> Compiler<'a> {
                             let __value = if let Some(__target) = __object {{
                                 runtime::get(__target, &__key)?
                             }} else {{ {fallback} }};
-                            let (__old, __new) = runtime::with_update_values(__value, {delta})?;
+                            let (__old, __new) = runtime::update_values(__value, {delta})?;
                             let _ = {write};
                             {result}
                         }}")
@@ -4419,10 +4515,9 @@ impl<'a> Compiler<'a> {
                         let sym = name.sym();
                         let id = sym.get();
                         if self.shared_bindings {
-                            let result = if is_post { "old" } else { "old + delta" };
                             let mutable = locals[&sym];
                             return Ok(format!(
-                                "{{ let old = v{id}.get()?.number()?; let delta = {delta}; v{id}.set(Value::Number(old + delta), {mutable})?; Value::Number({result}) }}"
+                                "{{ let (_old, _new) = runtime::update_values(v{id}.get()?, {delta})?; v{id}.set(_new.clone(), {mutable})?; {result} }}"
                             ));
                         }
                         if self.facts.binding(sym) == Fact::Int {
@@ -4453,20 +4548,23 @@ impl<'a> Compiler<'a> {
                                     "{{ let _new = v{id}.unwrap_or(f64::NAN) + {delta}; v{id} = Some(_new); Value::Number(_new) }}"
                                 )
                             }
-                        } else if is_post {
-                            format!(
-                                "{{ let _old = v{id}.number()?; v{id} = Value::Number(_old + {delta}); Value::Number(_old) }}"
-                            )
                         } else {
                             format!(
-                                "{{ let _new = v{id}.number()? + {delta}; v{id} = Value::Number(_new); Value::Number(_new) }}"
+                                "{{ let (_old, _new) = runtime::update_values(v{id}.clone(), {delta})?; v{id} = _new.clone(); {result} }}"
                             )
                         }
+                    }
+                    UpdateTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                        && self.can_resolve_global_property(name.sym()) =>
+                    {
+                        let key = self.text(name.sym());
+                        format!("{{ let _key = {key}; let (_old, _new) = runtime::update_values(runtime::read_global(_key.clone(), false)?, {delta})?; runtime::write_global(_key, _new.clone(), {})?; {result} }}", self.strict)
                     }
                     UpdateTarget::PropertyAccess(property) => {
                         if let PropertyAccess::Simple(prop) = property
                             && let PropertyAccessField::Expr(key) = prop.field()
                             && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                            && self.facts.expression(key).is_numeric_or_undef()
                         {
                             let idx = self.number_expression(key, locals)?;
                             let id = sym.get();
@@ -4485,42 +4583,8 @@ impl<'a> Compiler<'a> {
                                 )
                             });
                         }
-                        match property {
-                            PropertyAccess::Private(priv_acc) => {
-                                let id = self.private_ids.get(&priv_acc.field().description())
-                                    .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
-                                let target = self.expression(priv_acc.target(), locals)?;
-                                if is_post {
-                                    format!("{{ let _t = {target}; let _old = runtime::get_private_field(&_t, {id})?.number()?; runtime::set_private_field(&_t, {id}, Value::Number(_old + {delta}))?; Value::Number(_old) }}")
-                                } else {
-                                    format!("{{ let _t = {target}; let _new = runtime::get_private_field(&_t, {id})?.number()? + {delta}; runtime::set_private_field(&_t, {id}, Value::Number(_new))?; Value::Number(_new) }}")
-                                }
-                            }
-                            PropertyAccess::Super(super_acc) => {
-                                let home = self.home_object.ok_or_else(|| at(expr, "super property write outside method"))?;
-                                let key = match super_acc.field() {
-                                    PropertyAccessField::Const(name) => self.text(name.sym()),
-                                    PropertyAccessField::Expr(e) => self.expression(e, locals)?,
-                                };
-                                if is_post {
-                                    format!("{{ let _k = {key}; let _old = runtime::super_get(&{home}, &_k, &({}))?.number()?; runtime::super_set(&{home}, &_k, Value::Number(_old + {delta}), &({}), {})?; Value::Number(_old) }}", self.receiver, self.receiver, self.strict)
-                                } else {
-                                    format!("{{ let _k = {key}; let _new = runtime::super_get(&{home}, &_k, &({}))?.number()? + {delta}; runtime::super_set(&{home}, &_k, Value::Number(_new), &({}), {})?; Value::Number(_new) }}", self.receiver, self.receiver, self.strict)
-                                }
-                            }
-                            _ => {
-                                let (target, key) = self.property(property, locals)?;
-                                if is_post {
-                                    format!(
-                                        "{{ let _t = {target}; let _k = {key}; let _old = runtime::get(&_t, &_k)?.number()?; runtime::set_property(&_t, &_k, Value::Number(_old + {delta}), {})?; Value::Number(_old) }}", self.strict
-                                    )
-                                } else {
-                                    format!(
-                                        "{{ let _t = {target}; let _k = {key}; let _new = runtime::get(&_t, &_k)?.number()? + {delta}; runtime::set_property(&_t, &_k, Value::Number(_new), {})?; Value::Number(_new) }}", self.strict
-                                    )
-                                }
-                            }
-                        }
+                        let (setup, read, write) = self.property_assignment_reference(property, locals)?;
+                        format!("{{ {setup} let (_old, _new) = runtime::update_values({read}, {delta})?; let _value = _new.clone(); {write}; {result} }}")
                     }
                     _ => return Err(at(expr, "update requires a mutable identifier or property")),
                 }
@@ -5397,6 +5461,7 @@ impl<'a> Compiler<'a> {
     fn compile_class(
         &self,
         name: Option<Sym>,
+        inferred_name: Option<Sym>,
         super_ref: Option<&Expression>,
         constructor: Option<&FunctionExpression>,
         elements: &[ClassElement],
@@ -5497,7 +5562,7 @@ impl<'a> Compiler<'a> {
                         writeln!(init_body, "runtime::define_private_accessor(target, {id}, private_method{index}.clone(), {getter})?;").unwrap();
                     }
                     _ => {
-                        writeln!(init_body, "runtime::define_private_field(target, {id}, private_method{index}.clone())?;").unwrap();
+                        writeln!(init_body, "runtime::define_private_method(target, {id}, private_method{index}.clone())?;").unwrap();
                     }
                 }
             }
@@ -5635,9 +5700,11 @@ impl<'a> Compiler<'a> {
             writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
         }
 
-        if let Some(sym) = name {
+        if let Some(sym) = name.or(inferred_name) {
             let class_name = self.text(sym);
             writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
+        }
+        if let Some(sym) = name {
             writeln!(code, "v{}.initialize(ctor.clone());", sym.get()).unwrap();
         }
 
@@ -5682,7 +5749,7 @@ impl<'a> Compiler<'a> {
                                     writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, false)?; }}").unwrap();
                                 }
                                 _ => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_field(&ctor, {id}, {method})?; }}").unwrap();
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, {id}, {method})?; }}").unwrap();
                                 }
                             }
                         }
@@ -5774,16 +5841,21 @@ impl<'a> Compiler<'a> {
     fn closure_named(
         &self,
         name: Option<Sym>,
+        has_binding_identifier: bool,
         parameters: &FormalParameterList,
         body: &FunctionBody,
         captures: &Locals,
         asynchronous: bool,
         generator: bool,
-        kind: FunctionKind,
     ) -> Result<String> {
+        let kind = FunctionKind::Ordinary;
         let Some(sym) = name else {
             return self.closure_gen(parameters, body, captures, asynchronous, generator, kind, None);
         };
+        if !has_binding_identifier {
+            let value = self.closure_gen(parameters, body, captures, asynchronous, generator, kind, None)?;
+            return Ok(format!("({value}).with_function_name({})", self.text(sym)));
+        }
         let mut inner_captures = captures.clone();
         inner_captures.insert(sym, false);
         let fn_expr = self.closure_gen(parameters, body, &inner_captures, asynchronous, generator, kind, Some(sym))?;
@@ -5879,11 +5951,13 @@ impl<'a> Compiler<'a> {
         let param_bound_names: BTreeSet<Sym> = parameters.as_ref().iter()
             .flat_map(|p| bound_names(p.variable().binding()))
             .collect();
+        // Body declarations can shadow arguments after parameter evaluation.
         let needs_arguments = arguments_sym.is_some_and(|sym| {
             (names.bindings.contains(&sym) || (self.allow_ferric_vm && captures.contains_key(&sym)))
                 && !param_bound_names.contains(&sym)
-                && !var_names.contains(&sym)
-                && !lex_names.contains(&sym)
+                && (parameters.has_expressions() || (!lex_names.contains(&sym)
+                    && !body.statements().iter().filter_map(general_function)
+                        .any(|(name, _, _, _, _)| name == sym)))
         });
         let captured = names.bindings.iter()
             .filter(|symbol| captures.contains_key(symbol) && !(needs_arguments && arguments_sym == Some(**symbol)))
@@ -5965,11 +6039,9 @@ impl<'a> Compiler<'a> {
             )
             .unwrap();
         }
-        let mut has_initializers = false;
-        let emit_param_binds = |expression: &mut String, has_initializers: &mut bool| -> Result<()> {
+        let emit_param_binds = |expression: &mut String| -> Result<()> {
             for (index, parameter) in parameters.as_ref().iter().enumerate() {
                 let val_expr = if let Some(initializer) = parameter.init() {
-                    *has_initializers = true;
                     let initializer = compiler.expression(initializer, &scope)?;
                     let initializer = if let Binding::Identifier(id) = parameter.variable().binding()
                         && is_anonymous_function_def(parameter.init().unwrap())
@@ -5987,7 +6059,7 @@ impl<'a> Compiler<'a> {
             Ok(())
         };
         if generator {
-            emit_param_binds(&mut expression, &mut has_initializers)?;
+            emit_param_binds(&mut expression)?;
             expression.push_str("let __gen_ch = std::rc::Rc::new(runtime::generator::GeneratorChannel::default());\n");
             expression.push_str("let __gen_ch_body = __gen_ch.clone();\n");
             let spawn_fn = if asynchronous { "spawn_async_generator" } else { "spawn_generator" };
@@ -6006,11 +6078,14 @@ impl<'a> Compiler<'a> {
             if needs_arguments && let Some(sym) = arguments_sym {
                 writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
             }
-            emit_param_binds(&mut expression, &mut has_initializers)?;
+            emit_param_binds(&mut expression)?;
         } else {
-            emit_param_binds(&mut expression, &mut has_initializers)?;
+            emit_param_binds(&mut expression)?;
         }
-        if has_initializers {
+        if needs_arguments {
+            declared.insert(arguments_sym.unwrap(), true);
+        }
+        if parameters.has_expressions() {
             // Parameter-initializer closures retain the parameter environment, even
             // when the body declares a var with the same name.
             for symbol in &var_names {
@@ -6345,6 +6420,15 @@ fn at(expr: &Expression, reason: &str) -> String {
     )
 }
 
+fn compound_assignment_code(op: BinaryOp, read: &str, rhs: &str, write: &str) -> Option<String> {
+    if matches!(op, BinaryOp::Logical(_)) {
+        binary_code(op, read, &format!("{{ let _value = {rhs}; {write} }}"))
+    } else {
+        let value = binary_code(op, read, rhs)?;
+        Some(format!("let _value = {value}; {write}"))
+    }
+}
+
 fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
     let order =
         |predicate| format!("runtime::compare(&({left}), &({right}), |order| order.{predicate}())?");
@@ -6546,7 +6630,7 @@ fn int_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
         BinaryOp::Arithmetic(ArithmeticOp::Sub) => format!("{lhs}.wrapping_sub({rhs})"),
         BinaryOp::Arithmetic(ArithmeticOp::Mul) => format!("{lhs}.wrapping_mul({rhs})"),
         BinaryOp::Arithmetic(ArithmeticOp::Mod) => {
-            format!("(if {rhs} == 0 {{ 0 }} else {{ {lhs} % {rhs} }})")
+            format!("{{ let _lhs = {lhs}; let _rhs = {rhs}; if _rhs == 0 {{ 0 }} else {{ _lhs % _rhs }} }}")
         }
         BinaryOp::Bitwise(BitwiseOp::And) => format!("((({lhs} as i32) & ({rhs} as i32)) as i64)"),
         BinaryOp::Bitwise(BitwiseOp::Or) => format!("((({lhs} as i32) | ({rhs} as i32)) as i64)"),
