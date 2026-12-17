@@ -13,6 +13,8 @@ type AsyncBody = fn(Bindings, Bindings) -> Value;
 pub enum Body {
     Sync(SyncBody),
     Async(AsyncBody),
+    Error(&'static str),
+    Script,
 }
 
 pub struct Module {
@@ -76,7 +78,8 @@ impl State {
             promise.finish(
                 result
                     .clone()
-                    .and_then(|()| self.bindings[self.modules[target].namespace].get()),
+                    .and_then(|()| self.bindings[self.modules[target].namespace].get())
+                    .map_err(import_error),
             );
         }
     }
@@ -97,6 +100,9 @@ impl State {
         outcome: JsResult<()>,
         ready: &mut BTreeSet<(usize, usize)>,
     ) {
+        if self.records[index].result.is_some() {
+            return;
+        }
         if let Err(error) = outcome {
             self.reject(index, error);
             return;
@@ -125,6 +131,8 @@ fn start(state: &Rc<RefCell<State>>, index: usize) -> Option<JsResult<()>> {
         )
     };
     match body {
+        Body::Script => Some(Ok(())),
+        Body::Error(reason) => Some(Err(JsError::Thrown(Value::error("SyntaxError", reason)))),
         Body::Sync(run) => Some(run(&bindings, &globals)),
         Body::Async(run) => {
             let Value::Promise(pending) = run(bindings, globals) else {
@@ -236,12 +244,13 @@ fn evaluate_root(state: &Rc<RefCell<State>>, entry: usize) -> JsResult<()> {
 
 pub fn evaluate(
     modules: &'static [Module],
-    entry: usize,
+    entry: Option<usize>,
     bindings: Bindings,
     globals: Bindings,
 ) -> JsResult<()> {
     let state = Rc::new(RefCell::new(State::new(modules, bindings, globals)));
     GRAPH.with(|graph| *graph.borrow_mut() = Some(state.clone()));
+    let Some(entry) = entry else { return Ok(()) };
     let traversal = evaluate_root(&state, entry);
     promise::drain_jobs();
     traversal?;
@@ -276,7 +285,14 @@ fn import_target(modules: &[Module], referrer: usize, request: &str) -> Option<u
     }
     modules
         .iter()
-        .position(|module| Path::new(module.path) == path)
+        .position(|module| !matches!(module.body, Body::Script) && Path::new(module.path) == path)
+}
+
+fn import_error(error: JsError) -> JsError {
+    match error {
+        JsError::Runtime(message) => JsError::Thrown(Value::error("Error", message)),
+        error => error,
+    }
 }
 
 fn import_request(value: Value, options: Value) -> JsResult<String> {
@@ -342,11 +358,7 @@ pub fn import(referrer: Option<usize>, operands: JsResult<(Value, Value)>) -> Va
     let request = match operands.and_then(|(specifier, options)| import_request(specifier, options)) {
         Ok(request) => request,
         Err(error) => {
-            let error = match error {
-                JsError::Runtime(message) => JsError::Thrown(Value::error("Error", message)),
-                error => error,
-            };
-            result.finish(Err(error));
+            result.finish(Err(import_error(error)));
             return value;
         }
     };
@@ -378,14 +390,15 @@ pub fn import(referrer: Option<usize>, operands: JsResult<(Value, Value)>) -> Va
             return;
         };
         if let Err(error) = evaluate_root(&state, target) {
-            result.finish(Err(error));
+            result.finish(Err(import_error(error)));
             return;
         }
         let mut state = state.borrow_mut();
         let root = state.records[target].cycle_root.unwrap_or(target);
         if let Some(outcome) = state.records[root].result.clone() {
             result.finish(
-                outcome.and_then(|()| state.bindings[state.modules[target].namespace].get()),
+                outcome.and_then(|()| state.bindings[state.modules[target].namespace].get())
+                    .map_err(import_error),
             );
         } else {
             state.records[root].waiters.push((target, result));

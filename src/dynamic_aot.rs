@@ -265,6 +265,16 @@ pub fn lower_with_vm(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
 ) -> Result<LoweredScript> {
+    lower_script_with_graph(source, specialize, allow_ferric_vm, force_ferric_vm, None)
+}
+
+pub fn lower_script_with_graph(
+    source: &str,
+    specialize: bool,
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+    referrer: Option<usize>,
+) -> Result<LoweredScript> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
@@ -300,6 +310,7 @@ pub fn lower_with_vm(
         allow_ferric_vm,
         force_ferric_vm,
         has_global_this,
+        referrer,
     );
     if shared_bindings {
         lowered
@@ -307,16 +318,17 @@ pub fn lower_with_vm(
         // Direct calls keep their specialized signatures. A function used as
         // a value requires the general calling convention and lexical slots.
         lowered.or_else(|original| {
-            lower_items(&script, &interner, false, true, allow_ferric_vm, force_ferric_vm, has_global_this)
+            lower_items(&script, &interner, false, true, allow_ferric_vm, force_ferric_vm, has_global_this, referrer)
                 .map_err(|_| original)
         })
     }
 }
 
 /// Compile separately parsed scripts into a shared native realm.
-pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
-    let (body, _) = lower_test_script_bodies(preludes.iter().map(String::as_str).chain([entry]))?;
-    Ok(format!("{RUST_PREAMBLE}fn run() -> JsResult<Value> {{\n{body}\nOk(Value::Undefined)\n}}\n{TEST_MAIN}"))
+pub fn lower_test_scripts(preludes: &[String], entry: &str, referrer: Option<usize>) -> Result<String> {
+    let (body, _) = lower_test_script_bodies(preludes.iter().map(String::as_str).chain([entry]), referrer)?;
+    let install = script_module_setup(referrer);
+    Ok(format!("{RUST_PREAMBLE}fn run() -> JsResult<Value> {{\n{install}{body}\nOk(Value::Undefined)\n}}\n{TEST_MAIN}"))
 }
 
 pub struct TestPrelude {
@@ -325,7 +337,7 @@ pub struct TestPrelude {
 }
 
 pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
-    let (mut body, bindings) = lower_test_script_bodies(sources.iter().map(String::as_str))?;
+    let (mut body, bindings) = lower_test_script_bodies(sources.iter().map(String::as_str), None)?;
     let mut globals = Vec::with_capacity(bindings.len());
     body.push_str("Ok(vec![");
     for (symbol, name, mutable) in bindings {
@@ -336,7 +348,7 @@ pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
     Ok(TestPrelude { rust: body, bindings: globals })
 }
 
-fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
+fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>, referrer: Option<usize>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
     let mut interner = Interner::default();
     let scripts = sources.map(|source| {
             Parser::new(Source::from_bytes(source))
@@ -346,6 +358,7 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
         .collect::<Result<Vec<_>>>()?;
     let mut compiler = Compiler::new(&interner, false, true);
     compiler.test_host = true;
+    compiler.module_referrer = referrer;
     let mut locals = Locals::new();
     let mut out = String::new();
     // Allocate future global slots before emitting closures. The slots become
@@ -394,6 +407,10 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
     Ok((out, bindings))
 }
 
+fn script_module_setup(referrer: Option<usize>) -> &'static str {
+    if referrer.is_some() { "install_script_modules()?;\n" } else { "" }
+}
+
 fn lower_items(
     script: &Script,
     interner: &Interner,
@@ -402,6 +419,7 @@ fn lower_items(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
     needs_global_eval: bool,
+    referrer: Option<usize>,
 ) -> Result<LoweredScript> {
     let items = script.statements().statements();
     let specialize = specialize && !shared_bindings;
@@ -411,6 +429,7 @@ fn lower_items(
     compiler.uses_ferric_vm.set(force_ferric_vm);
     compiler.vm_needs_parser.set(needs_global_eval);
     compiler.strict = script.strict();
+    compiler.module_referrer = referrer;
     let intrinsics = compiler.intrinsics;
     if !shared_bindings {
         for item in items {
@@ -449,6 +468,7 @@ fn lower_items(
     if needs_global_eval {
         body.push_str("ferric_vm::install_globals()?;\n");
     }
+    body.push_str(script_module_setup(referrer));
     let mut locals = Locals::new();
     if shared_bindings {
         compiler.declare_var_scope(var_declared_names(script), items, &Locals::new(), &mut locals, &mut body)?;

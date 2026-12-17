@@ -245,11 +245,29 @@ fn read_program(
     let preludes = test_scripts.iter()
         .map(|script| read_and_check(script, SourceType::Script))
         .collect::<Result<Vec<_>>>()?;
+    let script_requests = if !embedded && source_type == SourceType::Script {
+        let mut requests = Vec::new();
+        for script in preludes.iter().map(String::as_str).chain([source.as_str()]) {
+            requests.extend(module_aot::literal_dynamic_requests(input, script, source_type)?
+                .into_iter().filter(|request| request.starts_with("./") || request.starts_with("../")));
+        }
+        requests.sort();
+        requests.dedup();
+        requests
+    } else {
+        Vec::new()
+    };
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
         let modules = collect_modules(input, &path, &source, &config, !embedded)?;
         (path, modules, config)
+    } else if !script_requests.is_empty() {
+        let entry = input.canonicalize()?;
+        let config = native_config::Config::default();
+        let modules = packaging::collect(&entry, String::new(), &config, true, &script_requests)
+            .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()))?;
+        (entry, modules, config)
     } else {
         (
             input.to_owned(),
@@ -265,17 +283,18 @@ fn read_program(
     let direct_rust = if embedded {
         None
     } else {
-        let rust = match source_type {
-            SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source),
+        let script_referrer = (!script_requests.is_empty()).then_some(modules.len());
+        let mut rust = match source_type {
+            SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source, script_referrer),
             SourceType::Script => {
                 let allow_vm = !aot_only;
                 if vm {
-                    dynamic_aot::lower_with_vm(&source, specialize, true, true).map(|lowered| {
+                    dynamic_aot::lower_script_with_graph(&source, specialize, true, true, script_referrer).map(|lowered| {
                         uses_ferric_vm = lowered.uses_ferric_vm;
                         vm_needs_parser = lowered.vm_needs_parser;
                         lowered.rust
                     })
-                } else if specialize {
+                } else if specialize && script_referrer.is_none() {
                     aot::lower(&source).or_else(|_| {
                         dynamic_aot::lower_with_vm(&source, true, allow_vm, false).map(|lowered| {
                             uses_ferric_vm = lowered.uses_ferric_vm;
@@ -284,7 +303,7 @@ fn read_program(
                         })
                     })
                 } else {
-                    dynamic_aot::lower_with_vm(&source, false, allow_vm, false).map(|lowered| {
+                    dynamic_aot::lower_script_with_graph(&source, specialize, allow_vm, false, script_referrer).map(|lowered| {
                         uses_ferric_vm = lowered.uses_ferric_vm;
                         vm_needs_parser = lowered.vm_needs_parser;
                         lowered.rust
@@ -310,6 +329,17 @@ fn read_program(
                 input.display()
             )
         })?;
+        if script_referrer.is_some() {
+            let graph = module_aot::lower_script_graph(
+                &entry, &modules, &script_requests, !aot_only && preludes.is_empty(), vm && preludes.is_empty(),
+            ).map_err(|reason| format!("{}: direct compilation unavailable: {reason}", input.display()))?;
+            if graph.uses_ferric_vm && !uses_ferric_vm {
+                rust.push_str("mod ferric_vm;\n");
+            }
+            rust.push_str(&graph.rust);
+            uses_ferric_vm |= graph.uses_ferric_vm;
+            vm_needs_parser |= graph.vm_needs_parser;
+        }
         if uses_ferric_vm {
             if vm_needs_parser {
                 eprintln!(
@@ -343,7 +373,7 @@ fn collect_modules(
     config: &native_config::Config,
     include_dynamic: bool,
 ) -> Result<Vec<(PathBuf, String)>> {
-    packaging::collect(entry, source.to_owned(), config, include_dynamic)
+    packaging::collect(entry, source.to_owned(), config, include_dynamic, &[])
         .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
 }
 

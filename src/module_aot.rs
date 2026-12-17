@@ -74,15 +74,23 @@ impl Visitor<'_> for DynamicRequests {
     }
 }
 
-pub fn literal_dynamic_requests(path: &Path, source: &str) -> Result<Vec<String>> {
+pub fn literal_dynamic_requests(
+    path: &Path,
+    source: &str,
+    source_type: ferricjs::SourceType,
+) -> Result<Vec<String>> {
     let mut interner = Interner::default();
-    let module = Parser::new(Source::from_bytes(source).with_path(path))
-        .parse_module(&Scope::new_global(), &mut interner)
-        .map_err(|error| error.to_string())?;
+    let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
     let mut requests = DynamicRequests::default();
-    let _ = module.visit_with(&mut requests);
+    let scope = Scope::new_global();
+    match source_type {
+        ferricjs::SourceType::Script => parser.parse_script(&scope, &mut interner)
+            .map(|script| script.visit_with(&mut requests)),
+        ferricjs::SourceType::Module => parser.parse_module(&scope, &mut interner)
+            .map(|module| module.visit_with(&mut requests)),
+    }.map_err(|error| error.to_string())?;
     Ok(requests.literals.into_iter().filter_map(|symbol| {
-        String::from_utf16(&name(&interner, symbol)).ok()
+        interner.resolve_expect(symbol).utf8().map(str::to_owned)
     }).collect())
 }
 
@@ -365,6 +373,36 @@ pub fn lower_with_vm(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
 ) -> Result<dynamic_aot::LoweredScript> {
+    let graph = lower_graph(
+        entry, sources, test_scripts, allow_ferric_vm, force_ferric_vm, None,
+    )?;
+    let mut rust = String::from(dynamic_aot::RUST_PREAMBLE);
+    if graph.uses_ferric_vm {
+        rust.push_str("mod ferric_vm;\n");
+    }
+    rust.push_str(&graph.rust);
+    rust.push_str(if test_scripts.is_empty() { dynamic_aot::RUST_MAIN } else { dynamic_aot::TEST_MAIN });
+    Ok(dynamic_aot::LoweredScript { rust, ..graph })
+}
+
+pub fn lower_script_graph(
+    entry: &Path,
+    sources: &[(PathBuf, String)],
+    requests: &[String],
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+) -> Result<dynamic_aot::LoweredScript> {
+    lower_graph(entry, sources, &[], allow_ferric_vm, force_ferric_vm, Some(requests))
+}
+
+fn lower_graph(
+    entry: &Path,
+    sources: &[(PathBuf, String)],
+    test_scripts: &[String],
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+    script_requests: Option<&[String]>,
+) -> Result<dynamic_aot::LoweredScript> {
     let mut paths = HashMap::new();
     for (index, (path, _)) in sources.iter().enumerate() {
         let canonical = path
@@ -374,15 +412,36 @@ pub fn lower_with_vm(
             return Err("module graph has conflicting source paths".into());
         }
     }
-    let entry_index = paths.get(entry).copied().ok_or("entry module is missing")?;
+    let script_index = script_requests.map(|_| sources.len());
+    let entry_index = match script_index {
+        Some(index) => index,
+        None => paths.get(entry).copied().ok_or("entry module is missing")?,
+    };
+    let sources: Vec<_> = sources.iter().map(|(path, source)| (path.as_path(), source.as_str()))
+        .chain(script_index.map(|_| (entry, "")))
+        .collect();
     let mut next_slot = 0;
-    let plans = sources
-        .iter()
-        .map(|(path, source)| {
-            parse_plan(path, source, &paths, &mut next_slot)
-                .map_err(|reason| format!("{}: {reason}", path.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut failures = vec![None; sources.len()];
+    let mut plans = Vec::with_capacity(sources.len());
+    for (index, (path, source)) in sources.iter().enumerate() {
+        let plan = match parse_plan(path, source, &paths, &mut next_slot) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                failures[index] = Some(reason);
+                parse_plan(path, "", &paths, &mut next_slot)?
+            }
+        };
+        plans.push(plan);
+    }
+    if let Some(requests) = script_requests {
+        plans[entry_index].literal_imports = requests.iter().filter_map(|request| {
+            let path = entry.with_file_name(request).canonicalize().ok()?;
+            Some((request.clone(), *paths.get(&path)?))
+        }).collect();
+    }
+    let mut order = Vec::new();
+    let mut required = vec![false; plans.len()];
+    evaluation_order(&plans, entry_index, &mut required, &mut order);
 
     let mut uses_ferric_vm = force_ferric_vm;
     let mut vm_needs_parser = force_ferric_vm;
@@ -397,22 +456,28 @@ pub fn lower_with_vm(
     }
     let globals = prelude.as_ref().map(|prelude| prelude.bindings.as_slice());
     for (index, module) in plans.iter().enumerate() {
-        let mut bindings = module
-            .local
-            .iter()
-            .map(|(&sym, &(slot, mutable))| (sym, slot, mutable))
-            .collect::<Vec<_>>();
-        for (&symbol, import) in &module.imports {
-            let Resolution::Binding(slot) = resolve_import(&plans, import, &mut HashSet::new())?
-            else {
-                return Err(format!(
-                    "unresolved module import {:?}",
-                    module.interner.resolve_expect(symbol).utf8()
-                ));
-            };
-            bindings.push((symbol, slot, false));
+        if script_index == Some(index) {
+            continue;
         }
-        let lowered =
+        let lowered = (|| {
+            if let Some(reason) = &failures[index] {
+                return Err(reason.clone());
+            }
+            let mut bindings = module
+                .local
+                .iter()
+                .map(|(&sym, &(slot, mutable))| (sym, slot, mutable))
+                .collect::<Vec<_>>();
+            for (&symbol, import) in &module.imports {
+                let Resolution::Binding(slot) = resolve_import(&plans, import, &mut HashSet::new())?
+                else {
+                    return Err(format!(
+                        "unresolved module import {:?}",
+                        module.interner.resolve_expect(symbol).utf8()
+                    ));
+                };
+                bindings.push((symbol, slot, false));
+            }
             dynamic_aot::lower_module_body_with_vm(
                 &module.interner,
                 &module.statements,
@@ -423,7 +488,18 @@ pub fn lower_with_vm(
                 allow_ferric_vm,
                 force_ferric_vm,
             )
-            .map_err(|reason| format!("{}: {reason}", sources[index].0.display()))?;
+        })();
+        let lowered = match lowered {
+            Ok(lowered) => lowered,
+            Err(reason) => {
+                let reason = format!("{}: {reason}", sources[index].0.display());
+                if required[index] {
+                    return Err(reason);
+                }
+                failures[index] = Some(reason);
+                continue;
+            }
+        };
         uses_ferric_vm |= lowered.uses_ferric_vm;
         vm_needs_parser |= lowered.vm_needs_parser;
         let initialize = lowered.initialize;
@@ -436,27 +512,16 @@ pub fn lower_with_vm(
             writeln!(modules_out, "fn eval{index}(bindings: &[runtime::Binding], globals: &[runtime::Binding]) -> JsResult<()> {{\n{evaluate}\nOk(())\n}}").unwrap();
         }
     }
-    let mut output = String::from(dynamic_aot::RUST_PREAMBLE);
-    if uses_ferric_vm {
-        output.push_str("mod ferric_vm;\n");
-    }
-    output.push_str(&modules_out);
-    let mut order = Vec::new();
-    evaluation_order(
-        &plans,
-        entry_index,
-        &mut vec![false; plans.len()],
-        &mut order,
-    );
-    let uses_dynamic = plans.iter().any(|module| module.has_dynamic);
+    let mut output = modules_out;
+    let uses_dynamic = script_requests.is_some() || plans.iter().any(|module| module.has_dynamic);
     if uses_dynamic {
-        let mut linked: HashSet<_> = order.iter().copied().collect();
-        order.extend((0..plans.len()).filter(|index| linked.insert(*index)));
+        order.extend((0..plans.len()).filter(|&index| !required[index]));
     }
-    writeln!(output, "fn run() -> JsResult<Value> {{").unwrap();
+    let function = if script_requests.is_some() { "install_script_modules" } else { "run" };
+    writeln!(output, "fn {function}() -> JsResult<Value> {{").unwrap();
     if uses_ferric_vm {
         output.push_str("runtime::modules::set_runtime_loader(ferric_vm::import_runtime_module);\n");
-        if force_ferric_vm {
+        if force_ferric_vm && script_requests.is_none() {
             output.push_str("ferric_vm::install_globals()?;\n");
         }
     }
@@ -495,25 +560,35 @@ pub fn lower_with_vm(
         }
     }
     for index in &order {
-        writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
+        if failures[*index].is_none() && script_index != Some(*index) {
+            writeln!(output, "init{index}(&bindings, &globals)?;").unwrap();
+        }
     }
     if uses_dynamic || order.iter().any(|&index| plans[index].has_await) {
         output.push_str("runtime::modules::evaluate(&[\n");
         for (index, module) in plans.iter().enumerate() {
-            let body = if module.has_await { "Async" } else { "Sync" };
+            let body = if script_index == Some(index) {
+                "Script".to_owned()
+            } else if let Some(reason) = &failures[index] {
+                format!("Error({reason:?})")
+            } else if module.has_await {
+                format!("Async(eval{index})")
+            } else {
+                format!("Sync(eval{index})")
+            };
             writeln!(output,
-                "runtime::modules::Module {{ body: runtime::modules::Body::{body}(eval{index}), dependencies: &{:?}, path: {:?}, namespace: {}, literal_imports: &{:?} }},",
+                "runtime::modules::Module {{ body: runtime::modules::Body::{body}, dependencies: &{:?}, path: {:?}, namespace: {}, literal_imports: &{:?} }},",
                 module.dependencies, sources[index].0.to_str().ok_or("module path must be UTF-8")?, module.namespace, module.literal_imports,
             ).unwrap();
         }
-        writeln!(output, "], {entry_index}, bindings.into(), globals.into())?;").unwrap();
+        let evaluate_entry = script_requests.is_none().then_some(entry_index);
+        writeln!(output, "], {evaluate_entry:?}, bindings.into(), globals.into())?;").unwrap();
     } else {
         for index in order {
             writeln!(output, "eval{index}(&bindings, &globals)?;").unwrap();
         }
     }
     output.push_str("Ok(Value::Undefined)\n}\n");
-    output.push_str(if prelude.is_some() { dynamic_aot::TEST_MAIN } else { dynamic_aot::RUST_MAIN });
     Ok(dynamic_aot::LoweredScript {
         rust: output,
         uses_ferric_vm,

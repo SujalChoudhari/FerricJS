@@ -17,6 +17,7 @@ use boa_engine::{
 
 #[derive(Default)]
 struct RecordingLoader {
+    canonical_paths: bool,
     native: RefCell<BTreeMap<String, Module>>,
     modules: RefCell<BTreeMap<PathBuf, (String, Module)>>,
 }
@@ -53,6 +54,13 @@ impl ModuleLoader for RecordingLoader {
             referrer.path(),
             &mut context.borrow_mut(),
         )?;
+        let path = if self.canonical_paths {
+            path.canonicalize().map_err(|error| {
+                JsNativeError::typ().with_message(format!("{specifier:?}: {error}"))
+            })?
+        } else {
+            path
+        };
         if let Some((_, module)) = self.modules.borrow().get(&path) {
             return Ok(module.clone());
         }
@@ -85,33 +93,25 @@ fn load_graph(module: &Module, context: &mut Context) -> JsResult<()> {
     }
 }
 
-fn include_literal_imports(loader: &RecordingLoader, context: &mut Context) {
+fn include_literal_imports(
+    loader: &RecordingLoader,
+    context: &mut Context,
+    entry: &Path,
+    script_requests: &[String],
+) {
     let mut scanned = BTreeSet::new();
+    let mut requests: Vec<_> = script_requests.iter()
+        .map(|request| (entry.to_owned(), request.clone()))
+        .collect();
     loop {
-        let next = loader
-            .modules
-            .borrow()
-            .iter()
-            .find(|(path, _)| !scanned.contains(*path))
-            .map(|(path, (source, _))| (path.clone(), source.clone()));
-        let Some((path, source)) = next else { break };
-        scanned.insert(path.clone());
-        let Ok(requests) = crate::module_aot::literal_dynamic_requests(&path, &source) else {
-            continue;
-        };
-        for request in requests {
+        for (path, request) in requests.drain(..) {
             if !request.starts_with("./") && !request.starts_with("../") {
                 continue;
             }
-            let Ok(candidate) = path
-                .parent()
-                .unwrap_or(Path::new(""))
-                .join(request)
-                .canonicalize()
-            else {
+            let Ok(candidate) = path.with_file_name(&request).canonicalize() else {
                 continue;
             };
-            if loader.modules.borrow().contains_key(&candidate) {
+            if candidate.to_str().is_none() || loader.modules.borrow().contains_key(&candidate) {
                 continue;
             }
             let Ok(source) = fs::read_to_string(&candidate) else {
@@ -123,13 +123,20 @@ fn include_literal_imports(loader: &RecordingLoader, context: &mut Context) {
             // Optional imports may never execute. Preserve the original graph if
             // this candidate cannot be linked.
             let previous = loader.modules.borrow().clone();
-            loader
-                .modules
-                .borrow_mut()
-                .insert(candidate, (source, module.clone()));
+            loader.modules.borrow_mut().insert(candidate, (source, module.clone()));
             if load_graph(&module, context).is_err() {
                 *loader.modules.borrow_mut() = previous;
             }
+        }
+        let next = loader.modules.borrow().iter()
+            .find(|(path, _)| !scanned.contains(*path))
+            .map(|(path, (source, _))| (path.clone(), source.clone()));
+        let Some((path, source)) = next else { break };
+        scanned.insert(path.clone());
+        if let Ok(specifiers) = crate::module_aot::literal_dynamic_requests(
+            &path, &source, ferricjs::SourceType::Module,
+        ) {
+            requests.extend(specifiers.into_iter().map(|specifier| (path.clone(), specifier)));
         }
     }
 }
@@ -139,8 +146,12 @@ pub fn collect(
     source: String,
     config: &crate::native_config::Config,
     include_dynamic: bool,
+    script_requests: &[String],
 ) -> JsResult<Vec<(PathBuf, String)>> {
-    let loader = Rc::new(RecordingLoader::default());
+    let loader = Rc::new(RecordingLoader {
+        canonical_paths: include_dynamic,
+        ..RecordingLoader::default()
+    });
     let context = &mut Context::builder().module_loader(loader.clone()).build()?;
     let native = ferricjs::host::standalone_exports()
         .map(|(name, exports)| {
@@ -166,14 +177,16 @@ pub fn collect(
         })
         .collect();
     *loader.native.borrow_mut() = native;
-    let module = ferricjs::parse_module(context, &source, entry)?;
-    loader
-        .modules
-        .borrow_mut()
-        .insert(entry.to_owned(), (source, module.clone()));
-    load_graph(&module, context)?;
+    if script_requests.is_empty() {
+        let module = ferricjs::parse_module(context, &source, entry)?;
+        loader
+            .modules
+            .borrow_mut()
+            .insert(entry.to_owned(), (source, module.clone()));
+        load_graph(&module, context)?;
+    }
     if include_dynamic {
-        include_literal_imports(&loader, context);
+        include_literal_imports(&loader, context, entry, script_requests);
     }
 
     Ok(loader
