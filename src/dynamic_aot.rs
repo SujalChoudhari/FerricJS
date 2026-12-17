@@ -25,7 +25,7 @@ use boa_ast::{
         ClassElement, ClassElementName, FormalParameterList, FunctionBody, FunctionDeclaration,
         FunctionExpression,
     },
-    operations::{bound_names, lexically_declared_names, var_declared_names},
+    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names, var_declared_names},
     pattern::{ArrayPatternElement, ObjectPatternElement, Pattern},
     property::{MethodDefinitionKind, PropertyName},
     scope::Scope,
@@ -2591,6 +2591,9 @@ impl<'a> Compiler<'a> {
         let Expression::Identifier(name) = call.function() else {
             return Ok(None);
         };
+        if call.args().iter().any(|arg| matches!(arg, Expression::Spread(_))) {
+            return Ok(None);
+        }
         let symbol = name.sym();
         let Some(&arity) = self.functions.get(&symbol) else {
             return Ok(None);
@@ -3851,8 +3854,8 @@ impl<'a> Compiler<'a> {
                 format!("match {suspension} {{ runtime::generator::Resume::Next(value) => value, runtime::generator::Resume::Return(value) => return Ok({completion}), }}")
             }
             Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
-                let referrer = self.module_referrer.ok_or_else(unsupported)?;
-                if self.allow_ferric_vm
+                let referrer = self.module_referrer;
+                if referrer.is_some() && self.allow_ferric_vm
                     && !matches!(
                         unwrap_parens_expr(call.specifier()),
                         Expression::Literal(lit) if matches!(lit.kind(), LiteralKind::String(_))
@@ -3861,10 +3864,47 @@ impl<'a> Compiler<'a> {
                     self.uses_ferric_vm.set(true);
                     self.vm_needs_parser.set(true);
                 }
+                let has_operand = |symbol| {
+                    contains(call.specifier(), symbol)
+                        || call.options().is_some_and(|options| contains(options, symbol))
+                };
+                let yields = has_operand(ContainsSymbol::YieldExpression);
+                let suspends = yields || has_operand(ContainsSymbol::AwaitExpression);
                 let specifier = self.expression(call.specifier(), locals)?;
                 let options = call.options().map(|options| self.expression(options, locals))
                     .transpose()?.unwrap_or_else(|| "Value::Undefined".into());
-                format!("runtime::modules::import({referrer}, {specifier}, {options})")
+                let operands = format!("let specifier = {specifier}; let options = {options};");
+                if yields {
+                    // A generator return resumes at the yield and must leave
+                    // the generator instead of becoming an import rejection.
+                    let (outcome, normal) = if self.completion_boundary.is_some() {
+                        ("runtime::Completion", "runtime::Completion::Normal")
+                    } else {
+                        ("Value", "Value::Undefined")
+                    };
+                    format!(
+                        "{{ let mut operands = None; let outcome: JsResult<{outcome}> = async {{
+                            {operands} operands = Some((specifier, options)); Ok({normal})
+                        }}.await; match outcome {{
+                            Ok(value) => match operands {{
+                                Some(values) => runtime::modules::import({referrer:?}, Ok(values)),
+                                None => return Ok(value),
+                            }},
+                            Err(error) => runtime::modules::import({referrer:?}, Err(error)),
+                        }} }}"
+                    )
+                } else {
+                    let evaluate = if suspends {
+                        format!("async {{ {operands} Ok((specifier, options)) }}.await")
+                    } else {
+                        format!("(|| {{ {operands} Ok((specifier, options)) }})()")
+                    };
+                    format!("runtime::modules::import({referrer:?}, {evaluate})")
+                }
+            }
+            Expression::ImportMeta(_) => {
+                let referrer = self.module_referrer.ok_or_else(unsupported)?;
+                format!("runtime::modules::import_meta({referrer})?")
             }
             Expression::Await(await_) if self.asynchronous => {
                 let operand = self.expression(await_.target(), locals)?;
@@ -4755,10 +4795,39 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 }
-                if call.args().iter().any(|arg| matches!(arg, Expression::Spread(_))) {
+                let has_spread = call.args().iter().any(|arg| matches!(arg, Expression::Spread(_)));
+                if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+                    && !locals.contains_key(&name.sym())
+                    && self.name(name.sym()) == Some("eval")
+                {
+                    if !self.allow_ferric_vm {
+                        return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                    }
+                    if !has_spread {
+                        self.uses_ferric_vm.set(true);
+                        self.vm_needs_parser.set(true);
+                        let args = call.args().iter()
+                            .map(|arg| self.expression(arg, locals))
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut env_pairs = Vec::new();
+                        for sym in locals.keys() {
+                            if let Some(ident) = self.name(*sym) {
+                                env_pairs.push(format!("({ident:?}, v{}.clone())", sym.get()));
+                            }
+                        }
+                        return Ok(format!(
+                            "ferric_vm::direct_eval(&[{}], &[{}], {}, {})?",
+                            args.join(", "),
+                            env_pairs.join(", "),
+                            self.strict,
+                            self.receiver,
+                        ));
+                    }
+                }
+                if has_spread {
                     let args_vec = self.build_spread_args(call.args(), locals)?;
                     return Ok(match unwrap_parens_expr(call.function()) {
-                        Expression::PropertyAccess(PropertyAccess::Simple(property)) if self.shared_bindings => {
+                        Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
                             let receiver = self.expression(property.target(), locals)?;
                             let key = match property.field() {
                                 PropertyAccessField::Const(name) => self.text(name.sym()),
@@ -4768,10 +4837,7 @@ impl<'a> Compiler<'a> {
                                 "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; let spread_args = {args_vec}; callee.call_with_receiver(receiver, &spread_args)? }}"
                             )
                         }
-                        Expression::Identifier(name) if self.shared_bindings && locals.contains_key(&name.sym()) => {
-                            format!("{{ let spread_args = {args_vec}; v{}.get()?.call(&spread_args)? }}", name.sym().get())
-                        }
-                        function if self.shared_bindings => {
+                        function => {
                             let target = if let Expression::Identifier(name) = function
                                 && !self.with_objects(name.sym()).is_empty()
                             {
@@ -4781,7 +4847,6 @@ impl<'a> Compiler<'a> {
                             };
                             format!("{{ let callee = {target}; let spread_args = {args_vec}; callee.call(&spread_args)? }}")
                         }
-                        _ => return Err(unsupported()),
                     });
                 }
                 let args = call
@@ -4790,42 +4855,15 @@ impl<'a> Compiler<'a> {
                     .map(|arg| self.expression(arg, locals))
                     .collect::<Result<Vec<_>>>()?;
                 match unwrap_parens_expr(call.function()) {
-                    Expression::Identifier(name)
-                        if self.shared_bindings && locals.contains_key(&name.sym()) =>
-                    {
-                        format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
-                    }
-                    Expression::Identifier(name)
-                        if !self.shared_bindings && locals.contains_key(&name.sym()) =>
-                    {
-                        format!("v{}.clone().call(&[{}])?", name.sym().get(), args.join(", "))
+                    Expression::Identifier(name) if locals.contains_key(&name.sym()) => {
+                        let callee = self.expression_inner(&Expression::Identifier(*name), locals)?;
+                        format!("({callee}).call(&[{}])?", args.join(", "))
                     }
                     Expression::Identifier(name)
                         if !locals.contains_key(&name.sym()) && self.error_name(name.sym()).is_some() =>
                     {
                         let name = self.error_name(name.sym()).unwrap();
                         format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
-                    }
-                    Expression::Identifier(name)
-                        if self.allow_ferric_vm
-                            && !locals.contains_key(&name.sym())
-                            && self.name(name.sym()) == Some("eval") =>
-                    {
-                        self.uses_ferric_vm.set(true);
-                        self.vm_needs_parser.set(true);
-                        let mut env_pairs = Vec::new();
-                        for sym in locals.keys() {
-                            if let Some(ident) = self.name(*sym) {
-                                env_pairs.push(format!("({ident:?}, v{}.clone())", sym.get()));
-                            }
-                        }
-                        format!(
-                            "ferric_vm::direct_eval(&[{}], &[{}], {}, {})?",
-                            args.join(", "),
-                            env_pairs.join(", "),
-                            self.strict,
-                            self.receiver,
-                        )
                     }
                     Expression::Identifier(name)
                         if self.allow_ferric_vm
@@ -4861,15 +4899,9 @@ impl<'a> Compiler<'a> {
                             (Some("Array"), _) => {
                                 format!("runtime::array_new(vec![{}])?", args.join(", "))
                             }
-                            _ if self.can_resolve_global_property(name.sym()) => format!(
-                                "runtime::read_global({}, false)?.call(&[{}])?",
-                                self.text(name.sym()), args.join(", ")
-                            ),
                             _ => {
-                                return Err(at(
-                                    expr,
-                                    "direct call requires a supported builtin or named function",
-                                ));
+                                let callee = self.expression_inner(&Expression::Identifier(*name), locals)?;
+                                format!("({callee}).call(&[{}])?", args.join(", "))
                             }
                         }
                     }
@@ -5034,11 +5066,10 @@ impl<'a> Compiler<'a> {
                             return Err(at(expr, "method is outside the native subset"));
                         }
                     }
-                    function if self.shared_bindings => {
+                    function => {
                         let target = self.expression(function, locals)?;
                         format!("({target}).call(&[{}])?", args.join(", "))
                     }
-                    _ => return Err(unsupported()),
                 }
             }
             Expression::New(new_expr) => {
