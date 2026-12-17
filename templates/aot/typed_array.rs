@@ -101,8 +101,13 @@ impl TypedArrayData {
         }
     }
 
-    fn validate(&self) -> JsResult<usize> {
+    pub(super) fn validate(&self) -> JsResult<usize> {
         self.in_bounds_len().ok_or_else(|| type_error("TypedArray is detached or out of bounds"))
+    }
+
+    pub(super) fn valid_index(&self, index: f64) -> Option<usize> {
+        let index = element_index(index);
+        (index < self.len()).then_some(index)
     }
 
     pub fn len(&self) -> usize {
@@ -1079,6 +1084,19 @@ fn sort_elements(values: &mut [Value], scratch: &mut [Value], comparator: &Value
     Ok(())
 }
 
+pub(super) fn element_index(index: f64) -> usize {
+    if index.is_sign_positive() && index.fract() == 0.0 {
+        index as usize
+    } else {
+        usize::MAX
+    }
+}
+
+fn relative_element_index(value: &Value, len: usize) -> JsResult<f64> {
+    let index = to_number(value)?.trunc();
+    Ok(if index.is_nan() { 0.0 } else if index < 0.0 { len as f64 + index } else { index })
+}
+
 fn install_typed_array_methods(proto: &mut ObjectStorage) {
     fn install(
         proto: &mut ObjectStorage,
@@ -1088,6 +1106,165 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
     ) {
         proto.insert_hidden(js_text(name), Value::compiled_function(false, body).with_builtin_signature(name, len));
     }
+
+    install(proto, "at", 1, |receiver, _, args| {
+        let array = require_typed_array(&receiver)?;
+        let len = array.validate()?;
+        let index = relative_element_index(&argument(args, 0), len)?;
+        if index < 0.0 || index >= len as f64 {
+            return Ok(Value::Undefined);
+        }
+        Ok(array.read_element(index as usize).unwrap_or(Value::Undefined))
+    });
+    for (name, kind) in [
+        ("entries", super::ArrayIterationKind::Entry),
+        ("keys", super::ArrayIterationKind::Key),
+        ("values", super::ArrayIterationKind::Value),
+    ] {
+        install(proto, name, 0, move |receiver, _, _| {
+            require_typed_array(&receiver)?.validate()?;
+            Ok(super::make_array_iterator_with_kind(receiver, kind))
+        });
+    }
+    let values = proto.get(&js_text("values")).unwrap().clone();
+    proto.symbols.get_or_insert_with(Default::default).define_data(
+        super::SYM_ITERATOR,
+        values,
+        PropertyAttributes { writable: true, enumerable: false, configurable: true },
+    );
+    proto.insert_hidden(JsText::Static(super::TOSTRING_KEY), super::ARRAY_TO_STRING.with(Value::clone));
+
+    for name in ["every", "some", "forEach"] {
+        install(proto, name, 1, move |receiver, _, args| {
+            let array = require_typed_array(&receiver)?;
+            let len = array.validate()?;
+            let callback = argument(args, 0);
+            if !callback.is_callable() {
+                return Err(type_error("TypedArray callback must be callable"));
+            }
+            let this_arg = argument(args, 1);
+            for i in 0..len {
+                let value = array.read_element(i).unwrap_or(Value::Undefined);
+                let arguments = [value, Value::Number(i as f64), receiver.clone()];
+                let result = callback.clone().call_with_receiver(this_arg.clone(), &arguments)?;
+                match name {
+                    "every" if !result.truthy() => return Ok(Value::Bool(false)),
+                    "some" if result.truthy() => return Ok(Value::Bool(true)),
+                    _ => {}
+                }
+            }
+            Ok(if name == "forEach" { Value::Undefined } else { Value::Bool(name == "every") })
+        });
+    }
+    for (name, reverse) in [("reduce", false), ("reduceRight", true)] {
+        install(proto, name, 1, move |receiver, _, args| {
+            let array = require_typed_array(&receiver)?;
+            let len = array.validate()?;
+            let callback = argument(args, 0);
+            if !callback.is_callable() {
+                return Err(type_error("TypedArray reducer must be callable"));
+            }
+            let mut indices = (0..len).map(|i| if reverse { len - 1 - i } else { i });
+            let mut accumulator = match args.get(1) {
+                Some(value) => value.clone(),
+                None => {
+                    let index = indices.next().ok_or_else(|| type_error("Reduce of empty TypedArray with no initial value"))?;
+                    array.read_element(index).unwrap_or(Value::Undefined)
+                }
+            };
+            for i in indices {
+                let value = array.read_element(i).unwrap_or(Value::Undefined);
+                let arguments = [accumulator, value, Value::Number(i as f64), receiver.clone()];
+                accumulator = callback.clone().call_with_receiver(Value::Undefined, &arguments)?;
+            }
+            Ok(accumulator)
+        });
+    }
+
+    for name in ["includes", "indexOf", "lastIndexOf"] {
+        install(proto, name, 1, move |receiver, _, args| {
+            let array = require_typed_array(&receiver)?;
+            let len = array.validate()?;
+            let includes = name == "includes";
+            let reverse = name == "lastIndexOf";
+            let missing = if includes { Value::Bool(false) } else { Value::Number(-1.0) };
+            if len == 0 {
+                return Ok(missing);
+            }
+            let start = if reverse && args.len() < 2 {
+                (len - 1) as f64
+            } else {
+                relative_element_index(&argument(args, 1), len)?
+            };
+            let start = if reverse {
+                if start < 0.0 {
+                    return Ok(missing);
+                }
+                len - 1 - start.min((len - 1) as f64) as usize
+            } else {
+                start.max(0.0) as usize
+            };
+            let search = argument(args, 0);
+            for step in start..len {
+                let i = if reverse { len - 1 - step } else { step };
+                let element = array.read_element(i);
+                let found = if includes {
+                    let element = element.unwrap_or(Value::Undefined);
+                    element.equals(&search) || super::same_value(&element, &search)
+                } else {
+                    element.is_some_and(|element| element.equals(&search))
+                };
+                if found {
+                    return Ok(if includes { Value::Bool(true) } else { Value::Number(i as f64) });
+                }
+            }
+            Ok(missing)
+        });
+    }
+
+    install(proto, "join", 1, |receiver, _, args| {
+        let len = require_typed_array(&receiver)?.validate()?;
+        let separator = match argument(args, 0) {
+            Value::Undefined => Value::static_text(&[44]),
+            value => super::to_string(value)?,
+        };
+        let Value::Text(separator) = separator else { unreachable!() };
+        super::join_elements(&receiver, len as u64, &separator)
+    });
+    install(proto, "toLocaleString", 0, |receiver, _, _| {
+        let array = require_typed_array(&receiver)?;
+        let len = array.validate()?;
+        let mut output = Vec::new();
+        let key = Value::Text(js_text("toLocaleString"));
+        for i in 0..len {
+            if i != 0 {
+                output.push(u16::from(b','));
+            }
+            if let Some(value) = array.read_element(i) {
+                let method = get(&value, &key)?;
+                let result = method.call_with_receiver(value, &[])?;
+                let Value::Text(text) = super::to_string(result)? else { unreachable!() };
+                output.extend_from_slice(&text);
+            }
+        }
+        Ok(Value::text_vec(output))
+    });
+    install(proto, "reverse", 0, |receiver, _, _| {
+        let array = require_typed_array(&receiver)?;
+        let len = array.validate()?;
+        check_mutable(&array.buffer)?;
+        let size = array.kind.element_size();
+        let mut bytes = array.buffer.bytes.borrow_mut();
+        for i in 0..len / 2 {
+            let left = array.byte_offset + i * size;
+            let right = array.byte_offset + (len - 1 - i) * size;
+            for byte in 0..size {
+                bytes.swap(left + byte, right + byte);
+            }
+        }
+        drop(bytes);
+        Ok(receiver)
+    });
 
     install(proto, "subarray", 2, |receiver, _, args| {
         let source = require_typed_array(&receiver)?;
@@ -1240,8 +1417,7 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
     install(proto, "with", 2, |receiver, _, args| {
         let source = require_typed_array(&receiver)?;
         let len = source.validate()?;
-        let index = to_number(&argument(args, 0))?.trunc();
-        let index = if index.is_nan() { 0.0 } else if index < 0.0 { len as f64 + index } else { index };
+        let index = relative_element_index(&argument(args, 0), len)?;
         let value = numeric_element(source.kind, argument(args, 1))?;
         if index < 0.0 || index >= source.len() as f64 {
             return Err(range_error("TypedArray.with index is out of bounds"));
@@ -1287,6 +1463,19 @@ fn make_typed_array_base() -> (ObjectHandle, Value) {
         };
         Ok(Value::ArrayBuffer(ta.buffer.clone()))
     });
+    proto.symbols.get_or_insert_with(Default::default).define_accessor(
+        SYM_TO_STRING_TAG,
+        Accessor {
+            getter: Value::compiled_function(false, |receiver, _, _| {
+                Ok(match receiver {
+                    Value::TypedArray(array) => Value::Text(js_text(array.kind.name())),
+                    _ => Value::Undefined,
+                })
+            }).with_builtin_signature("get [Symbol.toStringTag]", 0),
+            setter: Value::Undefined,
+        },
+        PropertyAttributes { writable: false, enumerable: false, configurable: true },
+    );
     install_typed_array_methods(&mut proto);
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, _, _| {
@@ -1522,6 +1711,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
         no_prototype: false,
         allocates_receiver: false,
         generator_kind: None,
+        bound_target: None,
     })).with_builtin_signature(kind.name(), 3);
 
     if let Value::Function(function) = &mut ctor {

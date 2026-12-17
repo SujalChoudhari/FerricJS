@@ -186,6 +186,7 @@ pub struct Callable {
     no_prototype: bool,
     allocates_receiver: bool,
     generator_kind: Option<bool>,
+    bound_target: Option<Value>,
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
@@ -574,16 +575,7 @@ thread_local! {
             );
         }
         install_extra_array_methods(&object);
-        object.borrow_mut().insert_hidden(JsText::Static(TOSTRING_KEY),
-            Value::compiled_function(false, |receiver, _, _| {
-                let receiver = object_receiver(receiver)?;
-                let join = get(&receiver, &Value::static_text(JOIN_KEY))?;
-                if join.is_callable() {
-                    join.call_with_receiver(receiver, &[])
-                } else {
-                    object_to_string(&receiver)
-                }
-            }).with_builtin_signature("toString", 0));
+        object.borrow_mut().insert_hidden(JsText::Static(TOSTRING_KEY), ARRAY_TO_STRING.with(Value::clone));
         object.borrow_mut().symbols.get_or_insert_with(Default::default).define_data(
             SYM_ITERATOR,
             Value::compiled_function(false, |receiver, _, _| {
@@ -594,6 +586,15 @@ thread_local! {
         );
         object
     };
+    static ARRAY_TO_STRING: Value = Value::compiled_function(false, |receiver, _, _| {
+        let receiver = object_receiver(receiver)?;
+        let join = get(&receiver, &Value::static_text(JOIN_KEY))?;
+        if join.is_callable() {
+            join.call_with_receiver(receiver, &[])
+        } else {
+            object_to_string(&receiver)
+        }
+    }).with_builtin_signature("toString", 0);
     static ARRAYS_JOINING: RefCell<Vec<ArrayHandle>> = const { RefCell::new(Vec::new()) };
     static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
     static NUMBER_FUNCTION: Value = {
@@ -1237,6 +1238,7 @@ impl Value {
             no_prototype: false,
             allocates_receiver: false,
             generator_kind: None,
+            bound_target: None,
         }))
     }
 
@@ -2033,6 +2035,26 @@ fn index(key: &[u16]) -> Option<usize> {
     (index < u32::MAX).then_some(index as usize)
 }
 
+// Recognize the Number-to-String round trip, including the special "-0" case.
+fn canonical_numeric_index(key: &[u16]) -> Option<f64> {
+    if let Some(index) = index(key) {
+        return Some(index as f64);
+    }
+    let text = String::from_utf16(key).ok()?;
+    if text == "-0" {
+        return Some(-0.0);
+    }
+    let number = parse_number(&text);
+    (ryu_js::Buffer::new().format(number) == text).then_some(number)
+}
+
+fn typed_array_index<'a>(target: &'a Value, key: PropKey<'_>) -> Option<(&'a TypedArrayHandle, f64)> {
+    match (target, key) {
+        (Value::TypedArray(array), PropKey::Text(key)) => Some((array, canonical_numeric_index(key)?)),
+        _ => None,
+    }
+}
+
 fn length_key(key: &[u16]) -> bool {
     key.iter().copied().eq("length".encode_utf16())
 }
@@ -2530,11 +2552,14 @@ pub fn get_property_key_with_receiver(target: &Value, key: &OwnedPropKey, receiv
     if matches!(target, Value::Null | Value::Undefined) {
         return Err(JsError::Thrown(Value::error("TypeError", "cannot read a property of null or undefined")));
     }
+    if let Some((array, index)) = typed_array_index(target, key.as_ref()) {
+        return Ok(array.valid_index(index).and_then(|index| array.read_element(index)).unwrap_or(Value::Undefined));
+    }
     let mut property = own_property_key(target, key.as_ref())?;
     if property.is_none() {
         let mut parent = lookup_prototype(target)?;
         while !matches!(parent, Value::Null) {
-            if matches!(parent, Value::Proxy(_)) {
+            if matches!(parent, Value::Proxy(_) | Value::TypedArray(_)) {
                 return get_property_key_with_receiver(&parent, key, receiver);
             }
             property = own_property_key(&parent, key.as_ref())?;
@@ -2592,6 +2617,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         no_prototype: false,
         allocates_receiver: false,
         generator_kind: None,
+        bound_target: None,
     })).with_builtin_signature("", 0);
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
@@ -2604,6 +2630,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         no_prototype: false,
         allocates_receiver: false,
         generator_kind: None,
+        bound_target: None,
     })).with_builtin_signature("Function", 1);
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
@@ -2649,7 +2676,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 _ => String::new(),
             };
             let parent = get_prototype_of(receiver.clone()).ok();
-            let target_val = receiver;
+            let target_val = receiver.clone();
             let bound = Value::Function(Rc::new(Callable {
                 body: Box::new(move |_, new_target, call_args| {
                     let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
@@ -2668,6 +2695,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 no_prototype: true,
                 allocates_receiver: false,
                 generator_kind: None,
+                bound_target: Some(receiver),
             }));
             Ok(bound
                 .with_function_length(bound_len)
@@ -2682,22 +2710,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         }).with_builtin_signature("toString", 0);
         properties.insert_hidden(JsText::Owned(Rc::new("toString".encode_utf16().collect())), to_string_fn);
         let has_instance = Value::compiled_function(false, |receiver, _, args| {
-            let v = argument(args, 0);
-            if !receiver.is_callable() || !v.is_object() {
-                return Ok(Value::Bool(false));
-            }
-            let proto = get(&receiver, &Value::static_text(PROTOTYPE_KEY))?;
-            if !proto.is_object() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Function has non-object prototype in instanceof check")));
-            }
-            let mut cur = get_prototype_of(v)?;
-            while cur.is_object() {
-                if same_value(&cur, &proto) {
-                    return Ok(Value::Bool(true));
-                }
-                cur = get_prototype_of(cur)?;
-            }
-            Ok(Value::Bool(false))
+            ordinary_has_instance(&receiver, argument(args, 0))
         }).with_builtin_signature("[Symbol.hasInstance]", 1);
         properties.symbols.get_or_insert_with(Default::default).define_data(
             SYM_HAS_INSTANCE,
@@ -2755,6 +2768,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             no_prototype: false,
             allocates_receiver: false,
             generator_kind: None,
+            bound_target: None,
         }));
         {
             let mut storage = prototype.borrow_mut();
@@ -3599,7 +3613,7 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
                 return Ok(false);
             }
         }
-        Value::Array(_) => {}
+        Value::Array(_) | Value::TypedArray(_) => {}
         _ => return Ok(false),
     }
     if !is_extensible(target)? {
@@ -3615,25 +3629,45 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
     match target {
         Value::Object(object) | Value::Error(object) => object.borrow_mut().prototype = prototype,
         Value::Array(array) => *array.0.prototype.borrow_mut() = Some(prototype.unwrap_or(Value::Null)),
+        Value::TypedArray(array) => array.properties.borrow_mut().prototype = prototype,
         _ => unreachable!(),
     }
     Ok(true)
 }
 
 pub fn instance_of(value: Value, constructor: Value) -> JsResult<Value> {
-    if !matches!(constructor, Value::Function(_)) {
+    if !constructor.is_object() {
+        return Err(JsError::Thrown(Value::error("TypeError", "instanceof requires an object")));
+    }
+    let method = get(&constructor, &Value::Symbol(SYM_HAS_INSTANCE))?;
+    if !matches!(method, Value::Undefined | Value::Null) {
+        return method.call_with_receiver(constructor, &[value]).map(|result| Value::Bool(result.truthy()));
+    }
+    if !constructor.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "instanceof requires a callable object")));
+    }
+    ordinary_has_instance(&constructor, value)
+}
+
+fn ordinary_has_instance(constructor: &Value, value: Value) -> JsResult<Value> {
+    if !constructor.is_callable() {
+        return Ok(Value::Bool(false));
+    }
+    if let Value::Function(function) = constructor
+        && let Some(target) = &function.bound_target
+    {
+        return instance_of(value, target.clone());
     }
     if !value.is_object() {
         return Ok(Value::Bool(false));
     }
-    let prototype = get(&constructor, &Value::static_text(PROTOTYPE_KEY))?;
+    let prototype = get(constructor, &Value::static_text(PROTOTYPE_KEY))?;
     if !prototype.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "constructor prototype is not an object")));
     }
     let mut current = get_prototype_of(value)?;
     while !matches!(current, Value::Null) {
-        if current.equals(&prototype) {
+        if same_value(&current, &prototype) {
             return Ok(Value::Bool(true));
         }
         current = get_prototype_of(current)?;
@@ -3696,8 +3730,8 @@ fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> {
                 None => Ok(false),
             },
             Value::TypedArray(ta) => {
-                if let Some(idx) = index(key) {
-                    return Ok(idx < ta.len());
+                if let Some(index) = canonical_numeric_index(key) {
+                    return Ok(ta.valid_index(index).is_some());
                 }
                 Ok(ta.properties.borrow().get(key).is_some())
             }
@@ -3901,8 +3935,8 @@ fn own_property_key(target: &Value, key: PropKey<'_>) -> JsResult<Option<OwnProp
                 .map(|(_, binding)| binding.get().map(|value| OwnProperty::new(value, true, true, false)))
                 .transpose(),
             Value::TypedArray(ta) => {
-                if let Some(idx) = index(key) {
-                    return Ok(ta.read_element(idx).map(|value| {
+                if let Some(index) = canonical_numeric_index(key) {
+                    return Ok(ta.valid_index(index).and_then(|index| ta.read_element(index)).map(|value| {
                         let mutable = !ta.buffer.immutable;
                         OwnProperty::new(value, mutable, true, mutable)
                     }));
@@ -4186,15 +4220,14 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
     if let (Value::Array(array), OwnedPropKey::Text(text)) = (target, &key) && length_key(text) {
         return array.define_length(update);
     }
-    if let (Value::TypedArray(array), OwnedPropKey::Text(text)) = (target, &key)
-        && let Some(index) = index(text)
-    {
+    if let Some((array, index)) = typed_array_index(target, key.as_ref()) {
+        let Some(index) = array.valid_index(index) else { return Ok(false); };
         if array.buffer.immutable {
             return Ok(own_property_key(target, key.as_ref())?.is_some_and(|current| {
                 descriptor_compatible(&current, &update.complete(Some(&current)))
             }));
         }
-        if array.read_element(index).is_none() || update.configurable == Some(false)
+        if update.configurable == Some(false)
             || update.enumerable == Some(false) || update.writable == Some(false)
             || update.getter.is_some() || update.setter.is_some()
         {
@@ -4349,6 +4382,9 @@ pub fn has_property(key: Value, mut target: Value) -> JsResult<Value> {
             target = inner;
             continue;
         }
+        if let Some((array, index)) = typed_array_index(&target, key.as_ref()) {
+            return Ok(Value::Bool(array.valid_index(index).is_some()));
+        }
         let owns = match (&target, key.as_ref()) {
             (Value::Namespace(exports), PropKey::Text(text)) => exports.iter().any(|(name, _)| name.as_ref() == text),
             (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => true,
@@ -4429,6 +4465,9 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
             array.0.named.borrow_mut().as_mut().and_then(|n| n.symbols.as_mut()).is_none_or(|s| s.delete(id))
         }
         (Value::Namespace(_), PropKey::Symbol(id)) if id == SYM_TO_STRING_TAG => false,
+        (Value::TypedArray(array), PropKey::Symbol(id)) => {
+            array.properties.borrow_mut().symbols.as_mut().is_none_or(|symbols| symbols.delete(id))
+        }
         (_, PropKey::Symbol(_)) => true,
         (Value::Object(object) | Value::Error(object), PropKey::Text(key)) => object.borrow_mut().delete(key),
         (Value::Function(function), PropKey::Text(key)) => {
@@ -4443,6 +4482,10 @@ pub fn delete_property(target: Value, key: Value, strict: bool) -> JsResult<Valu
                 array.0.named.borrow_mut().as_mut().is_none_or(|named| named.delete(key))
             }
         }
+        (Value::TypedArray(array), PropKey::Text(key)) => match canonical_numeric_index(key) {
+            Some(index) => array.valid_index(index).is_none(),
+            None => array.properties.borrow_mut().delete(key),
+        },
         (Value::Text(text), PropKey::Text(key)) => !length_key(key) && !index(key).is_some_and(|index| index < text.len()),
         (Value::Namespace(exports), PropKey::Text(key)) => !exports.iter().any(|(name, _)| name.as_ref() == key),
         _ => true,
@@ -4529,6 +4572,19 @@ fn set_property_with_receiver(target: &Value, key: &Value, value: Value, receive
     set_property_key_with_receiver(target, key, value, receiver, strict)
 }
 
+fn set_typed_array_index(target: &Value, key: PropKey<'_>, value: &Value, receiver: &Value) -> JsResult<Option<bool>> {
+    let Some((array, index)) = typed_array_index(target, key) else { return Ok(None); };
+    if array.buffer.immutable {
+        return Ok(Some(false));
+    }
+    if same_value(target, receiver) {
+        // Even an invalid index coerces the value. Recheck bounds after coercion in write_element.
+        array.write_element(typed_array::element_index(index), value)?;
+        return Ok(Some(true));
+    }
+    Ok(array.valid_index(index).is_none().then_some(true))
+}
+
 fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value) -> JsResult<Value> {
     if let Value::Proxy(proxy) = target {
         let key_val = key.into_value();
@@ -4541,7 +4597,17 @@ fn reflect_set(target: &Value, key: OwnedPropKey, value: Value, receiver: &Value
     if matches!(target, Value::Namespace(_)) {
         return Ok(Value::Bool(false));
     }
-    if let Some(property) = lookup_property_key(target, key.as_ref())? {
+    if let Some(written) = set_typed_array_index(target, key.as_ref(), &value, receiver)? {
+        return Ok(Value::Bool(written));
+    }
+    let property = own_property_key(target, key.as_ref())?;
+    if property.is_none() {
+        let parent = lookup_prototype(target)?;
+        if !matches!(parent, Value::Null) {
+            return reflect_set(&parent, key, value, receiver);
+        }
+    }
+    if let Some(property) = property {
         if let Some(accessor) = property.accessor {
             if matches!(accessor.setter, Value::Undefined) {
                 return Ok(Value::Bool(false));
@@ -4595,11 +4661,14 @@ pub fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: 
     if matches!(target, Value::Namespace(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "module namespace properties are read-only")));
     }
+    if let Some(written) = set_typed_array_index(target, key.as_ref(), &value, receiver)? {
+        return if written { Ok(value) } else { reject_property_write(value, strict) };
+    }
     let mut property = own_property_key(target, key.as_ref())?;
     if property.is_none() {
         let mut parent = lookup_prototype(target)?;
         while !matches!(parent, Value::Null) {
-            if matches!(parent, Value::Proxy(_)) {
+            if matches!(parent, Value::Proxy(_) | Value::TypedArray(_)) {
                 return set_property_key_with_receiver(&parent, key, value, receiver, strict);
             }
             property = own_property_key(&parent, key.as_ref())?;
@@ -4687,11 +4756,7 @@ pub fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: 
             function.properties.borrow_mut().insert(key, value.clone());
         }
         (Value::TypedArray(ta), OwnedPropKey::Text(key)) => {
-            if let Some(idx) = index(&key) {
-                ta.write_element(idx, &value)?;
-            } else {
-                ta.properties.borrow_mut().insert(key, value.clone());
-            }
+            ta.properties.borrow_mut().insert(key, value.clone());
         }
         (Value::Promise(promise), OwnedPropKey::Text(key)) => {
             promise.0.properties.borrow_mut().insert(key, value.clone());
@@ -6582,17 +6647,37 @@ fn iter_result(value: Value, done: bool) -> Value {
     obj
 }
 
+#[derive(Clone, Copy)]
+enum ArrayIterationKind {
+    Value,
+    Key,
+    Entry,
+}
+
 fn make_array_iterator(target: Value) -> Value {
-    let index = Rc::new(std::cell::Cell::new(0u64));
+    make_array_iterator_with_kind(target, ArrayIterationKind::Value)
+}
+
+fn make_array_iterator_with_kind(target: Value, kind: ArrayIterationKind) -> Value {
+    let index = Cell::new(Some(0));
     let iter = Value::object();
     let next_fn = Value::compiled_function(false, move |_, _, _| {
-        let idx = index.get();
-        let len = to_length(&get(&target, &Value::static_text(LENGTH_KEY))?)? as u64;
+        let Some(idx) = index.get() else { return Ok(iter_result(Value::Undefined, true)); };
+        let len = match &target {
+            Value::TypedArray(array) => array.validate()?,
+            _ => length_of_array_like(&target)?,
+        };
         if idx >= len {
+            index.set(None);
             return Ok(iter_result(Value::Undefined, true));
         }
-        index.set(idx + 1);
-        let value = get(&target, &Value::Number(idx as f64))?;
+        index.set(Some(idx + 1));
+        let key = Value::Number(idx as f64);
+        let value = match kind {
+            ArrayIterationKind::Key => key,
+            ArrayIterationKind::Value => get(&target, &key)?,
+            ArrayIterationKind::Entry => Value::array(vec![key.clone(), get(&target, &key)?]),
+        };
         Ok(iter_result(value, false))
     }).with_builtin_signature("next", 0);
     thread_local! {
@@ -7773,6 +7858,7 @@ pub fn class_constructor(
         no_prototype: false,
         allocates_receiver: derived,
         generator_kind: None,
+        bound_target: None,
     })).with_function_length(length).with_function_name(Value::static_text(&[]));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(
