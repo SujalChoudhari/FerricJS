@@ -1668,7 +1668,7 @@ pub fn global_this() -> Value {
                     ("BigInt64Array", typed_array::typed_array_function(typed_array::TypedArrayKind::BigInt64)),
                     ("BigUint64Array", typed_array::typed_array_function(typed_array::TypedArrayKind::BigUint64)),
                 ];
-                for (name, value) in builtins {
+                for (name, value) in builtins.into_iter().chain(ERROR_NAMES.into_iter().map(|name| (name, error_constructor(name)))) {
                     storage.insert_hidden(JsText::Owned(Rc::new(name.encode_utf16().collect())), value);
                 }
             }
@@ -1902,9 +1902,18 @@ pub fn rem(left: Value, right: Value) -> JsResult<Value> {
 }
 
 #[inline]
+pub fn number_pow(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || (base.abs() == 1.0 && !exponent.is_finite()) {
+        f64::NAN
+    } else {
+        base.powf(exponent)
+    }
+}
+
+#[inline]
 pub fn exp(left: Value, right: Value) -> JsResult<Value> {
     if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
-        return Ok(Value::Number(a.powf(*b)));
+        return Ok(Value::Number(number_pow(*a, *b)));
     }
     let left = to_numeric(left)?;
     let right = to_numeric(right)?;
@@ -1918,7 +1927,7 @@ pub fn exp(left: Value, right: Value) -> JsResult<Value> {
     if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
         return Err(JsError::Thrown(Value::error("TypeError", "Cannot mix BigInt and other types")));
     }
-    Ok(Value::Number(left.number()?.powf(right.number()?)))
+    Ok(Value::Number(number_pow(left.number()?, right.number()?)))
 }
 
 #[inline(always)]
@@ -2043,7 +2052,7 @@ fn typed_array_index<'a>(target: &'a Value, key: PropKey<'_>) -> Option<(&'a Typ
 }
 
 fn length_key(key: &[u16]) -> bool {
-    key.iter().copied().eq("length".encode_utf16())
+    key == LENGTH_KEY
 }
 
 #[derive(Clone)]
@@ -2500,6 +2509,25 @@ impl ArrayHandle {
 
 #[inline]
 pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
+    if let Value::Number(number) = key {
+        if let Value::TypedArray(array) = target {
+            // A numeric key is always canonical, and Number::toString maps -0 to "0".
+            let index = if *number == 0.0 { 0.0 } else { *number };
+            return Ok(array.read_element(typed_array::element_index(index)).unwrap_or(Value::Undefined));
+        }
+        if let Value::Array(array) = target
+            && !array.has_indexed_metadata()
+            && let Some(index) = numeric_index(*number)
+            && let Some(value) = array.own_element(index)
+        {
+            return Ok(value);
+        }
+    }
+    if let (Value::Array(array), Value::Text(key)) = (target, key)
+        && length_key(key)
+    {
+        return Ok(Value::Number(array.len_int() as f64));
+    }
     if let (Value::Object(object) | Value::Error(object), Value::Text(key)) = (target, key) {
         let storage = object.borrow();
         if storage.accessor(key).is_none() && !storage.global_bindings.contains_key(key.as_ref())
@@ -2726,17 +2754,20 @@ pub fn error_constructor(name: &'static str) -> Value {
     }
 }
 
+const ERROR_NAMES: [&str; 7] = ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"];
+
 fn make_error_intrinsics() -> HashMap<&'static str, Value> {
     let mut intrinsics = HashMap::new();
     let mut base_prototype = None;
-    for name in ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"] {
+    for name in ERROR_NAMES {
         let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_INTRINSICS.with(|(prototype, _)| prototype.clone()));
         let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(Value::Object(parent)), ..ObjectStorage::default() }));
+        let default_prototype = Value::Object(prototype.clone());
         let body = move |_: Value, new_target: Value, args: &[Value]| {
             let prototype = if matches!(new_target, Value::Undefined) {
-                error_prototype(name)
+                default_prototype.clone()
             } else {
-                new_target_prototype(&new_target, || error_prototype(name))?
+                new_target_prototype(&new_target, || default_prototype.clone())?
             };
             let message = match args.first() {
                 None | Some(Value::Undefined) => None,
@@ -4188,6 +4219,15 @@ fn define_property(target: Value, key: Value, descriptor: Value) -> JsResult<Val
 }
 
 fn define_data_property_or_throw(target: &Value, index: usize, value: Value) -> JsResult<()> {
+    if let Value::Array(array) = target
+        && index < u32::MAX as usize
+        && !array.has_indexed_metadata()
+        && !array.0.non_extensible.get()
+        && array.can_write_index(index)
+    {
+        array.set(index, value)?;
+        return Ok(());
+    }
     apply_property_update(target, property_key(Value::Number(index as f64))?, PropertyUpdate {
         value: Some(value),
         writable: Some(true),
@@ -4573,6 +4613,14 @@ pub fn define_literal_accessor(target: &Value, key: OwnedPropKey, method: Value,
 }
 
 pub fn set_property(target: &Value, key: &Value, value: Value, strict: bool) -> JsResult<Value> {
+    if let (Value::TypedArray(array), Value::Number(number)) = (target, key) {
+        if array.buffer.immutable {
+            return reject_property_write(value, strict);
+        }
+        let index = if *number == 0.0 { 0.0 } else { *number };
+        array.write_element(typed_array::element_index(index), &value)?;
+        return Ok(value);
+    }
     set_property_with_receiver(target, key, value, target, strict)
 }
 
@@ -5164,8 +5212,19 @@ fn array_property_method(target: Value, method: &str, args: &[Value]) -> JsResul
                 Some(value) => relative_index(value)?,
             };
             let value = argument(args, 0);
-            for index in start..end {
-                write(index, value.clone())?;
+            if let Value::Array(array) = &target
+                && !array.has_indexed_metadata()
+                && !array.0.non_extensible.get()
+                && !array.0.length_read_only.get()
+                && !array_has_indexed_prototype(&target)?
+            {
+                for index in start..end {
+                    array.set(index as usize, value.clone())?;
+                }
+            } else {
+                for index in start..end {
+                    write(index, value.clone())?;
+                }
             }
             Ok(target)
         }
@@ -6646,8 +6705,8 @@ fn iter_result(value: Value, done: bool) -> Value {
     let obj = Value::object();
     if let Value::Object(storage) = &obj {
         let mut storage = storage.borrow_mut();
-        storage.insert(JsText::Owned(Rc::new("value".encode_utf16().collect())), value);
-        storage.insert(JsText::Owned(Rc::new("done".encode_utf16().collect())), Value::Bool(done));
+        storage.insert(JsText::Static(&[118, 97, 108, 117, 101]), value);
+        storage.insert(JsText::Static(&[100, 111, 110, 101]), Value::Bool(done));
     }
     obj
 }
@@ -6779,7 +6838,7 @@ impl IteratorRecord {
         if !result.is_object() {
             return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
         }
-        let done_key = Value::text(&[100, 111, 110, 101]); // "done"
+        let done_key = Value::static_text(&[100, 111, 110, 101]); // "done"
         if get(&result, &done_key)?.truthy() {
             self.done = true;
             return Ok(None);
@@ -6787,7 +6846,7 @@ impl IteratorRecord {
         if !read_value {
             return Ok(Some(Value::Undefined));
         }
-        let value_key = Value::text(&[118, 97, 108, 117, 101]); // "value"
+        let value_key = Value::static_text(&[118, 97, 108, 117, 101]); // "value"
         Ok(Some(get(&result, &value_key)?))
     }
 
@@ -7622,7 +7681,7 @@ fn make_math_object() -> Value {
         storage.insert_hidden(
             JsText::Owned(Rc::new("pow".encode_utf16().collect())),
             Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Number(to_number(&argument(args, 0))?.powf(to_number(&argument(args, 1))?)))
+                Ok(Value::Number(number_pow(to_number(&argument(args, 0))?, to_number(&argument(args, 1))?)))
             }).with_builtin_signature("pow", 2),
         );
         storage.insert_hidden(
@@ -8074,9 +8133,12 @@ pub fn test262_object() -> Value {
                 }
                 gs.insert_hidden(js_k("ArrayBuffer"), typed_array::array_buffer_function());
                 gs.insert_hidden(js_k("SharedArrayBuffer"), typed_array::shared_array_buffer_function());
-                for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"] {
-                    gs.insert_hidden(js_k(err_name), error_constructor(err_name));
+                let errors = make_error_intrinsics();
+                for name in ERROR_NAMES {
+                    gs.insert_hidden(js_k(name), errors[name].clone());
                 }
+                gs.insert_hidden(js_k("AggregateError"), date::aggregate_error_constructor());
+                gs.insert_hidden(js_k("SuppressedError"), date::suppressed_error_constructor());
             }
             let realm = Value::object();
             if let Value::Object(rs) = &realm {
@@ -8931,7 +8993,8 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     p.insert_hidden(js("codePointAt"), Value::compiled_function(false, move |r, _, args| {
         let s = str_this(r)?;
         let pos = to_number(&argument(args, 0))?.trunc();
-        if pos.is_nan() || pos < 0.0 || pos >= s.len() as f64 {
+        let pos = if pos.is_nan() { 0.0 } else { pos };
+        if pos < 0.0 || pos >= s.len() as f64 {
             return Ok(Value::Undefined);
         }
         let i = pos as usize;

@@ -3365,7 +3365,7 @@ impl<'a> Compiler<'a> {
                 if operation == ArithmeticOp::Exp {
                     let left = self.number_expression(binary.lhs(), locals)?;
                     let right = self.number_expression(binary.rhs(), locals)?;
-                    return Ok(format!("({left}).powf({right})"));
+                    return Ok(format!("runtime::number_pow({left}, {right})"));
                 }
                 if operation == ArithmeticOp::Mod {
                     let left = self.number_expression(binary.lhs(), locals)?;
@@ -6823,7 +6823,7 @@ fn int_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
 
 fn numeric_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
     Some(match op {
-        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("({lhs}).powf({rhs})"),
+        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("runtime::number_pow({lhs}, {rhs})"),
         BinaryOp::Arithmetic(a) => format!("({lhs} {} {rhs})", arithmetic(a)?),
         BinaryOp::Bitwise(b) => format!("runtime::{}({lhs}, {rhs})", bitwise_helper(b)),
         _ => return None,
@@ -6865,7 +6865,6 @@ fn math_call(method: &str, args: &[String]) -> Option<String> {
             format!("Value::Number({{ let x = ({a}).number()?; if x.is_nan() {{ f64::NAN }} else {{ (x + 0.5).floor() }} }})")
         }
         ("sqrt", [a]) => format!("Value::Number(({a}).number()?.sqrt())"),
-        ("pow", [a, b]) => format!("Value::Number(({a}).number()?.powf(({b}).number()?))"),
         ("imul", [a, b]) => format!(
             "Value::Number(f64::from(runtime::to_i32(({a}).number()?).wrapping_mul(runtime::to_i32(({b}).number()?))))"
         ),

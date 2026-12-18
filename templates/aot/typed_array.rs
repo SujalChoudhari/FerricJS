@@ -1259,10 +1259,7 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
 
     install(proto, "subarray", 2, |receiver, _, args| {
         let source = require_typed_array(&receiver)?;
-        if source.buffer.detached.get() {
-            return Err(type_error("ArrayBuffer is detached"));
-        }
-        let len = source.len();
+        let len = source.validate()?;
         let start = super::rel_index(&argument(args, 0), len)?;
         let offset = source.byte_offset + start * source.kind.element_size();
         let mut ctor_args = vec![Value::ArrayBuffer(source.buffer.clone()), Value::Number(offset as f64)];
@@ -1324,7 +1321,9 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
                 return Err(type_error("TypedArray callback must be callable"));
             }
             let target = if mapping {
-                Some(typed_array_species_create(&receiver, source.kind, &[Value::Number(len as f64)])?)
+                let target = typed_array_species_create(&receiver, source.kind, &[Value::Number(len as f64)])?;
+                check_mutable(&target.buffer)?;
+                Some(target)
             } else {
                 None
             };

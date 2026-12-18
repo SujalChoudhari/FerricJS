@@ -539,6 +539,8 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
                 (src, fl, get(&r, &Value::text_vec("lastIndex".encode_utf16().collect()))?)
             };
             let global = flags.contains('g');
+            let full_unicode = flags.contains(['u', 'v']);
+            let units = s_val.primitive_text()?;
             let matcher = make_regexp(&pat, &flags)?;
             let _ = set_property(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()), last_idx, true);
             let done = Rc::new(std::cell::Cell::new(false));
@@ -558,8 +560,10 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
                 } else {
                     let match_str = to_string(get(&res, &Value::Number(0.0))?)?.primitive_text()?;
                     if match_str.is_empty() {
-                        let li = to_number(&get(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()))?)?;
-                        let _ = set_property(&matcher, &Value::text_vec("lastIndex".encode_utf16().collect()), Value::Number(li + 1.0), true);
+                        let key = text_value("lastIndex");
+                        let index = to_length(&get(&matcher, &key)?)?;
+                        let next = advance_string_index(&units, index, full_unicode);
+                        set_property(&matcher, &key, Value::Number(next as f64), true)?;
                     }
                 }
                 Ok(iter_result(res, false))
