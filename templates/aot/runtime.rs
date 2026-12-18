@@ -181,7 +181,7 @@ pub struct Callable {
     body: Box<FunctionBody>,
     properties: RefCell<ObjectStorage>,
     constructable: bool,
-    parent: Option<Value>,
+    parent: RefCell<Option<Value>>,
     fixed_prototype: bool,
     no_prototype: bool,
     allocates_receiver: bool,
@@ -1004,6 +1004,13 @@ impl ObjectStorage {
                 v.trace_gc(out);
             }
         }
+        if let Some(accessors) = &self.private_accessors {
+            for (getter, setter) in accessors.values() {
+                for method in getter.iter().chain(setter) {
+                    method.trace_gc(out);
+                }
+            }
+        }
     }
 
     pub(crate) fn clear_for_gc(&mut self) {
@@ -1014,6 +1021,7 @@ impl ObjectStorage {
         self.accessors = None;
         self.symbols = None;
         self.private_fields = None;
+        self.private_accessors = None;
         self.global_bindings.clear();
         self.prototype = None;
         self.boxed_primitive = None;
@@ -1172,6 +1180,7 @@ pub enum Value {
 pub struct ProxyData {
     target: RefCell<Option<Value>>,
     handler: RefCell<Option<Value>>,
+    private_elements: RefCell<ObjectStorage>,
     pub callable: bool,
     pub constructable: bool,
 }
@@ -1233,7 +1242,7 @@ impl Value {
             body: Box::new(body),
             properties: RefCell::default(),
             constructable,
-            parent: None,
+            parent: RefCell::new(None),
             fixed_prototype: false,
             no_prototype: false,
             allocates_receiver: false,
@@ -1245,7 +1254,7 @@ impl Value {
     pub fn with_function_kind_prototype(self, asynchronous: bool, generator: bool) -> Self {
         let Self::Function(mut function) = self else { unreachable!() };
         let callable = Rc::get_mut(&mut function).unwrap();
-        callable.parent = Some(generator::function_kind_prototype(asynchronous, generator));
+        *callable.parent.get_mut() = Some(generator::function_kind_prototype(asynchronous, generator));
         if generator {
             callable.generator_kind = Some(asynchronous);
             let prototype = generator::generator_prototype(asynchronous);
@@ -1281,21 +1290,7 @@ impl Value {
     }
 
     pub fn with_function_name_for_key(self, key: &OwnedPropKey, prefix: Option<&str>) -> Self {
-        let mut units: Vec<u16> = Vec::new();
-        if let Some(p) = prefix {
-            units.extend(p.encode_utf16());
-        }
-        match key {
-            OwnedPropKey::Text(s) => units.extend_from_slice(s),
-            OwnedPropKey::Symbol(id) => {
-                if let Some(desc) = symbol_description(*id) {
-                    units.push(b'[' as u16);
-                    units.extend_from_slice(&desc);
-                    units.push(b']' as u16);
-                }
-            }
-        }
-        self.with_function_name(Value::text(&units))
+        self.with_function_name(function_name_for_key(key, prefix))
     }
 
     pub fn with_function_length(self, length: usize) -> Self {
@@ -1372,6 +1367,10 @@ impl Value {
         };
         if !function.constructable {
             return Err(JsError::Thrown(Self::error("TypeError", "value is not a constructor")));
+        }
+        if let Some(target) = &function.bound_target {
+            let new_target = if same_value(&self, new_target) { target } else { new_target };
+            return (function.body)(Self::Undefined, new_target.clone(), args);
         }
         // These constructors validate arguments before reading newTarget.prototype.
         if function.allocates_receiver || self.equals(&promise::promise_function()) {
@@ -2600,7 +2599,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         body: Box::new(|_, _, _| Ok(Value::Undefined)),
         properties: RefCell::default(),
         constructable: false,
-        parent: Some(object_prototype()),
+        parent: RefCell::new(Some(object_prototype())),
         fixed_prototype: false,
         no_prototype: false,
         allocates_receiver: false,
@@ -2613,7 +2612,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         body: Box::new(|_, _, _| Err("runtime-created JavaScript source is outside the native subset".into())),
         properties: RefCell::new(properties),
         constructable: true,
-        parent: Some(prototype.clone()),
+        parent: RefCell::new(Some(prototype.clone())),
         fixed_prototype: true,
         no_prototype: false,
         allocates_receiver: false,
@@ -2623,6 +2622,16 @@ fn make_function_intrinsics() -> (Value, Value) {
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
         properties.insert_hidden(JsText::Static(CONSTRUCTOR_KEY), constructor.clone());
+        let throw_restricted = Value::compiled_function(false, |_, _, _| {
+            Err(JsError::Thrown(Value::error("TypeError", "'caller' and 'arguments' may not be accessed on this function")))
+        });
+        for name in ["caller", "arguments"] {
+            properties.define_accessor(
+                JsText::Owned(Rc::new(name.encode_utf16().collect())),
+                Accessor { getter: throw_restricted.clone(), setter: throw_restricted.clone() },
+                PropertyAttributes { writable: false, enumerable: false, configurable: true },
+            );
+        }
         let call = Value::compiled_function(false, |receiver, _, args| {
             let (this, rest) = args.split_first().unwrap_or((&Value::Undefined, &[]));
             receiver.call_with_receiver(this.clone(), rest)
@@ -2663,7 +2672,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 Value::Text(t) => String::from_utf16_lossy(&t),
                 _ => String::new(),
             };
-            let parent = get_prototype_of(receiver.clone()).ok();
+            let parent = get_prototype_of(receiver.clone())?;
             let target_val = receiver.clone();
             let bound = Value::Function(Rc::new(Callable {
                 body: Box::new(move |_, new_target, call_args| {
@@ -2673,12 +2682,12 @@ fn make_function_intrinsics() -> (Value, Value) {
                     if matches!(new_target, Value::Undefined) {
                         target_val.clone().call_with_receiver(bound_this.clone(), &combined)
                     } else {
-                        target_val.clone().construct(&combined)
+                        target_val.clone().construct_with_target(&new_target, &combined)
                     }
                 }),
                 properties: RefCell::default(),
                 constructable,
-                parent,
+                parent: RefCell::new(Some(parent)),
                 fixed_prototype: false,
                 no_prototype: true,
                 allocates_receiver: false,
@@ -2756,7 +2765,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             body: Box::new(body),
             properties: RefCell::new(properties),
             constructable: true,
-            parent: intrinsics.get("Error").cloned(),
+            parent: RefCell::new(intrinsics.get("Error").cloned()),
             fixed_prototype: true,
             no_prototype: false,
             allocates_receiver: true,
@@ -3554,7 +3563,7 @@ pub fn get_prototype_of(value: Value) -> JsResult<Value> {
         return get_prototype_of(inner);
     }
     match value {
-        Value::Function(function) => Ok(function.parent.clone().unwrap_or_else(function_prototype)),
+        Value::Function(function) => Ok(function.parent.borrow().clone().unwrap_or_else(function_prototype)),
         Value::Array(array) => Ok(array.0.prototype.borrow().clone().unwrap_or_else(array_prototype)),
         Value::Object(object) | Value::Error(object) => Ok(object.borrow().prototype.clone().unwrap_or(Value::Null)),
         Value::Promise(p) => Ok(p.0.properties.borrow().prototype.clone().unwrap_or(Value::Null)),
@@ -3612,7 +3621,7 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
                 return Ok(false);
             }
         }
-        Value::Array(_) | Value::TypedArray(_) => {}
+        Value::Array(_) | Value::TypedArray(_) | Value::Function(_) => {}
         _ => return Ok(false),
     }
     if !is_extensible(target)? {
@@ -3627,6 +3636,7 @@ fn try_set_prototype_of(target: &Value, prototype: Option<Value>) -> JsResult<bo
     }
     match target {
         Value::Object(object) | Value::Error(object) => object.borrow_mut().prototype = prototype,
+        Value::Function(function) => *function.parent.borrow_mut() = Some(prototype.unwrap_or(Value::Null)),
         Value::Array(array) => *array.0.prototype.borrow_mut() = Some(prototype.unwrap_or(Value::Null)),
         Value::TypedArray(array) => array.properties.borrow_mut().prototype = prototype,
         _ => unreachable!(),
@@ -7382,9 +7392,16 @@ async fn close_array_from_async_iterator(iterator: IteratorRecord, is_async: boo
 }
 
 fn make_array_constructor() -> Value {
-    let mut constructor = Value::compiled_function(true, |_, _, args| {
-        array_new(args.to_vec())
-    }).with_builtin_signature("Array", 1);
+    let mut constructor = Value::compiled_function(true, |_, new_target, args| {
+        let prototype = if matches!(new_target, Value::Undefined) {
+            array_prototype()
+        } else {
+            new_target_prototype(&new_target, array_prototype)?
+        };
+        let array = array_new(args.to_vec())?.array_handle()?;
+        *array.0.prototype.borrow_mut() = Some(prototype);
+        Ok(Value::Array(array))
+    }).with_self_allocating_constructor().with_builtin_signature("Array", 1);
     if let Value::Function(function) = &mut constructor {
         Rc::get_mut(function).unwrap_or_else(|| unreachable!()).fixed_prototype = true;
         let proto = array_prototype();
@@ -7661,6 +7678,19 @@ fn make_math_object() -> Value {
     obj
 }
 
+pub fn new_private_name() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_NAME: AtomicU64 = AtomicU64::new(1);
+    NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+}
+
+fn private_element_storage(target: &Value) -> Option<&RefCell<ObjectStorage>> {
+    match target {
+        Value::Proxy(proxy) => Some(&proxy.private_elements),
+        _ => ordinary_storage(target),
+    }
+}
+
 pub fn define_private_field(target: &Value, id: u64, value: Value) -> JsResult<()> {
     define_private_value(target, id, value, true)
 }
@@ -7670,7 +7700,7 @@ pub fn define_private_method(target: &Value, id: u64, value: Value) -> JsResult<
 }
 
 fn define_private_value(target: &Value, id: u64, value: Value, writable: bool) -> JsResult<()> {
-    if let Some(storage) = ordinary_storage(target) {
+    if let Some(storage) = private_element_storage(target) {
         let mut storage = storage.borrow_mut();
         let fields = storage.private_fields.get_or_insert_with(Default::default);
         if fields.contains_key(&id) {
@@ -7712,7 +7742,7 @@ pub fn define_private_accessor(target: &Value, id: u64, method: Value, is_getter
         }
         Ok(())
     };
-    if let Some(storage) = ordinary_storage(target) {
+    if let Some(storage) = private_element_storage(target) {
         return apply(&mut storage.borrow_mut());
     }
     if let Value::Array(arr) = target {
@@ -7723,7 +7753,7 @@ pub fn define_private_accessor(target: &Value, id: u64, method: Value, is_getter
 }
 
 pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
-    if let Some(storage) = ordinary_storage(target) {
+    if let Some(storage) = private_element_storage(target) {
         let s = storage.borrow();
         if let Some((val, _)) = s.private_fields.as_ref().and_then(|f| f.get(&id)).cloned() {
             return Ok(val);
@@ -7753,7 +7783,7 @@ pub fn get_private_field(target: &Value, id: u64) -> JsResult<Value> {
 }
 
 pub fn set_private_field(target: &Value, id: u64, value: Value) -> JsResult<Value> {
-    if let Some(storage) = ordinary_storage(target) {
+    if let Some(storage) = private_element_storage(target) {
         let mut s = storage.borrow_mut();
         if let Some((slot, writable)) = s.private_fields.as_mut().and_then(|f| f.get_mut(&id)) {
             if !*writable {
@@ -7796,7 +7826,7 @@ pub fn has_private_field(target: &Value, id: u64) -> JsResult<bool> {
     if !target.is_object() {
         return Err(JsError::Thrown(Value::error("TypeError", "Cannot use 'in' operator to search for private field in non-object")));
     }
-    if let Some(storage) = ordinary_storage(target) {
+    if let Some(storage) = private_element_storage(target) {
         let s = storage.borrow();
         return Ok(s.private_fields.as_ref().is_some_and(|f| f.contains_key(&id))
             || s.private_accessors.as_ref().is_some_and(|a| a.contains_key(&id)));
@@ -7835,7 +7865,7 @@ pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
     if matches!(super_ctor, Value::Null) {
         return Ok(Value::Null);
     }
-    if !matches!(super_ctor, Value::Function(f) if f.constructable) {
+    if !super_ctor.is_constructor() {
         return Err(JsError::Thrown(Value::error("TypeError", "Class extends value is not a constructor or null")));
     }
     let proto_parent = get(super_ctor, &Value::static_text(PROTOTYPE_KEY))?;
@@ -7845,14 +7875,54 @@ pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
     Ok(proto_parent)
 }
 
-pub fn derived_constructor_result(value: Value, receiver: Option<Value>) -> JsResult<Value> {
-    if value.is_object() {
-        return Ok(value);
+pub struct DerivedThis {
+    constructor: Value,
+    new_target: Value,
+    receiver: RefCell<Option<Value>>,
+    init_fields: Rc<dyn Fn(&Value) -> JsResult<()>>,
+}
+
+impl DerivedThis {
+    pub fn new(
+        constructor: Value,
+        new_target: Value,
+        init_fields: Rc<dyn Fn(&Value) -> JsResult<()>>,
+    ) -> Rc<Self> {
+        Rc::new(Self { constructor, new_target, receiver: RefCell::new(None), init_fields })
     }
-    if !matches!(value, Value::Undefined) {
-        return Err(JsError::Thrown(Value::error("TypeError", "Derived constructor must return an object or undefined")));
+
+    pub fn super_constructor(&self) -> JsResult<Value> {
+        get_prototype_of(self.constructor.clone())
     }
-    receiver.ok_or_else(|| JsError::Thrown(Value::error("ReferenceError", "Must call super constructor in derived class")))
+
+    pub fn construct(&self, super_constructor: Value, args: &[Value]) -> JsResult<Value> {
+        let receiver = super_constructor.construct_with_target(&self.new_target, args)?;
+        {
+            let mut slot = self.receiver.borrow_mut();
+            if slot.is_some() {
+                return Err(JsError::Thrown(Value::error("ReferenceError", "super constructor may only be called once")));
+            }
+            *slot = Some(receiver.clone());
+        }
+        (self.init_fields)(&receiver)?;
+        Ok(receiver)
+    }
+
+    pub fn get(&self) -> JsResult<Value> {
+        self.receiver.borrow().clone().ok_or_else(|| {
+            JsError::Thrown(Value::error("ReferenceError", "Must call super constructor in derived class"))
+        })
+    }
+
+    pub fn finish(&self, value: Value) -> JsResult<Value> {
+        if value.is_object() {
+            return Ok(value);
+        }
+        if !matches!(value, Value::Undefined) {
+            return Err(JsError::Thrown(Value::error("TypeError", "Derived constructor must return an object or undefined")));
+        }
+        self.get()
+    }
 }
 
 pub fn class_constructor(
@@ -7860,18 +7930,23 @@ pub fn class_constructor(
     proto: Value,
     length: usize,
     derived: bool,
-    body: impl Fn(Value, Value, &[Value]) -> JsResult<Value> + 'static,
+    body: impl Fn(Value, Value, Value, &[Value]) -> JsResult<Value> + 'static,
 ) -> Value {
-    let ctor = Value::Function(Rc::new(Callable {
-        body: Box::new(body),
-        properties: RefCell::default(),
-        constructable: true,
-        parent,
-        fixed_prototype: true,
-        no_prototype: false,
-        allocates_receiver: derived,
-        generator_kind: None,
-        bound_target: None,
+    let ctor = Value::Function(Rc::new_cyclic(|constructor: &std::rc::Weak<Callable>| {
+        let constructor = constructor.clone();
+        Callable {
+            body: Box::new(move |receiver, new_target, args| {
+                body(Value::Function(constructor.upgrade().expect("active class constructor")), receiver, new_target, args)
+            }),
+            properties: RefCell::default(),
+            constructable: true,
+            parent: RefCell::new(parent),
+            fixed_prototype: true,
+            no_prototype: false,
+            allocates_receiver: derived,
+            generator_kind: None,
+            bound_target: None,
+        }
     })).with_function_length(length).with_function_name(Value::static_text(&[]));
     if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(
@@ -7896,7 +7971,34 @@ pub fn super_set(home_object: &Value, key: &Value, value: Value, receiver: &Valu
     set_property_with_receiver(&proto, key, value, receiver, strict)
 }
 
+pub fn function_name_for_key(key: &OwnedPropKey, prefix: Option<&str>) -> Value {
+    let mut units: Vec<u16> = Vec::new();
+    if let Some(p) = prefix {
+        units.extend(p.encode_utf16());
+    }
+    match key {
+        OwnedPropKey::Text(s) => units.extend_from_slice(s),
+        OwnedPropKey::Symbol(id) => {
+            if let Some(desc) = symbol_description(*id) {
+                units.push(b'[' as u16);
+                units.extend_from_slice(&desc);
+                units.push(b']' as u16);
+            }
+        }
+    }
+    Value::text(&units)
+}
+
+pub fn check_static_class_key(key: &OwnedPropKey) -> JsResult<()> {
+    if matches!(key, OwnedPropKey::Text(name) if name.as_ref() == PROTOTYPE_KEY) {
+        return Err(JsError::Thrown(Value::error("TypeError", "Static class elements cannot be named prototype")));
+    }
+    Ok(())
+}
+
 pub fn define_class_method(target: &Value, key: OwnedPropKey, method: Value, accessor: Option<bool>) -> JsResult<()> {
+    let prefix = accessor.map(|getter| if getter { "get " } else { "set " });
+    let method = method.with_function_name_for_key(&key, prefix);
     let update = match accessor {
         Some(true) => PropertyUpdate {
             value: None, writable: None, enumerable: Some(false), configurable: Some(true),
@@ -7999,6 +8101,7 @@ fn create_proxy(target: Value, handler: Value) -> JsResult<Rc<ProxyData>> {
     let proxy = Rc::new(ProxyData {
         target: RefCell::new(Some(target)),
         handler: RefCell::new(Some(handler)),
+        private_elements: RefCell::default(),
         callable,
         constructable,
     });
@@ -8012,8 +8115,9 @@ fn make_proxy_constructor() -> Value {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor Proxy requires 'new'")));
         }
         Ok(Value::Proxy(create_proxy(argument(args, 0), argument(args, 1))?))
-    }).with_builtin_signature("Proxy", 2);
+    }).with_self_allocating_constructor().with_builtin_signature("Proxy", 2);
     if let Value::Function(function) = &mut ctor {
+        Rc::get_mut(function).unwrap().no_prototype = true;
         let mut props = function.properties.borrow_mut();
         props.insert_hidden(
             JsText::Owned(Rc::new("revocable".encode_utf16().collect())),

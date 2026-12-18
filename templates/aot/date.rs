@@ -387,9 +387,12 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         };
         Ok(Value::Date(Rc::new(DateData {
             time: Cell::new(t),
-            properties: RefCell::new(ObjectStorage { prototype: Some(date_prototype()), ..ObjectStorage::default() }),
+            properties: RefCell::new(ObjectStorage {
+                prototype: Some(super::new_target_prototype(&new_target, date_prototype)?),
+                ..ObjectStorage::default()
+            }),
         })))
-    }).with_builtin_signature("Date", 7);
+    }).with_self_allocating_constructor().with_builtin_signature("Date", 7);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -405,13 +408,18 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
 }
 
 fn make_aggregate_error_constructor() -> Value {
-    let mut ctor = Value::compiled_function(true, |_, _, args| {
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        let prototype = if matches!(new_target, Value::Undefined) {
+            super::error_prototype("AggregateError")
+        } else {
+            super::new_target_prototype(&new_target, || super::error_prototype("AggregateError"))?
+        };
         let errors_arg = argument(args, 0);
         let msg = match args.get(1) {
             None | Some(Value::Undefined) => None,
             Some(v) => Some(to_string(v.clone())?),
         };
-        let err = super::create_error("AggregateError", msg, None);
+        let err = super::create_error_with_prototype("AggregateError", prototype, msg, None);
         let mut items = Vec::new();
         let mut iter = get_iterator(&errors_arg)?;
         while let Some(v) = iter.step()? {
@@ -419,7 +427,7 @@ fn make_aggregate_error_constructor() -> Value {
         }
         set_property(&err, &Value::text_vec("errors".encode_utf16().collect()), Value::array(items), false)?;
         Ok(err)
-    }).with_builtin_signature("AggregateError", 2);
+    }).with_self_allocating_constructor().with_builtin_signature("AggregateError", 2);
     if let Value::Function(f) = &mut ctor {
         let err_proto = get(&super::error_constructor("Error"), &Value::static_text(super::PROTOTYPE_KEY)).unwrap_or(Value::Null);
         let proto = super::object_create(err_proto).unwrap_or_else(|_| Value::object());

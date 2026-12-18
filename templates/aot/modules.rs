@@ -226,7 +226,26 @@ fn visit(state: &Rc<RefCell<State>>, index: usize, walk: &mut Traversal) -> JsRe
     Ok(())
 }
 
+fn validate_graph(modules: &[Module], index: usize, seen: &mut BTreeSet<usize>) -> JsResult<()> {
+    if seen.insert(index) {
+        let module = &modules[index];
+        if let Body::Error(reason) = module.body {
+            return Err(JsError::Thrown(Value::error("SyntaxError", reason)));
+        }
+        for &dependency in module.dependencies {
+            validate_graph(modules, dependency, seen)?;
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_root(state: &Rc<RefCell<State>>, entry: usize) -> JsResult<()> {
+    {
+        let state = state.borrow();
+        if state.records[entry].discovery.is_none() {
+            validate_graph(state.modules, entry, &mut BTreeSet::new())?;
+        }
+    }
     let mut walk = Traversal {
         stack: Vec::new(),
         next_index: 0,

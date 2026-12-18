@@ -19,6 +19,7 @@ use boa_interner::{Interner, Sym};
 use boa_parser::{Parser, Source};
 
 use crate::dynamic_aot::{self, ModuleStatement};
+use crate::packaging::ModuleSource;
 
 type Result<T> = std::result::Result<T, String>;
 type ExportName = Vec<u16>;
@@ -79,6 +80,14 @@ pub fn literal_dynamic_requests(
     source: &str,
     source_type: ferricjs::SourceType,
 ) -> Result<Vec<String>> {
+    dynamic_requests(path, source, source_type).map(|(_, literals)| literals)
+}
+
+pub fn dynamic_requests(
+    path: &Path,
+    source: &str,
+    source_type: ferricjs::SourceType,
+) -> Result<(bool, Vec<String>)> {
     let mut interner = Interner::default();
     let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
     let mut requests = DynamicRequests::default();
@@ -89,9 +98,9 @@ pub fn literal_dynamic_requests(
         ferricjs::SourceType::Module => parser.parse_module(&scope, &mut interner)
             .map(|module| module.visit_with(&mut requests)),
     }.map_err(|error| error.to_string())?;
-    Ok(requests.literals.into_iter().filter_map(|symbol| {
+    Ok((requests.present, requests.literals.into_iter().filter_map(|symbol| {
         interner.resolve_expect(symbol).utf8().map(str::to_owned)
-    }).collect())
+    }).collect()))
 }
 
 fn name(interner: &Interner, symbol: Sym) -> ExportName {
@@ -362,13 +371,13 @@ fn evaluation_order(plans: &[Plan], index: usize, visited: &mut [bool], order: &
 }
 
 #[allow(dead_code)]
-pub fn lower(entry: &Path, sources: &[(PathBuf, String)], test_scripts: &[String]) -> Result<String> {
+pub fn lower(entry: &Path, sources: &[ModuleSource], test_scripts: &[String]) -> Result<String> {
     Ok(lower_with_vm(entry, sources, test_scripts, false, false)?.rust)
 }
 
 pub fn lower_with_vm(
     entry: &Path,
-    sources: &[(PathBuf, String)],
+    sources: &[ModuleSource],
     test_scripts: &[String],
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
@@ -387,7 +396,7 @@ pub fn lower_with_vm(
 
 pub fn lower_script_graph(
     entry: &Path,
-    sources: &[(PathBuf, String)],
+    sources: &[ModuleSource],
     requests: &[String],
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
@@ -397,14 +406,15 @@ pub fn lower_script_graph(
 
 fn lower_graph(
     entry: &Path,
-    sources: &[(PathBuf, String)],
+    sources: &[ModuleSource],
     test_scripts: &[String],
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
     script_requests: Option<&[String]>,
 ) -> Result<dynamic_aot::LoweredScript> {
     let mut paths = HashMap::new();
-    for (index, (path, _)) in sources.iter().enumerate() {
+    for (index, module) in sources.iter().enumerate() {
+        let path = &module.path;
         let canonical = path
             .canonicalize()
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -417,14 +427,17 @@ fn lower_graph(
         Some(index) => index,
         None => paths.get(entry).copied().ok_or("entry module is missing")?,
     };
-    let sources: Vec<_> = sources.iter().map(|(path, source)| (path.as_path(), source.as_str()))
-        .chain(script_index.map(|_| (entry, "")))
+    let sources: Vec<_> = sources.iter()
+        .map(|module| (module.path.as_path(), module.source.as_deref().map_err(String::as_str)))
+        .chain(script_index.map(|_| (entry, Ok(""))))
         .collect();
     let mut next_slot = 0;
     let mut failures = vec![None; sources.len()];
     let mut plans = Vec::with_capacity(sources.len());
     for (index, (path, source)) in sources.iter().enumerate() {
-        let plan = match parse_plan(path, source, &paths, &mut next_slot) {
+        let plan = match source.map_err(str::to_owned)
+            .and_then(|source| parse_plan(path, source, &paths, &mut next_slot))
+        {
             Ok(plan) => plan,
             Err(reason) => {
                 failures[index] = Some(reason);
@@ -477,6 +490,13 @@ fn lower_graph(
                     ));
                 };
                 bindings.push((symbol, slot, false));
+            }
+            for (name, export) in &module.exports {
+                if matches!(export, Export::Indirect(_))
+                    && !matches!(resolve_export(&plans, index, name, &mut HashSet::new())?, Resolution::Binding(_))
+                {
+                    return Err(format!("unresolved module re-export {:?}", String::from_utf16_lossy(name)));
+                }
             }
             dynamic_aot::lower_module_body_with_vm(
                 &module.interner,

@@ -10,7 +10,7 @@ use boa_ast::{
     Declaration, Expression, Script, Spanned, Statement, StatementListItem,
     declaration::{Binding, LexicalDeclaration, VarDeclaration},
     expression::{
-        Identifier, NewTarget, This,
+        Identifier, NewTarget, Optional, OptionalOperationKind, This,
         access::{PropertyAccess, PropertyAccessField},
         ImportPhase,
         literal::{LiteralKind, PropertyDefinition},
@@ -1842,8 +1842,8 @@ impl<'a> Compiler<'a> {
                 let target = self.expression(access.target(), locals)?;
                 (
                     format!("let _target = {target};"),
-                    format!("runtime::get_private_field(&_target, {id})?"),
-                    format!("runtime::set_private_field(&_target, {id}, _value)?"),
+                    format!("runtime::get_private_field(&_target, private_id{id})?"),
+                    format!("runtime::set_private_field(&_target, private_id{id}, _value)?"),
                 )
             }
             PropertyAccess::Super(access) => {
@@ -3620,6 +3620,58 @@ impl<'a> Compiler<'a> {
         self.expression_inner(expr, locals)
     }
 
+    fn optional_chain(&self, chain: &Optional, locals: &Locals) -> Result<String> {
+        let (target, receiver) = match unwrap_parens_expr(chain.target()) {
+            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
+                let target = self.expression(access.target(), locals)?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                };
+                (format!("runtime::get(&chain_receiver, &({key}))?"), target)
+            }
+            Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+                let target = self.expression(access.target(), locals)?;
+                let id = self.private_ids.get(&access.field().description()).ok_or("undeclared private field")?;
+                (format!("runtime::get_private_field(&chain_receiver, private_id{id})?"), target)
+            }
+            Expression::PropertyAccess(PropertyAccess::Super(access)) => {
+                let home = self.home_object.ok_or("super property access outside method")?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                };
+                (format!("runtime::super_get(&{home}, &({key}), &chain_receiver)?"), self.receiver.into())
+            }
+            target => (self.expression(target, locals)?, "Value::Undefined".into()),
+        };
+        let mut code = format!("{{ let chain_receiver = {receiver}; let mut chain_value = {target}; 'optional: {{");
+        for operation in chain.chain() {
+            if operation.shorted() {
+                code.push_str("if matches!(chain_value, Value::Null | Value::Undefined) { break 'optional (Value::Undefined, Value::Undefined); }");
+            }
+            match operation.kind() {
+                OptionalOperationKind::SimplePropertyAccess { field } => {
+                    let key = match field {
+                        PropertyAccessField::Const(name) => self.text(name.sym()),
+                        PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                    };
+                    write!(code, "let chain_receiver = chain_value; chain_value = runtime::get(&chain_receiver, &({key}))?;").unwrap();
+                }
+                OptionalOperationKind::PrivatePropertyAccess { field } => {
+                    let id = self.private_ids.get(&field.description()).ok_or("undeclared private field")?;
+                    write!(code, "let chain_receiver = chain_value; chain_value = runtime::get_private_field(&chain_receiver, private_id{id})?;").unwrap();
+                }
+                OptionalOperationKind::Call { args } => {
+                    let args = self.build_spread_args(args, locals)?;
+                    write!(code, "let chain_args = {args}; chain_value = chain_value.call_with_receiver(chain_receiver, &chain_args)?; let chain_receiver = Value::Undefined;").unwrap();
+                }
+            }
+        }
+        code.push_str("(chain_value, chain_receiver) } }");
+        Ok(code)
+    }
+
     fn expression_inner(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         let unsupported = || at(expr, "expression is outside the native subset");
         Ok(match expr {
@@ -3802,11 +3854,12 @@ impl<'a> Compiler<'a> {
                     function.parameters(), function.body(), locals, true, true,
                 )?
             }
+            Expression::Optional(chain) if self.shared_bindings => format!("({}).0", self.optional_chain(chain, locals)?),
             Expression::BinaryInPrivate(b) => {
                 let id = self.private_ids.get(&b.lhs().description())
                     .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                 let rhs = self.expression(b.rhs(), locals)?;
-                format!("Value::Bool(runtime::has_private_field(&({rhs}), {id})?)")
+                format!("Value::Bool(runtime::has_private_field(&({rhs}), private_id{id})?)")
             }
             Expression::TemplateLiteral(tmpl) => {
                 let mut parts = Vec::new();
@@ -4069,7 +4122,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.compile_class(
                     binding_name,
-                    inferred_name,
+                    inferred_name.map(|sym| self.text(sym)),
                     class.super_ref(),
                     class.constructor(),
                     class.elements(),
@@ -4085,7 +4138,7 @@ impl<'a> Compiler<'a> {
                     format!("vec![{}]", list.join(", "))
                 };
                 format!(
-                    "{{ let super_args = {args}; let res = {super_ctor}.clone().construct_with_target(&js_new_target, &super_args)?; if js_this_slot.is_some() {{ return Err(runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"super constructor may only be called once\"))); }} js_this_slot = Some(res.clone()); __init_fields(&res)?; res }}"
+                    "{{ let super_constructor = {super_ctor}.super_constructor()?; let super_args = {args}; {super_ctor}.construct(super_constructor, &super_args)? }}"
                 )
             }
             Expression::PropertyAccess(property) => {
@@ -4094,7 +4147,7 @@ impl<'a> Compiler<'a> {
                         let id = self.private_ids.get(&priv_acc.field().description())
                             .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                         let target = self.expression(priv_acc.target(), locals)?;
-                        return Ok(format!("runtime::get_private_field(&({target}), {id})?"));
+                        return Ok(format!("runtime::get_private_field(&({target}), private_id{id})?"));
                     }
                     PropertyAccess::Super(super_acc) => {
                         let home = self.home_object.ok_or_else(|| at(expr, "super property access outside method"))?;
@@ -4201,7 +4254,7 @@ impl<'a> Compiler<'a> {
                             && class.name_scope().is_none()
                         {
                             return self.compile_class(
-                                None, Some(name.sym()), class.super_ref(), class.constructor(),
+                                None, Some(self.text(name.sym())), class.super_ref(), class.constructor(),
                                 class.elements(), locals,
                             );
                         }
@@ -4294,7 +4347,7 @@ impl<'a> Compiler<'a> {
                                 .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                             let target = self.expression(priv_acc.target(), locals)?;
                             let value = rhs()?;
-                            format!("runtime::set_private_field(&({target}), {id}, {value})?")
+                            format!("runtime::set_private_field(&({target}), private_id{id}, {value})?")
                         }
                         AssignTarget::Access(PropertyAccess::Super(super_acc)) => {
                             let home = self.home_object.ok_or_else(|| at(expr, "super property write outside method"))?;
@@ -4867,6 +4920,11 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 }
+                if let Expression::Optional(chain) = unwrap_parens_expr(call.function()) {
+                    let reference = self.optional_chain(chain, locals)?;
+                    let args = self.build_spread_args(call.args(), locals)?;
+                    return Ok(format!("{{ let (callee, _call_recv) = {reference}; let call_args = {args}; callee.call_with_receiver(_call_recv, &call_args)? }}"));
+                }
                 if has_spread {
                     let args_vec = self.build_spread_args(call.args(), locals)?;
                     return Ok(match unwrap_parens_expr(call.function()) {
@@ -4877,8 +4935,22 @@ impl<'a> Compiler<'a> {
                                 PropertyAccessField::Expr(expr) => self.expression(expr, locals)?,
                             };
                             format!(
-                                "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; let spread_args = {args_vec}; callee.call_with_receiver(receiver, &spread_args)? }}"
+                                "{{ let _call_recv = {receiver}; let callee = runtime::get(&_call_recv, &({key}))?; let spread_args = {args_vec}; callee.call_with_receiver(_call_recv, &spread_args)? }}"
                             )
+                        }
+                        Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+                            let id = self.private_ids.get(&access.field().description())
+                                .ok_or_else(|| at(expr, "undeclared private field"))?;
+                            let receiver = self.expression(access.target(), locals)?;
+                            format!("{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, private_id{id})?; let spread_args = {args_vec}; _priv_callee.call_with_receiver(_priv_recv, &spread_args)? }}")
+                        }
+                        Expression::PropertyAccess(PropertyAccess::Super(access)) => {
+                            let home = self.home_object.ok_or_else(|| at(expr, "super method call outside method"))?;
+                            let key = match access.field() {
+                                PropertyAccessField::Const(name) => self.text(name.sym()),
+                                PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                            };
+                            format!("{{ let _super_recv = {}; let callee = runtime::super_get(&{home}, &({key}), &_super_recv)?; let spread_args = {args_vec}; callee.call_with_receiver(_super_recv, &spread_args)? }}", self.receiver)
                         }
                         function => {
                             let target = if let Expression::Identifier(name) = function
@@ -4965,7 +5037,7 @@ impl<'a> Compiler<'a> {
                             .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
                         let receiver = self.expression(priv_acc.target(), locals)?;
                         format!(
-                            "{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, {id})?; let _priv_args = [{}]; _priv_callee.call_with_receiver(_priv_recv, &_priv_args)? }}",
+                            "{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, private_id{id})?; let _priv_args = [{}]; _priv_callee.call_with_receiver(_priv_recv, &_priv_args)? }}",
                             args.join(", "),
                         )
                     }
@@ -5250,7 +5322,7 @@ impl<'a> Compiler<'a> {
                 let target = self.expression(access.target(), locals)?;
                 let id = self.private_ids.get(&access.field().description()).ok_or("undeclared private field")?;
                 writeln!(out, "let assign_target = {target};").unwrap();
-                format!("runtime::set_private_field(&assign_target, {id}, {value})?;")
+                format!("runtime::set_private_field(&assign_target, private_id{id}, {value})?;")
             }
             PropertyAccess::Super(access) => {
                 let home = self.home_object.ok_or("super property write outside method")?;
@@ -5533,10 +5605,23 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn class_field_value(&self, initializer: Option<&Expression>, key: &str, private: bool, locals: &Locals) -> Result<String> {
+        let Some(initializer) = initializer else { return Ok("Value::Undefined".into()); };
+        if !is_anonymous_function_def(initializer) {
+            return self.expression(initializer, locals);
+        }
+        let name = if private { key.to_owned() } else { format!("runtime::function_name_for_key(&({key}), None)") };
+        if let Expression::ClassExpression(class) = unwrap_parens_expr(initializer) {
+            return self.compile_class(None, Some(name), class.super_ref(), class.constructor(), class.elements(), locals);
+        }
+        let value = self.expression(initializer, locals)?;
+        Ok(format!("({value}).with_function_name({name})"))
+    }
+
     fn compile_class(
         &self,
         name: Option<Sym>,
-        inferred_name: Option<Sym>,
+        inferred_name: Option<String>,
         super_ref: Option<&Expression>,
         constructor: Option<&FunctionExpression>,
         elements: &[ClassElement],
@@ -5549,23 +5634,6 @@ impl<'a> Compiler<'a> {
         class_compiler.asynchronous = self.asynchronous;
         class_compiler.in_async_generator = self.in_async_generator;
         class_compiler.completion_boundary = self.completion_boundary;
-        let mut declared_private = BTreeSet::new();
-        for elem in elements {
-            let priv_sym = match elem {
-                ClassElement::PrivateFieldDefinition(f) | ClassElement::PrivateStaticFieldDefinition(f) => Some(f.name().description()),
-                ClassElement::MethodDefinition(m) => match m.name() {
-                    ClassElementName::PrivateName(p) => Some(p.description()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(sym) = priv_sym && declared_private.insert(sym) {
-                let id = class_compiler.next_private_id.get();
-                class_compiler.next_private_id.set(id + 1);
-                class_compiler.private_ids.insert(sym, id);
-            }
-        }
-
         let mut code = String::from("{\n");
         let mut class_scope = locals.clone();
         if let Some(sym) = name {
@@ -5586,6 +5654,24 @@ impl<'a> Compiler<'a> {
             writeln!(code, "let ctor_parent: Option<Value> = None;").unwrap();
         }
 
+        let mut declared_private = BTreeSet::new();
+        for elem in elements {
+            let priv_sym = match elem {
+                ClassElement::PrivateFieldDefinition(f) | ClassElement::PrivateStaticFieldDefinition(f) => Some(f.name().description()),
+                ClassElement::MethodDefinition(m) => match m.name() {
+                    ClassElementName::PrivateName(p) => Some(p.description()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(sym) = priv_sym && declared_private.insert(sym) {
+                let id = class_compiler.next_private_id.get();
+                class_compiler.next_private_id.set(id + 1);
+                class_compiler.private_ids.insert(sym, id);
+                writeln!(code, "let private_id{id} = runtime::new_private_name();").unwrap();
+            }
+        }
+
         // Resolve keys before running any field initializer or static block.
         let mut keys = Vec::with_capacity(elements.len());
         for (index, elem) in elements.iter().enumerate() {
@@ -5601,6 +5687,11 @@ impl<'a> Compiler<'a> {
                 Some(PropertyName::Computed(expr)) => {
                     let value = class_compiler.expression(expr, locals)?;
                     writeln!(code, "let class_key{index} = runtime::property_key({value})?;").unwrap();
+                    if matches!(elem, ClassElement::StaticFieldDefinition(_))
+                        || matches!(elem, ClassElement::MethodDefinition(method) if method.is_static())
+                    {
+                        writeln!(code, "runtime::check_static_class_key(&class_key{index})?;").unwrap();
+                    }
                     format!("class_key{index}.clone()")
                 }
                 Some(PropertyName::Literal(name)) => {
@@ -5635,10 +5726,10 @@ impl<'a> Compiler<'a> {
                 match m.kind() {
                     MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
                         let getter = m.kind() == MethodDefinitionKind::Get;
-                        writeln!(init_body, "runtime::define_private_accessor(target, {id}, private_method{index}.clone(), {getter})?;").unwrap();
+                        writeln!(init_body, "runtime::define_private_accessor(target, private_id{id}, private_method{index}.clone(), {getter})?;").unwrap();
                     }
                     _ => {
-                        writeln!(init_body, "runtime::define_private_method(target, {id}, private_method{index}.clone())?;").unwrap();
+                        writeln!(init_body, "runtime::define_private_method(target, private_id{id}, private_method{index}.clone())?;").unwrap();
                     }
                 }
             }
@@ -5646,20 +5737,19 @@ impl<'a> Compiler<'a> {
         let mut field_compiler = class_compiler.clone_for_body("target.clone()", Some("home_object"), None);
         field_compiler.new_target = "Value::Undefined";
         for (elem, key) in elements.iter().zip(&keys) {
-            let (initializer, define) = match elem {
-                ClassElement::FieldDefinition(f) => (f.initializer(), format!("runtime::define_class_field(target, {key}, ")),
+            let (initializer, define, private_name) = match elem {
+                ClassElement::FieldDefinition(f) => (f.initializer(), format!("runtime::define_class_field(target, {key}, "), None),
                 ClassElement::PrivateFieldDefinition(f) => {
                     let id = class_compiler.private_ids[&f.name().description()];
-                    (f.initializer(), format!("runtime::define_private_field(target, {id}, "))
+                    (f.initializer(), format!("runtime::define_private_field(target, private_id{id}, "),
+                        Some(self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary)))
                 }
                 _ => continue,
             };
-            let value = if let Some(init) = initializer {
+            if let Some(init) = initializer {
                 let _ = init.visit_with(&mut init_refs);
-                field_compiler.expression(init, locals)?
-            } else {
-                "Value::Undefined".into()
-            };
+            }
+            let value = field_compiler.class_field_value(initializer, private_name.as_deref().unwrap_or(key), private_name.is_some(), locals)?;
             writeln!(init_body, "{define}{value})?;").unwrap();
         }
 
@@ -5677,24 +5767,24 @@ impl<'a> Compiler<'a> {
             }
         }
         writeln!(code, "let home_object = proto.clone();").unwrap();
-        writeln!(code, "move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }} }};").unwrap();
+        writeln!(code, "std::rc::Rc::new(move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }}) }};").unwrap();
 
         if let Some(ctor_expr) = constructor {
             let length = ctor_expr.parameters().as_ref().iter()
                 .take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
             let mut cc = class_compiler.clone_for_body(
-                if has_super { "js_this_slot.clone().ok_or_else(|| runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"Must call super constructor in derived class\")))?" } else { "receiver.clone()" },
+                if has_super { "derived_this.get()?" } else { "js_constructor_this.clone()" },
                 Some("home_object"),
-                if has_super { Some("super_ctor") } else { None },
+                if has_super { Some("derived_this") } else { None },
             );
             cc.new_target = "js_new_target.clone()";
             let mut scope = locals.clone();
             let mut body_code = String::new();
             body_code.push_str("if matches!(new_target, Value::Undefined) { return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }\n");
             if has_super {
-                body_code.push_str("let mut js_this_slot: Option<Value> = None;\n");
+                body_code.push_str("let derived_this = runtime::DerivedThis::new(active_ctor, new_target, __init_fields.clone());\n");
             } else {
-                body_code.push_str("__init_fields(&receiver)?;\n");
+                body_code.push_str("__init_fields(&js_constructor_this)?;\n");
             }
             cc.record_with_bindings(ctor_expr.parameters().as_ref().iter()
                 .flat_map(|parameter| bound_names(parameter.variable().binding())));
@@ -5744,7 +5834,7 @@ impl<'a> Compiler<'a> {
             cc.statement_list(statements, &mut scope, true, &mut body_code)?;
             body_code.push_str("Ok(Value::Undefined)");
             if has_super {
-                body_code.push_str("\n})(); runtime::derived_constructor_result(result?, js_this_slot)");
+                body_code.push_str("\n})(); derived_this.finish(result?)");
             }
             if cc.uses_ferric_vm.get() {
                 ctor_refs.bindings.extend(locals.keys().copied());
@@ -5760,26 +5850,23 @@ impl<'a> Compiler<'a> {
                 }
             }
             if has_super {
-                writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
                 writeln!(code, "let home_object = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, true, move |receiver, new_target, args| {{ let super_ctor = super_ctor_clone.clone(); let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, true, move |active_ctor, _, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             } else {
                 writeln!(code, "let home_object = proto.clone();").unwrap();
-                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, false, move |receiver, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, false, move |_, js_constructor_this, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             }
         } else if has_super {
-            writeln!(code, "let super_ctor_clone = super_ctor.clone();").unwrap();
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |_, new_target, args| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |active_ctor, _, new_target, args| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
-            writeln!(code, "let res = super_ctor_clone.clone().construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
+            writeln!(code, "let res = runtime::get_prototype_of(active_ctor)?.construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
         } else {
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |receiver, new_target, _| {{").unwrap();
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |_, receiver, new_target, _| {{").unwrap();
             writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
             writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
         }
 
-        if let Some(sym) = name.or(inferred_name) {
-            let class_name = self.text(sym);
+        if let Some(class_name) = name.map(|sym| self.text(sym)).or(inferred_name) {
             writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
         }
         if let Some(sym) = name {
@@ -5823,13 +5910,13 @@ impl<'a> Compiler<'a> {
                             let method = format!("({method}).with_function_name({function_name})");
                             match m.kind() {
                                 MethodDefinitionKind::Get => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, true)?; }}").unwrap();
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, true)?; }}").unwrap();
                                 }
                                 MethodDefinitionKind::Set => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, {id}, {method}, false)?; }}").unwrap();
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, false)?; }}").unwrap();
                                 }
                                 _ => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, {id}, {method})?; }}").unwrap();
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, private_id{id}, {method})?; }}").unwrap();
                                 }
                             }
                         }
@@ -5837,22 +5924,18 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 ClassElement::StaticFieldDefinition(f) => {
-                    let val = match f.initializer() {
-                        Some(init) => static_compiler.expression(init, locals)?,
-                        None => "Value::Undefined".into(),
-                    };
+                    let val = static_compiler.class_field_value(f.initializer(), key, false, locals)?;
                     writeln!(static_code, "runtime::define_class_field(&ctor, {key}, {val})?;").unwrap();
                 }
                 ClassElement::PrivateStaticFieldDefinition(f) => {
                     let id = class_compiler.private_ids[&f.name().description()];
-                    let val = match f.initializer() {
-                        Some(init) => static_compiler.expression(init, locals)?,
-                        None => "Value::Undefined".into(),
-                    };
-                    writeln!(static_code, "runtime::define_private_field(&ctor, {id}, {val})?;").unwrap();
+                    let name = self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary);
+                    let val = static_compiler.class_field_value(f.initializer(), &name, true, locals)?;
+                    writeln!(static_code, "runtime::define_private_field(&ctor, private_id{id}, {val})?;").unwrap();
                 }
                 ClassElement::StaticBlock(block) => {
                     let mut sc = static_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+                    sc.new_target = "Value::Undefined";
                     let mut scope = locals.clone();
                     writeln!(static_code, "{{").unwrap();
                     let statements = block.statements().statement_list().statements();
@@ -6025,6 +6108,11 @@ impl<'a> Compiler<'a> {
             }
         }
         let arrow = kind == FunctionKind::Arrow;
+        let captures_derived_this = arrow && names.receiver && self.super_ctor.is_some();
+        if captures_derived_this {
+            compiler.receiver = self.receiver;
+            compiler.super_ctor = self.super_ctor;
+        }
         let arguments_sym = if !arrow { self.interner.get("arguments") } else { None };
         let var_names = var_declared_names(body);
         let lex_names = lexically_declared_names(body);
@@ -6052,7 +6140,9 @@ impl<'a> Compiler<'a> {
         if self.home_object == Some("home_object") {
             writeln!(expression, "let home_object = home_object.clone();").unwrap();
         }
-        if arrow && names.receiver {
+        if captures_derived_this {
+            expression.push_str("let derived_this = derived_this.clone();\n");
+        } else if arrow && names.receiver {
             writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
         }
         if arrow && names.new_target {
@@ -6060,7 +6150,7 @@ impl<'a> Compiler<'a> {
         }
         let constructable = kind == FunctionKind::Ordinary && !asynchronous && !generator;
         writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
-        if names.receiver {
+        if names.receiver && !captures_derived_this {
             let receiver = if arrow {
                 "lexical_this.clone()"
             } else if compiler.strict {
@@ -6075,6 +6165,9 @@ impl<'a> Compiler<'a> {
             writeln!(expression, "let js_new_target = {target};").unwrap();
         }
         if async_body {
+            if captures_derived_this {
+                expression.push_str("let derived_this = derived_this.clone();\n");
+            }
             for object in &compiler.with_scopes {
                 writeln!(expression, "let {object} = {object}.clone();").unwrap();
             }

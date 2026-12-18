@@ -1697,7 +1697,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
         }),
         properties: RefCell::default(),
         constructable: true,
-        parent: Some(base_ctor),
+        parent: RefCell::new(Some(base_ctor)),
         fixed_prototype: true,
         no_prototype: false,
         allocates_receiver: false,

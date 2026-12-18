@@ -192,8 +192,8 @@ fn run(command: Command) -> Result<()> {
                 validate_executable_destination(script, &output)?;
             }
             let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
-            for (module, _) in &program.modules {
-                validate_executable_destination(module, &output)?;
+            for module in &program.modules {
+                validate_executable_destination(&module.path, &output)?;
             }
             let workspace = tempfile::tempdir()?;
             write_project(workspace.path(), &program)?;
@@ -213,7 +213,7 @@ fn run(command: Command) -> Result<()> {
 struct Program {
     entry: PathBuf,
     source: String,
-    modules: Vec<(PathBuf, String)>,
+    modules: Vec<packaging::ModuleSource>,
     direct_rust: Option<String>,
     uses_ferric_vm: bool,
     vm_needs_parser: bool,
@@ -245,27 +245,29 @@ fn read_program(
     let preludes = test_scripts.iter()
         .map(|script| read_and_check(script, SourceType::Script))
         .collect::<Result<Vec<_>>>()?;
-    let script_requests = if !embedded && source_type == SourceType::Script {
+    let (script_has_import, script_requests) = if !embedded && source_type == SourceType::Script {
+        let mut has_import = false;
         let mut requests = Vec::new();
         for script in preludes.iter().map(String::as_str).chain([source.as_str()]) {
-            requests.extend(module_aot::literal_dynamic_requests(input, script, source_type)?
-                .into_iter().filter(|request| request.starts_with("./") || request.starts_with("../")));
+            let (present, literals) = module_aot::dynamic_requests(input, script, source_type)?;
+            has_import |= present;
+            requests.extend(literals.into_iter().filter(|request| request.starts_with("./") || request.starts_with("../")));
         }
         requests.sort();
         requests.dedup();
-        requests
+        (has_import, requests)
     } else {
-        Vec::new()
+        (false, Vec::new())
     };
     let (entry, modules, config) = if source_type == SourceType::Module {
         let path = input.canonicalize()?;
         let config = native_config::Config::load(input)?;
         let modules = collect_modules(input, &path, &source, &config, !embedded)?;
         (path, modules, config)
-    } else if !script_requests.is_empty() {
+    } else if script_has_import {
         let entry = input.canonicalize()?;
         let config = native_config::Config::default();
-        let modules = packaging::collect(&entry, String::new(), &config, true, &script_requests)
+        let modules = packaging::collect(&entry, String::new(), &config, true, Some(&script_requests))
             .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()))?;
         (entry, modules, config)
     } else {
@@ -275,7 +277,7 @@ fn read_program(
             native_config::Config::default(),
         )
     };
-    if entry.to_str().is_none() || modules.iter().any(|(path, _)| path.to_str().is_none()) {
+    if entry.to_str().is_none() || modules.iter().any(|module| module.path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
     }
     let mut uses_ferric_vm = false;
@@ -283,7 +285,7 @@ fn read_program(
     let direct_rust = if embedded {
         None
     } else {
-        let script_referrer = (!script_requests.is_empty()).then_some(modules.len());
+        let script_referrer = script_has_import.then_some(modules.len());
         let mut rust = match source_type {
             SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source, script_referrer),
             SourceType::Script => {
@@ -331,7 +333,7 @@ fn read_program(
         })?;
         if script_referrer.is_some() {
             let graph = module_aot::lower_script_graph(
-                &entry, &modules, &script_requests, !aot_only && preludes.is_empty(), vm && preludes.is_empty(),
+                &entry, &modules, &script_requests, !aot_only && preludes.is_empty(), (vm || vm_needs_parser) && preludes.is_empty(),
             ).map_err(|reason| format!("{}: direct compilation unavailable: {reason}", input.display()))?;
             if graph.uses_ferric_vm && !uses_ferric_vm {
                 rust.push_str("mod ferric_vm;\n");
@@ -372,8 +374,8 @@ fn collect_modules(
     source: &str,
     config: &native_config::Config,
     include_dynamic: bool,
-) -> Result<Vec<(PathBuf, String)>> {
-    packaging::collect(entry, source.to_owned(), config, include_dynamic, &[])
+) -> Result<Vec<packaging::ModuleSource>> {
+    packaging::collect(entry, source.to_owned(), config, include_dynamic, None)
         .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
 }
 
@@ -522,12 +524,13 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
         program.entry.to_string_lossy().as_bytes(),
     )?;
     let mut embedded = String::from("&[\n");
-    for (path, source) in &program.modules {
+    for module in &program.modules {
         use std::fmt::Write;
+        let source = module.source.as_ref().map_err(String::as_str)?;
         writeln!(
             embedded,
             "    ({:?}, {:?}),",
-            path.to_string_lossy(),
+            module.path.to_string_lossy(),
             source
         )?;
     }

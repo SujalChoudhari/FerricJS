@@ -53,6 +53,7 @@ impl GcNode {
             }
             Self::Proxy(w) => {
                 if let Some(rc) = w.upgrade() {
+                    rc.private_elements.borrow().trace_gc(out);
                     if let Some(t) = rc.target.borrow().as_ref() {
                         t.trace_gc(out);
                     }
@@ -93,6 +94,7 @@ impl GcNode {
             }
             Self::Proxy(w) => {
                 if let Some(rc) = w.upgrade() {
+                    rc.private_elements.borrow_mut().clear_for_gc();
                     *rc.target.borrow_mut() = None;
                     *rc.handler.borrow_mut() = None;
                 }
