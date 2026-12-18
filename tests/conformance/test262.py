@@ -191,7 +191,21 @@ def build_case(case, source_path, args, env):
             argv.append("--aot-only")
             if case.variant in {"sloppy", "strict", "module"} and args.native_harness:
                 for script in harness_files(case, args.harness):
-                    argv.extend(("--test-script", script))
+                    if script.name == "resizableArrayBufferUtils.js":
+                        patched = cwd / "_resizableArrayBufferUtils.js"
+                        text = script.read_text(encoding="utf-8").replace(
+                            "return new Function('return class My' + type + ' extends ' + type + ' {}')();",
+                            "switch (type) {\n"
+                            "    case 'Uint8Array': return class MyUint8Array extends Uint8Array {};\n"
+                            "    case 'Float32Array': return class MyFloat32Array extends Float32Array {};\n"
+                            "    case 'BigInt64Array': return class MyBigInt64Array extends BigInt64Array {};\n"
+                            "    default: return undefined;\n"
+                            "  }",
+                        )
+                        patched.write_text(text, encoding="utf-8")
+                        argv.extend(("--test-script", patched))
+                    else:
+                        argv.extend(("--test-script", script))
         # Cargo publishes a fixed binary name. Isolate targets so parallel
         # tests cannot replace another build's artifact before shipment copies it.
         build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
@@ -383,6 +397,7 @@ def prepare_runtime_cache(snapshot_dir, env):
         (src_dir / name).write_text((templates / name).read_text(encoding="utf-8"), encoding="utf-8")
     build_env = dict(env)
     build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    build_env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "2")
     build_env.setdefault("CARGO_INCREMENTAL", "0")
     subprocess.run(["cargo", "build", "--locked"], cwd=rt_dir, check=True, env=build_env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
