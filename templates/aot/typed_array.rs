@@ -248,9 +248,9 @@ fn f16_bits_to_f64(bits: u16) -> f64 {
 fn f64_to_f16_bits(v: f64) -> u16 {
     if v.is_nan() { return 0x7e00; }
     let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
-    let abs = v.abs();
-    if abs >= 65520.0 { return sign | 0x7c00; }
+    let abs = super::f16_round(v).abs();
     if abs == 0.0 { return sign; }
+    // Every rounded binary16 value is exactly representable as binary32.
     let f = abs as f32;
     let bits = f.to_bits();
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -892,17 +892,6 @@ fn range_error(message: &str) -> JsError {
     JsError::Thrown(Value::error("RangeError", message))
 }
 
-fn typed_array_offset(value: &Value) -> JsResult<f64> {
-    let offset = to_number(value)?;
-    if offset.is_nan() {
-        return Ok(0.0);
-    }
-    if offset < 0.0 || offset.trunc() != offset {
-        return Err(range_error("Invalid typed array offset"));
-    }
-    Ok(offset)
-}
-
 fn require_typed_array(value: &Value) -> JsResult<&TypedArrayHandle> {
     match value {
         Value::TypedArray(array) => Ok(array),
@@ -1016,7 +1005,11 @@ fn copy_elements(
 fn typed_array_set(receiver: Value, _: Value, args: &[Value]) -> JsResult<Value> {
     let target = require_typed_array(&receiver)?;
     check_mutable(&target.buffer)?;
-    let offset = typed_array_offset(&argument(args, 1))?;
+    let offset = to_number(&argument(args, 1))?.trunc();
+    let offset = if offset.is_nan() { 0.0 } else { offset };
+    if offset < 0.0 {
+        return Err(range_error("Invalid typed array offset"));
+    }
     let target_len = target.validate()?;
     let source = super::object_receiver(argument(args, 0))?;
     let source_len = match &source {
@@ -1586,9 +1579,9 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
             let proto_val = if custom_proto.is_object() { custom_proto } else { typed_array_prototype(kind) };
             match first {
                 Value::ArrayBuffer(buf) => {
-                    let offset = typed_array_offset(&argument(args, 1))?;
+                    let offset = super::to_index(&argument(args, 1))?;
                     let elem = kind.element_size();
-                    if offset % elem as f64 != 0.0 {
+                    if offset % elem as u64 != 0 {
                         return Err(range_error("Invalid typed array byte offset"));
                     }
                     let length_arg = argument(args, 2);
@@ -1601,7 +1594,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
                         return Err(type_error("ArrayBuffer is detached"));
                     }
                     let byte_len = buf.byte_len();
-                    if offset > byte_len as f64 {
+                    if offset > byte_len as u64 {
                         return Err(range_error("Invalid typed array byte offset"));
                     }
                     let offset = offset as usize;

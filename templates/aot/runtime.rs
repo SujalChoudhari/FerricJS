@@ -1396,28 +1396,16 @@ impl Value {
     }
 
     pub(crate) fn trace_gc(&self, out: &mut Vec<usize>) {
+        // Only count direct references to nodes registered with the collector.
+        // References owned by untracked values contribute to strong_count as
+        // external references. Following them here can count the same edge
+        // multiple times or recurse through Function.prototype.constructor.
         match self {
             Self::Object(o) | Self::Error(o) => out.push(Rc::as_ptr(o) as usize),
             Self::Array(a) => out.push(Rc::as_ptr(&a.0) as usize),
             Self::Proxy(p) => out.push(Rc::as_ptr(p) as usize),
             Self::Map(m) => out.push(Rc::as_ptr(m) as usize),
             Self::Set(s) => out.push(Rc::as_ptr(s) as usize),
-            Self::Function(f) => {
-                f.properties.borrow().trace_gc(out);
-                if let Some(parent) = &f.parent {
-                    parent.trace_gc(out);
-                }
-            }
-            Self::ArrayBuffer(b) => b.properties.borrow().trace_gc(out),
-            Self::TypedArray(t) => {
-                out.push(Rc::as_ptr(&t.buffer) as usize);
-                t.properties.borrow().trace_gc(out);
-            }
-            Self::DataView(d) => d.properties.borrow().trace_gc(out),
-            Self::WeakMap(wm) => wm.borrow().properties.borrow().trace_gc(out),
-            Self::WeakSet(ws) => ws.borrow().properties.borrow().trace_gc(out),
-            Self::WeakRef(wr) => wr.properties.borrow().trace_gc(out),
-            Self::FinalizationRegistry(fr) => fr.properties.borrow().trace_gc(out),
             _ => {}
         }
     }
@@ -7976,6 +7964,14 @@ pub fn test262_object() -> Value {
                 gs.insert_hidden(js_k("Date"), date::date_function());
                 gs.insert_hidden(js_k("Iterator"), extras::iterator_function());
                 gs.insert_hidden(js_k("Temporal"), temporal::temporal_object());
+                use typed_array::TypedArrayKind::*;
+                for kind in [Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32,
+                    Float16, Float32, Float64, BigInt64, BigUint64]
+                {
+                    gs.insert_hidden(js_k(kind.name()), typed_array::typed_array_function(kind));
+                }
+                gs.insert_hidden(js_k("ArrayBuffer"), typed_array::array_buffer_function());
+                gs.insert_hidden(js_k("SharedArrayBuffer"), typed_array::shared_array_buffer_function());
                 for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"] {
                     gs.insert_hidden(js_k(err_name), error_constructor(err_name));
                 }
