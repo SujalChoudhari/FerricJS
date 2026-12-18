@@ -6861,9 +6861,7 @@ fn math_call(method: &str, args: &[String]) -> Option<String> {
         ("floor", [a]) => format!("Value::Number(({a}).number()?.floor())"),
         ("ceil", [a]) => format!("Value::Number(({a}).number()?.ceil())"),
         ("trunc", [a]) => format!("Value::Number(({a}).number()?.trunc())"),
-        ("round", [a]) => {
-            format!("Value::Number({{ let x = ({a}).number()?; if x.is_nan() {{ f64::NAN }} else {{ (x + 0.5).floor() }} }})")
-        }
+        ("round", [a]) => format!("Value::Number(runtime::number_round(({a}).number()?))"),
         ("sqrt", [a]) => format!("Value::Number(({a}).number()?.sqrt())"),
         ("imul", [a, b]) => format!(
             "Value::Number(f64::from(runtime::to_i32(({a}).number()?).wrapping_mul(runtime::to_i32(({b}).number()?))))"

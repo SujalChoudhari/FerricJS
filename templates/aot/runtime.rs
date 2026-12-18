@@ -1771,12 +1771,14 @@ fn parse_utf16_int_fast(units: &[u16]) -> Option<f64> {
     Some(if neg { -(acc as f64) } else { acc as f64 })
 }
 
-fn parse_number(input: &str) -> f64 {
-    let input = input.trim_matches(|c| {
-        matches!(c,
+fn is_js_whitespace(c: char) -> bool {
+    matches!(c,
         '\u{0009}'..='\u{000d}' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
         | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-    });
+}
+
+fn parse_number(input: &str) -> f64 {
+    let input = input.trim_matches(is_js_whitespace);
     match input {
         "" => return 0.0,
         "Infinity" | "+Infinity" => return f64::INFINITY,
@@ -1903,11 +1905,23 @@ pub fn rem(left: Value, right: Value) -> JsResult<Value> {
 
 #[inline]
 pub fn number_pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() || (base.abs() == 1.0 && !exponent.is_finite()) {
+    if exponent == 0.0 {
+        1.0
+    } else if exponent.is_nan() || base.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
         f64::NAN
     } else {
         base.powf(exponent)
     }
+}
+
+#[inline]
+pub fn number_round(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let floor = x.floor();
+    let rounded = if x - floor >= 0.5 { floor + 1.0 } else { floor };
+    rounded.copysign(x)
 }
 
 #[inline]
@@ -2637,13 +2651,30 @@ fn make_function_intrinsics() -> (Value, Value) {
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
     let constructor = Value::Function(Rc::new(Callable {
-        body: Box::new(|_, _, _| Err("runtime-created JavaScript source is outside the native subset".into())),
+        body: Box::new(|_, new_target, args| {
+            let mut empty_source = true;
+            for arg in args {
+                let text = to_string(arg.clone())?.primitive_text()?;
+                empty_source &= text.iter().all(|&unit| char::from_u32(u32::from(unit)).is_some_and(is_js_whitespace));
+            }
+            // Multiple parameter strings insert a comma even when each one is empty.
+            if !empty_source || args.len() > 2 {
+                return Err("runtime-created JavaScript source is outside the native subset".into());
+            }
+            let function = Value::compiled_function(true, |_, _, _| Ok(Value::Undefined))
+                .with_builtin_signature("anonymous", 0);
+            if !matches!(new_target, Value::Undefined) {
+                let parent = new_target_prototype(&new_target, function_prototype)?;
+                set_prototype_of(function.clone(), parent)?;
+            }
+            Ok(function)
+        }),
         properties: RefCell::new(properties),
         constructable: true,
         parent: RefCell::new(Some(prototype.clone())),
         fixed_prototype: true,
         no_prototype: false,
-        allocates_receiver: false,
+        allocates_receiver: true,
         generator_kind: None,
         bound_target: None,
     })).with_builtin_signature("Function", 1);
@@ -7632,7 +7663,7 @@ fn make_math_object() -> Value {
             );
         }
         let unary2: [(&str, fn(f64) -> f64); 9] = [
-            ("round", |x| if x.is_nan() || x.is_infinite() || x == 0.0 { x } else if x < 0.0 && x >= -0.5 { -0.0 } else { (x + 0.5).floor() }),
+            ("round", number_round),
             ("sign", |x| if x.is_nan() || x == 0.0 { x } else { x.signum() }),
             ("sin", f64::sin),
             ("sinh", f64::sinh),
@@ -9071,7 +9102,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
 
     let trim_start_fn = Value::compiled_function(false, move |r, _, _| {
         let s = str_this(r)?;
-        let start = s.iter().position(|&c| !char::from_u32(c as u32).is_some_and(char::is_whitespace)).unwrap_or(s.len());
+        let start = s.iter().position(|&c| !char::from_u32(u32::from(c)).is_some_and(is_js_whitespace)).unwrap_or(s.len());
         Ok(Value::text(&s[start..]))
     }).with_builtin_signature("trimStart", 0);
     p.insert_hidden(js("trimStart"), trim_start_fn.clone());
@@ -9079,7 +9110,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
 
     let trim_end_fn = Value::compiled_function(false, move |r, _, _| {
         let s = str_this(r)?;
-        let end = s.iter().rposition(|&c| !char::from_u32(c as u32).is_some_and(char::is_whitespace)).map_or(0, |i| i + 1);
+        let end = s.iter().rposition(|&c| !char::from_u32(u32::from(c)).is_some_and(is_js_whitespace)).map_or(0, |i| i + 1);
         Ok(Value::text(&s[..end]))
     }).with_builtin_signature("trimEnd", 0);
     p.insert_hidden(js("trimEnd"), trim_end_fn.clone());
@@ -9183,28 +9214,23 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("match", 1));
 
     p.insert_hidden(js("matchAll"), Value::compiled_function(false, move |r, _, args| {
-        let s = str_this(r)?;
+        let r = require_object_coercible(r)?;
         let re_arg = argument(args, 0);
-        if !matches!(re_arg, Value::Undefined | Value::Null) {
-            if let Value::RegExp(re) = &re_arg {
-                if !re.flags.contains('g') {
-                    return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")));
-                }
-            }
-            if re_arg.is_object() {
-                let sym_ma = get(&re_arg, &Value::Symbol(SYM_MATCH_ALL))?;
-                if !matches!(sym_ma, Value::Undefined | Value::Null) {
-                    if !sym_ma.is_callable() {
-                        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.matchAll is not callable")));
-                    }
-                    return sym_ma.call_with_receiver(re_arg, &[Value::text(&s)]);
-                }
+        if is_regexp(&re_arg)? {
+            let flags = get(&re_arg, &Value::text_vec("flags".encode_utf16().collect()))?;
+            let flags = to_string(require_object_coercible(flags)?)?.primitive_text()?;
+            if !flags.contains(&(b'g' as u16)) {
+                return Err(JsError::Thrown(Value::error("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")));
             }
         }
-        let pattern = if matches!(re_arg, Value::Undefined) { String::new() } else { String::from_utf16_lossy(&to_string(re_arg)?.primitive_text()?) };
-        let re = regexp::regexp_function().construct(&[Value::text_vec(pattern.encode_utf16().collect()), Value::text_vec("g".encode_utf16().collect())])?;
+        if let Some(matcher) = string_symbol_method(&re_arg, SYM_MATCH_ALL)? {
+            return matcher.call_with_receiver(re_arg, &[r]);
+        }
+        let s = to_string(r)?;
+        let pattern = if matches!(re_arg, Value::Undefined) { re_arg } else { to_string(re_arg)? };
+        let re = regexp::regexp_function().construct(&[pattern, Value::static_text(&[b'g' as u16])])?;
         let sym_ma = get(&re, &Value::Symbol(SYM_MATCH_ALL))?;
-        sym_ma.call_with_receiver(re, &[Value::text(&s)])
+        sym_ma.call_with_receiver(re, &[s])
     }).with_builtin_signature("matchAll", 1));
 
     p.insert_hidden(js("split"), Value::compiled_function(false, move |r, _, args| {

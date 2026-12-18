@@ -1259,7 +1259,7 @@ fn install_typed_array_methods(proto: &mut ObjectStorage) {
 
     install(proto, "subarray", 2, |receiver, _, args| {
         let source = require_typed_array(&receiver)?;
-        let len = source.validate()?;
+        let len = source.len();
         let start = super::rel_index(&argument(args, 0), len)?;
         let offset = source.byte_offset + start * source.kind.element_size();
         let mut ctor_args = vec![Value::ArrayBuffer(source.buffer.clone()), Value::Number(offset as f64)];
