@@ -8,6 +8,7 @@ rust-version = "1.98.1"
 ryu-js = "=1.0.4"
 num-bigint = "=0.4.8"
 regress = { version = "=0.12.0", features = ["utf16"] }
+icu_normalizer = "=2.3.0"
 temporal_rs = { version = "=0.2.6", default-features = false, features = ["std", "float64_representable_durations"] }
 timezone_provider = { version = "=0.2.6", default-features = false }
 

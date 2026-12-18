@@ -2735,7 +2735,12 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
     for name in ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"] {
         let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_INTRINSICS.with(|(prototype, _)| prototype.clone()));
         let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(Value::Object(parent)), ..ObjectStorage::default() }));
-        let body = move |_: Value, _: Value, args: &[Value]| {
+        let body = move |_: Value, new_target: Value, args: &[Value]| {
+            let prototype = if matches!(new_target, Value::Undefined) {
+                error_prototype(name)
+            } else {
+                new_target_prototype(&new_target, || error_prototype(name))?
+            };
             let message = match args.first() {
                 None | Some(Value::Undefined) => None,
                 Some(message) => Some(to_string(message.clone())?),
@@ -2747,7 +2752,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             } else {
                 None
             };
-            Ok(create_error(name, message, cause))
+            Ok(create_error_with_prototype(name, prototype, message, cause))
         };
         let mut properties = ObjectStorage::default();
         let name_value = Value::text_vec(name.encode_utf16().collect());
@@ -2766,7 +2771,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             parent: intrinsics.get("Error").cloned(),
             fixed_prototype: true,
             no_prototype: false,
-            allocates_receiver: false,
+            allocates_receiver: true,
             generator_kind: None,
             bound_target: None,
         }));
@@ -2828,11 +2833,17 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
 }
 
 fn create_error(name: &'static str, message: Option<Value>, cause: Option<Value>) -> Value {
+    create_error_with_prototype(name, error_prototype(name), message, cause)
+}
+
+fn error_prototype(name: &'static str) -> Value {
     let Value::Function(constructor) = error_constructor(name) else { unreachable!() };
-    let Some(Value::Object(prototype)) = constructor.properties.borrow().get(PROTOTYPE_KEY).cloned() else {
-        unreachable!("error intrinsics require their original prototype");
-    };
-    let mut storage = ObjectStorage { prototype: Some(Value::Object(prototype)), ..ObjectStorage::default() };
+    let prototype = constructor.properties.borrow().get(PROTOTYPE_KEY).cloned();
+    prototype.expect("error intrinsics require their original prototype")
+}
+
+fn create_error_with_prototype(name: &str, prototype: Value, message: Option<Value>, cause: Option<Value>) -> Value {
+    let mut storage = ObjectStorage { prototype: Some(prototype), ..ObjectStorage::default() };
     let mut stack: Vec<u16> = name.encode_utf16().collect();
     if let Some(message) = message {
         if let Value::Text(text) = &message && !text.is_empty() {
@@ -4848,8 +4859,6 @@ pub fn prepare_method(receiver: Value, name: &'static str) -> JsResult<MethodCal
         _ if matches!(name, "toLocaleString" | "__defineGetter__" | "__defineSetter__"
             | "__lookupGetter__" | "__lookupSetter__") => false,
         Value::Array(_) => !matches!(name, "join" | "toString" | "propertyIsEnumerable"),
-        Value::Text(_) => !matches!(name, "valueOf" | "toString" | "propertyIsEnumerable"
-            | "charAt" | "endsWith" | "includes" | "lastIndexOf" | "match" | "replaceAll" | "split"),
         _ => false,
     };
     if is_intrinsic {
@@ -6068,9 +6077,8 @@ fn json_revive(
                 visit(JsText::Owned(Rc::new(index.to_string().encode_utf16().collect())))?;
             }
         } else {
-            let Value::Array(keys) = object_keys(value.clone())? else { unreachable!() };
-            for index in 0..keys.len_int() {
-                let Some(Value::Text(key)) = keys.own_element(index as usize) else { unreachable!() };
+            for key in collect_own_property_keys(&value, false)? {
+                let Value::Text(key) = key else { unreachable!() };
                 visit(key)?;
             }
         }
@@ -6377,7 +6385,7 @@ impl JsonWriter {
 
     fn write(&mut self, holder: &Value, key: &Value) -> JsResult<bool> {
         let mut value = get(holder, key)?;
-        if value.is_object() {
+        if value.is_object() || matches!(value, Value::BigInt(_)) {
             let method = get(&value, &Value::static_text(&[116, 111, 74, 83, 79, 78]))?;
             if method.is_callable() {
                 value = method.call_with_receiver(value, std::slice::from_ref(key))?;
@@ -6394,11 +6402,13 @@ impl JsonWriter {
             value = match primitive {
                 Value::Number(_) => Value::Number(to_number(&value)?),
                 Value::Text(_) => to_string(value)?,
-                _ => primitive,
+                Value::Bool(_) | Value::BigInt(_) => primitive,
+                _ => value,
             };
         }
         match &value {
-            Value::Undefined | Value::Hole => return Ok(false),
+            Value::Undefined | Value::Hole | Value::Symbol(_) => return Ok(false),
+            Value::BigInt(_) => return Err(JsError::Thrown(Value::error("TypeError", "Cannot serialize a BigInt"))),
             _ if value.is_callable() => return Ok(false),
             Value::Text(text) => json_quote(text, &mut self.output),
             Value::Number(number) if !number.is_finite() => self.output.extend([110, 117, 108, 108]),
@@ -6437,10 +6447,7 @@ impl JsonWriter {
         } else {
             let keys = match &self.keys {
                 Some(keys) => keys.clone(),
-                None => {
-                    let Value::Array(keys) = object_keys(value.clone())? else { unreachable!() };
-                    (0..keys.len_int()).filter_map(|index| keys.own_element(index as usize)).collect()
-                }
+                None => collect_own_property_keys(&value, false)?,
             };
             self.output.push(123);
             let mut first = true;
@@ -7242,6 +7249,10 @@ fn math_sum_precise(args: &[Value]) -> JsResult<Value> {
     }
 
     let magnitude = total.magnitude();
+    // Sums above this bit length exceed binary64 even before rounding.
+    if magnitude.bits() > 2098 {
+        return Ok(Value::Number(if total.sign() == Sign::Minus { f64::NEG_INFINITY } else { f64::INFINITY }));
+    }
     let shift = magnitude.bits().saturating_sub(53);
     let mut significand = (magnitude >> shift).iter_u64_digits().next().unwrap_or(0);
     if shift > 0 && magnitude.bit(shift - 1)
@@ -7632,16 +7643,30 @@ fn make_math_object() -> Value {
         storage.insert_hidden(
             JsText::Owned(Rc::new("hypot".encode_utf16().collect())),
             Value::compiled_function(false, |_, _, args| {
-                let mut sum = 0.0f64;
-                let mut inf = false;
-                let mut nan = false;
-                for arg in args {
-                    let n = to_number(arg)?;
-                    if n.is_infinite() { inf = true; }
-                    else if n.is_nan() { nan = true; }
-                    else { sum = sum.hypot(n); }
+                let values = args.iter().map(to_number).collect::<JsResult<Vec<_>>>()?;
+                let scale = values.iter().fold(0.0f64, |scale, n| scale.max(n.abs()));
+                if scale.is_infinite() {
+                    return Ok(Value::Number(f64::INFINITY));
                 }
-                Ok(Value::Number(if inf { f64::INFINITY } else if nan { f64::NAN } else { sum }))
+                if values.iter().any(|n| n.is_nan()) {
+                    return Ok(Value::Number(f64::NAN));
+                }
+                if scale == 0.0 {
+                    return Ok(Value::Number(0.0));
+                }
+                if let [a, b] = values.as_slice() {
+                    return Ok(Value::Number(a.hypot(*b)));
+                }
+                let mut sum = 0.0;
+                let mut correction = 0.0;
+                for value in values {
+                    let scaled = value / scale;
+                    let term = scaled * scaled - correction;
+                    let next = sum + term;
+                    correction = (next - sum) - term;
+                    sum = next;
+                }
+                Ok(Value::Number(scale * sum.sqrt()))
             }).with_builtin_signature("hypot", 2),
         );
     }
@@ -8947,15 +8972,39 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     }).with_builtin_signature("toWellFormed", 0));
 
     p.insert_hidden(js("normalize"), Value::compiled_function(false, move |r, _, args| {
-        let s = str_this(r)?;
-        if let Some(form) = args.first().filter(|a| !matches!(a, Value::Undefined)) {
-            let f = to_string(form.clone())?.primitive_text()?;
-            let f_str = String::from_utf16_lossy(&f);
-            if !matches!(f_str.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-                return Err(JsError::Thrown(Value::error("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")));
+        use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+
+        let input = str_this(r)?;
+        let form = match argument(args, 0) {
+            Value::Undefined => "NFC".to_owned(),
+            value => String::from_utf16_lossy(&to_string(value)?.primitive_text()?),
+        };
+        let normalize: for<'a> fn(&'a [u16]) -> std::borrow::Cow<'a, [u16]> = match form.as_str() {
+            "NFC" => |input| ComposingNormalizerBorrowed::new_nfc().normalize_utf16(input),
+            "NFKC" => |input| ComposingNormalizerBorrowed::new_nfkc().normalize_utf16(input),
+            "NFD" => |input| DecomposingNormalizerBorrowed::new_nfd().normalize_utf16(input),
+            "NFKD" => |input| DecomposingNormalizerBorrowed::new_nfkd().normalize_utf16(input),
+            _ => return Err(JsError::Thrown(Value::error("RangeError", "Invalid Unicode normalization form"))),
+        };
+        // Unpaired surrogates are preserved and separate normalization runs.
+        let mut output = Vec::with_capacity(input.len());
+        let mut start = 0;
+        let mut index = 0;
+        while index < input.len() {
+            let unit = input[index];
+            if matches!(unit, 0xd800..=0xdbff) && matches!(input.get(index + 1), Some(0xdc00..=0xdfff)) {
+                index += 2;
+                continue;
             }
+            if matches!(unit, 0xd800..=0xdfff) {
+                output.extend_from_slice(&normalize(&input[start..index]));
+                output.push(unit);
+                start = index + 1;
+            }
+            index += 1;
         }
-        Ok(Value::text(&s))
+        output.extend_from_slice(&normalize(&input[start..]));
+        Ok(Value::text_vec(output))
     }).with_builtin_signature("normalize", 0));
 
     p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {
@@ -8965,7 +9014,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
             return matcher.call_with_receiver(re_arg, &[r]);
         }
         let s = to_string(r)?;
-        let re = regexp::regexp_function().construct(&[re_arg])?;
+        let re = regexp::regexp_create(re_arg)?;
         let sym_match = get(&re, &Value::Symbol(SYM_MATCH))?;
         sym_match.call_with_receiver(re, &[s])
     }).with_builtin_signature("match", 1));
@@ -9090,7 +9139,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
             return searcher.call_with_receiver(re_arg, &[r]);
         }
         let s = to_string(r)?;
-        let re = regexp::regexp_function().construct(&[re_arg])?;
+        let re = regexp::regexp_create(re_arg)?;
         let sym_search = get(&re, &Value::Symbol(SYM_SEARCH))?;
         sym_search.call_with_receiver(re, &[s])
     }).with_builtin_signature("search", 1));

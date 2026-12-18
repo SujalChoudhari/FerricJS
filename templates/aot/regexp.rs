@@ -44,6 +44,33 @@ fn parse_flags(flags: &str) -> JsResult<regress::Flags> {
 }
 
 pub fn make_regexp(pattern: &str, flags: &str) -> JsResult<Value> {
+    make_regexp_with_prototype(pattern, flags, regexp_prototype())
+}
+
+pub(super) fn regexp_create(pattern: Value) -> JsResult<Value> {
+    let pattern = regexp_pattern(pattern)?;
+    make_regexp(&pattern, "")
+}
+
+fn regexp_pattern(pattern: Value) -> JsResult<String> {
+    if matches!(pattern, Value::Undefined) {
+        return Ok(String::new());
+    }
+    let units = to_string(pattern)?.primitive_text()?;
+    let mut result = String::new();
+    for item in char::decode_utf16(units) {
+        match item {
+            Ok(ch) => result.push(ch),
+            Err(error) => {
+                use std::fmt::Write;
+                write!(result, "\\u{:04x}", error.unpaired_surrogate()).unwrap();
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn make_regexp_with_prototype(pattern: &str, flags: &str, prototype: Value) -> JsResult<Value> {
     let parsed_flags = parse_flags(flags)?;
     let invalid_pattern = |error| JsError::Thrown(Value::error("SyntaxError", format!("Invalid regular expression: {error}")));
     let regex = regress::Regex::with_flags(pattern, parsed_flags).map_err(invalid_pattern)?;
@@ -57,7 +84,7 @@ pub fn make_regexp(pattern: &str, flags: &str) -> JsResult<Value> {
         None
     };
     let mut props = ObjectStorage {
-        prototype: Some(regexp_prototype()),
+        prototype: Some(prototype),
         ..ObjectStorage::default()
     };
     props.insert_hidden(js_text("lastIndex"), Value::Number(0.0));
@@ -170,6 +197,46 @@ fn exec_regexp(re_val: &Value, input: &[u16]) -> JsResult<Value> {
     let arr = Value::array(items);
     set_property(&arr, &text_value("index"), Value::Number(m.start() as f64), false)?;
     set_property(&arr, &text_value("input"), Value::text_vec(input.to_vec()), false)?;
+    let named: Vec<_> = m.named_groups().collect();
+    let groups = if named.is_empty() {
+        Value::Undefined
+    } else {
+        let groups = super::object_create(Value::Null)?;
+        for (name, range) in &named {
+            let value = range.as_ref().map_or(Value::Undefined, |range| Value::text(&input[range.clone()]));
+            set_property(&groups, &text_value(name), value, true)?;
+        }
+        groups
+    };
+    set_property(&arr, &text_value("groups"), groups, true)?;
+    if re.flags.contains('d') {
+        let pair = |range: std::ops::Range<usize>| {
+            Value::array(vec![Value::Number(range.start as f64), Value::Number(range.end as f64)])
+        };
+        let mut values = vec![pair(m.range())];
+        values.extend(m.captures.iter().map(|range| range.clone().map_or(Value::Undefined, pair)));
+        let groups = if named.is_empty() {
+            Value::Undefined
+        } else {
+            let groups = super::object_create(Value::Null)?;
+            // Ask the matcher which capture each name selected, even when
+            // several captures have identical input ranges.
+            let mut indexed = m.clone();
+            for (index, capture) in indexed.captures.iter_mut().enumerate() {
+                if capture.is_some() {
+                    *capture = Some(index..index + 1);
+                }
+            }
+            for (name, capture) in indexed.named_groups() {
+                let value = capture.map_or(Value::Undefined, |capture| values[capture.start + 1].clone());
+                set_property(&groups, &text_value(name), value, true)?;
+            }
+            groups
+        };
+        let indices = Value::array(values);
+        set_property(&indices, &text_value("groups"), groups, true)?;
+        set_property(&arr, &text_value("indices"), indices, true)?;
+    }
     Ok(arr)
 }
 
@@ -327,126 +394,132 @@ fn make_regexp_intrinsics() -> (ObjectHandle, Value) {
         }).with_builtin_signature("[Symbol.search]", 1),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
-fn expand_replacement(
-    rs: &str,
-    s: &str,
-    m_start: usize,
-    m_end: usize,
-    captures: &[Option<std::ops::Range<usize>>],
-) -> String {
-    let mut out = String::with_capacity(rs.len());
-    let bytes = rs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'$' => { out.push('$'); i += 2; continue; }
-                b'&' => { out.push_str(&s[m_start..m_end]); i += 2; continue; }
-                b'`' => { out.push_str(&s[..m_start]); i += 2; continue; }
-                b'\'' => { out.push_str(&s[m_end..]); i += 2; continue; }
-                d @ b'0'..=b'9' => {
-                    let d1 = (d - b'0') as usize;
-                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                        let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
-                        if d2 >= 1 && d2 <= captures.len() {
-                            if let Some(Some(r)) = captures.get(d2 - 1) {
-                                out.push_str(&s[r.clone()]);
-                            }
-                            i += 3;
-                            continue;
-                        }
-                    }
-                    if d1 >= 1 && d1 <= captures.len() {
-                        if let Some(Some(r)) = captures.get(d1 - 1) {
-                            out.push_str(&s[r.clone()]);
-                        }
-                        i += 2;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let ch = rs[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_REPLACE,
         Value::compiled_function(false, |r, _, args| {
-            let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
+            require_object(&r)?;
+            let input = to_string(argument(args, 0))?;
+            let units = input.primitive_text()?;
             let replacer = argument(args, 1);
-            let Value::RegExp(re) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "requires RegExp"))); };
-            let global = re.flags.contains('g');
-            let repl_str = if replacer.is_callable() { None } else { Some(String::from_utf16_lossy(&to_string(replacer.clone())?.primitive_text()?)) };
-            let mut out = String::new();
-            let mut last_end = 0usize;
-            for m in re.regex.find_iter(&s) {
-                out.push_str(&s[last_end..m.start()]);
-                if let Some(ref rs) = repl_str {
-                    out.push_str(&expand_replacement(rs, &s, m.start(), m.end(), &m.captures));
-                } else {
-                    let mut cb_args = vec![Value::text_vec(s[m.range()].encode_utf16().collect())];
-                    for g in &m.captures {
-                        cb_args.push(g.as_ref().map_or(Value::Undefined, |gr| Value::text_vec(s[gr.clone()].encode_utf16().collect())));
-                    }
-                    cb_args.push(Value::Number(s[..m.start()].encode_utf16().count() as f64));
-                    cb_args.push(Value::text_vec(s.encode_utf16().collect()));
-                    let rep = replacer.clone().call(&cb_args)?;
-                    out.push_str(&String::from_utf16_lossy(&to_string(rep)?.primitive_text()?));
-                }
-                last_end = m.end();
-                if !global { break; }
+            let replacement = if replacer.is_callable() {
+                None
+            } else {
+                Some(to_string(replacer.clone())?.primitive_text()?)
+            };
+            let flags = to_string(get(&r, &text_value("flags"))?)?.primitive_text()?;
+            let global = flags.contains(&u16::from(b'g'));
+            let unicode = flags.contains(&u16::from(b'u')) || flags.contains(&u16::from(b'v'));
+            let last_index = text_value("lastIndex");
+            if global {
+                set_property(&r, &last_index, Value::Number(0.0), true)?;
             }
-            out.push_str(&s[last_end..]);
-            Ok(Value::text_vec(out.encode_utf16().collect()))
+            let mut matches = Vec::new();
+            loop {
+                let result = regexp_exec(&r, &input)?;
+                if matches!(result, Value::Null) {
+                    break;
+                }
+                if global && to_string(get(&result, &text_value("0"))?)?.primitive_text()?.is_empty() {
+                    let index = to_length(&get(&r, &last_index)?)?;
+                    set_property(&r, &last_index, Value::Number(advance_string_index(&units, index, unicode) as f64), true)?;
+                }
+                matches.push(result);
+                if !global {
+                    break;
+                }
+            }
+            let mut output = Vec::new();
+            let mut end = 0;
+            for result in matches {
+                let length = super::length_of_array_like(&result)?;
+                let matched = to_string(get(&result, &text_value("0"))?)?;
+                let matched_units = matched.primitive_text()?;
+                let index = to_number(&get(&result, &text_value("index"))?)?.trunc();
+                let start = index.clamp(0.0, units.len() as f64) as usize;
+                let mut captures = Vec::new();
+                for index in 1..length {
+                    let capture = get(&result, &Value::Number(index as f64))?;
+                    captures.push(if matches!(capture, Value::Undefined) { capture } else { to_string(capture)? });
+                }
+                let groups = get(&result, &text_value("groups"))?;
+                let substitution = if let Some(replacement) = &replacement {
+                    expand_replacement(replacement, &units, &matched_units, start, &captures, groups)?
+                } else {
+                    let mut args = vec![matched];
+                    args.extend(captures);
+                    args.push(Value::Number(start as f64));
+                    args.push(input.clone());
+                    if !matches!(groups, Value::Undefined) {
+                        args.push(groups);
+                    }
+                    to_string(replacer.clone().call(&args)?)?.primitive_text()?
+                };
+                if start >= end {
+                    output.extend_from_slice(&units[end..start]);
+                    output.extend(substitution);
+                    end = (start + matched_units.len()).min(units.len());
+                }
+            }
+            output.extend_from_slice(&units[end..]);
+            Ok(Value::text_vec(output))
         }).with_builtin_signature("[Symbol.replace]", 2),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_SPLIT,
         Value::compiled_function(false, |r, _, args| {
-            let s = String::from_utf16_lossy(&to_string(argument(args, 0))?.primitive_text()?);
-            let limit_arg = argument(args, 1);
-            let lim: usize = if matches!(limit_arg, Value::Undefined) {
-                usize::MAX
-            } else {
-                let n = to_number(&limit_arg)?;
-                if n.is_nan() || n.is_infinite() || n == 0.0 {
-                    0
-                } else {
-                    (n.trunc().rem_euclid(4294967296.0)) as usize
-                }
-            };
-            let Value::RegExp(re) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "requires RegExp"))); };
-            if lim == 0 {
+            require_object(&r)?;
+            let input = to_string(argument(args, 0))?;
+            let units = input.primitive_text()?;
+            let constructor = super::promise::species_constructor(&r, regexp_function())?;
+            let mut flags = to_string(get(&r, &text_value("flags"))?)?.primitive_text()?;
+            let unicode = flags.contains(&u16::from(b'u')) || flags.contains(&u16::from(b'v'));
+            if !flags.contains(&u16::from(b'y')) {
+                flags.push(u16::from(b'y'));
+            }
+            let splitter = constructor.construct(&[r, Value::text_vec(flags)])?;
+            let limit = match argument(args, 1) {
+                Value::Undefined => u32::MAX,
+                limit => super::to_u32(to_number(&limit)?),
+            } as usize;
+            if limit == 0 {
                 return Ok(Value::array(Vec::new()));
             }
-            if s.is_empty() {
-                return Ok(Value::array(if re.regex.find(&s).is_some() { Vec::new() } else { vec![Value::text(&[])] }));
+            if units.is_empty() {
+                let result = regexp_exec(&splitter, &input)?;
+                return Ok(Value::array(if matches!(result, Value::Null) { vec![input] } else { Vec::new() }));
             }
+            let last_index = text_value("lastIndex");
             let mut parts = Vec::new();
-            let mut last_end = 0usize;
-            for m in re.regex.find_iter(&s) {
-                if m.start() == m.end() && m.end() == last_end {
+            let mut end = 0;
+            let mut cursor = 0;
+            while cursor < units.len() {
+                set_property(&splitter, &last_index, Value::Number(cursor as f64), true)?;
+                let result = regexp_exec(&splitter, &input)?;
+                if matches!(result, Value::Null) {
+                    cursor = advance_string_index(&units, cursor, unicode);
                     continue;
                 }
-                if parts.len() >= lim { break; }
-                parts.push(Value::text_vec(s[last_end..m.start()].encode_utf16().collect()));
-                last_end = m.end();
-                if parts.len() >= lim { break; }
-                for g in &m.captures {
-                    parts.push(g.as_ref().map_or(Value::Undefined, |gr| Value::text_vec(s[gr.clone()].encode_utf16().collect())));
-                    if parts.len() >= lim { break; }
+                let next = to_length(&get(&splitter, &last_index)?)?.min(units.len());
+                if next == end {
+                    cursor = advance_string_index(&units, cursor, unicode);
+                    continue;
                 }
-                if parts.len() >= lim { break; }
+                parts.push(Value::text(&units[end.min(cursor)..cursor]));
+                end = next;
+                if parts.len() == limit {
+                    return Ok(Value::array(parts));
+                }
+                let length = super::length_of_array_like(&result)?;
+                for index in 1..length {
+                    parts.push(get(&result, &Value::Number(index as f64))?);
+                    if parts.len() == limit {
+                        return Ok(Value::array(parts));
+                    }
+                }
+                cursor = end;
             }
-            if parts.len() < lim {
-                parts.push(Value::text_vec(s[last_end..].encode_utf16().collect()));
-            }
+            parts.push(Value::text(&units[end..]));
             Ok(Value::array(parts))
         }).with_builtin_signature("[Symbol.split]", 2),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
@@ -507,29 +580,114 @@ fn expand_replacement(
     );
 
     let proto_handle = Rc::new(RefCell::new(proto));
-    let mut ctor = Value::compiled_function(true, |_, _, args| {
-        let pat_arg = argument(args, 0);
-        let flags_arg = argument(args, 1);
-        let pattern = if matches!(pat_arg, Value::Undefined) {
-            String::new()
-        } else if let Value::RegExp(re) = &pat_arg {
-            if matches!(flags_arg, Value::Undefined) {
-                return make_regexp(&re.pattern, &re.flags);
+    let ctor = Value::compiled_function(true, |_, new_target, args| {
+        let mut pattern = argument(args, 0);
+        let mut flags = argument(args, 1);
+        let is_regexp = super::is_regexp(&pattern)?;
+        if matches!(new_target, Value::Undefined) && is_regexp && matches!(flags, Value::Undefined)
+            && same_value(&get(&pattern, &Value::static_text(super::CONSTRUCTOR_KEY))?, &regexp_function())
+        {
+            return Ok(pattern);
+        }
+        if let Value::RegExp(re) = &pattern {
+            if matches!(flags, Value::Undefined) {
+                flags = text_value(&re.flags);
             }
-            re.pattern.clone()
+            pattern = text_value(&re.pattern);
+        } else if is_regexp {
+            let source = get(&pattern, &text_value("source"))?;
+            if matches!(flags, Value::Undefined) {
+                flags = get(&pattern, &text_value("flags"))?;
+            }
+            pattern = source;
+        }
+        let prototype = if matches!(new_target, Value::Undefined) {
+            regexp_prototype()
         } else {
-            String::from_utf16_lossy(&to_string(pat_arg)?.primitive_text()?)
+            super::new_target_prototype(&new_target, regexp_prototype)?
         };
-        let flags = if matches!(flags_arg, Value::Undefined) {
+        let pattern = regexp_pattern(pattern)?;
+        let flags = if matches!(flags, Value::Undefined) {
             String::new()
         } else {
-            String::from_utf16_lossy(&to_string(flags_arg)?.primitive_text()?)
+            String::from_utf16_lossy(&to_string(flags)?.primitive_text()?)
         };
-        make_regexp(&pattern, &flags)
-    }).with_builtin_signature("RegExp", 2);
-    if let Value::Function(f) = &mut ctor {
+        make_regexp_with_prototype(&pattern, &flags, prototype)
+    }).with_self_allocating_constructor().with_builtin_signature("RegExp", 2);
+    if let Value::Function(f) = &ctor {
         f.properties.borrow_mut().define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+    }
+    if let Value::Function(f) = &ctor {
+        f.properties.borrow_mut().symbols.get_or_insert_with(Default::default).define_accessor(
+            super::SYM_SPECIES,
+            Accessor {
+                getter: Value::compiled_function(false, |receiver, _, _| Ok(receiver))
+                    .with_builtin_signature("get [Symbol.species]", 0),
+                setter: Value::Undefined,
+            },
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
+}
+
+fn expand_replacement(
+    replacement: &[u16], input: &[u16], matched: &[u16], start: usize,
+    captures: &[Value], groups: Value,
+) -> JsResult<Vec<u16>> {
+    let groups = if matches!(groups, Value::Undefined) { None } else { Some(super::object_receiver(groups)?) };
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < replacement.len() {
+        if replacement[index] == 36 {
+            let tail = &replacement[index + 1..];
+            match tail.first() {
+                Some(36) => output.push(36),
+                Some(38) => output.extend_from_slice(matched),
+                Some(96) => output.extend_from_slice(&input[..start]),
+                Some(39) => output.extend_from_slice(&input[(start + matched.len()).min(input.len())..]),
+                Some(digit @ 48..=57) => {
+                    let mut number = usize::from(digit - 48);
+                    let mut width = 1;
+                    if let Some(second @ 48..=57) = tail.get(1) {
+                        let candidate = number * 10 + usize::from(second - 48);
+                        if candidate > 0 && candidate <= captures.len() {
+                            number = candidate;
+                            width = 2;
+                        }
+                    }
+                    if number > 0 && number <= captures.len() {
+                        if let Value::Text(text) = &captures[number - 1] {
+                            output.extend_from_slice(text);
+                        }
+                        index += 1 + width;
+                        continue;
+                    }
+                    output.push(36);
+                    index += 1;
+                    continue;
+                }
+                Some(60) if groups.is_some() && tail.contains(&62) => {
+                    let end = tail.iter().position(|&unit| unit == 62).unwrap();
+                    let capture = get(groups.as_ref().unwrap(), &Value::text(&tail[1..end]))?;
+                    if !matches!(capture, Value::Undefined) {
+                        output.extend(to_string(capture)?.primitive_text()?);
+                    }
+                    index += end + 2;
+                    continue;
+                }
+                _ => {
+                    output.push(36);
+                    index += 1;
+                    continue;
+                }
+            }
+            index += 2;
+        } else {
+            output.push(replacement[index]);
+            index += 1;
+        }
+    }
+    Ok(output)
 }

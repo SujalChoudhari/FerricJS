@@ -488,8 +488,9 @@ fn buffer_transfer(receiver: Value, args: &[Value], preserve_resizability: bool,
         return Err(buffer_range_error("New length exceeds maxByteLength"));
     }
     let prototype = array_buffer_prototype();
-    resize_buffer_bytes(&mut source.bytes.borrow_mut(), length)?;
-    let bytes = source.bytes.take();
+    let mut source_bytes = source.bytes.borrow_mut();
+    resize_buffer_bytes(&mut source_bytes, length)?;
+    let bytes = std::mem::take(&mut *source_bytes);
     source.detached.set(true);
     Ok(buffer_from_bytes(bytes, max, false, immutable, prototype))
 }
@@ -851,9 +852,6 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
         } else {
             array_buffer_prototype()
         };
-        if max_byte_length.is_some_and(|max| max > MAX_BUFFER_BYTES) {
-            return Err(buffer_range_error("ArrayBuffer exceeds the allocation limit"));
-        }
         allocate_buffer(byte_len, max_byte_length, shared, false, prototype)
     }).with_self_allocating_constructor().with_builtin_signature(name, 1);
 

@@ -22,11 +22,21 @@ pub struct SetData {
 
 #[derive(Clone)]
 pub enum WeakTarget {
+    Error(Weak<RefCell<ObjectStorage>>),
+    RegExp(Weak<super::regexp::RegExpData>),
+    Date(Weak<super::date::DateData>),
+    WeakSet(Weak<RefCell<WeakSetData>>),
+    WeakMap(Weak<RefCell<WeakMapData>>),
+    WeakRef(Weak<WeakRefData>),
+    FinalizationRegistry(Weak<FinalizationRegistryData>),
+    Namespace(Weak<Vec<(JsText, super::Binding)>>),
+    Temporal(Weak<super::temporal::TemporalData>),
     Symbol(u64),
     Object(Weak<RefCell<ObjectStorage>>),
     Array(Weak<ArrayData>),
     Callable(Weak<super::Callable>),
     Proxy(Weak<ProxyData>),
+    Promise(Weak<promise::PromiseInner>),
     ArrayBuffer(Weak<ArrayBufferData>),
     TypedArray(Weak<TypedArrayDataAlias>),
     DataView(Weak<super::typed_array::DataViewData>),
@@ -46,10 +56,20 @@ impl WeakTarget {
     pub fn from_value(value: &Value) -> JsResult<Self> {
         match value {
             Value::Symbol(id) if !super::is_registered_symbol(*id) => Ok(Self::Symbol(*id)),
-            Value::Object(o) | Value::Error(o) => Ok(Self::Object(Rc::downgrade(o))),
+            Value::Object(o) => Ok(Self::Object(Rc::downgrade(o))),
+            Value::Error(target) => Ok(Self::Error(Rc::downgrade(target))),
+            Value::RegExp(target) => Ok(Self::RegExp(Rc::downgrade(target))),
+            Value::Date(target) => Ok(Self::Date(Rc::downgrade(target))),
+            Value::WeakSet(target) => Ok(Self::WeakSet(Rc::downgrade(target))),
+            Value::WeakMap(target) => Ok(Self::WeakMap(Rc::downgrade(target))),
+            Value::WeakRef(target) => Ok(Self::WeakRef(Rc::downgrade(target))),
+            Value::FinalizationRegistry(target) => Ok(Self::FinalizationRegistry(Rc::downgrade(target))),
+            Value::Namespace(target) => Ok(Self::Namespace(Rc::downgrade(target))),
+            Value::Temporal(target) => Ok(Self::Temporal(Rc::downgrade(target))),
             Value::Array(a) => Ok(Self::Array(Rc::downgrade(&a.0))),
             Value::Function(f) => Ok(Self::Callable(Rc::downgrade(f))),
             Value::Proxy(p) => Ok(Self::Proxy(Rc::downgrade(p))),
+            Value::Promise(p) => Ok(Self::Promise(Rc::downgrade(&p.0))),
             Value::ArrayBuffer(b) => Ok(Self::ArrayBuffer(Rc::downgrade(b))),
             Value::TypedArray(t) => Ok(Self::TypedArray(Rc::downgrade(t))),
             Value::DataView(d) => Ok(Self::DataView(Rc::downgrade(d))),
@@ -63,9 +83,19 @@ impl WeakTarget {
         let address = match self {
             Self::Symbol(id) => return WeakTargetId::Symbol(*id),
             Self::Object(w) => w.as_ptr() as usize,
+            Self::Error(w) => w.as_ptr() as usize,
+            Self::RegExp(w) => w.as_ptr() as usize,
+            Self::Date(w) => w.as_ptr() as usize,
+            Self::WeakSet(w) => w.as_ptr() as usize,
+            Self::WeakMap(w) => w.as_ptr() as usize,
+            Self::WeakRef(w) => w.as_ptr() as usize,
+            Self::FinalizationRegistry(w) => w.as_ptr() as usize,
+            Self::Namespace(w) => w.as_ptr() as usize,
+            Self::Temporal(w) => w.as_ptr() as usize,
             Self::Array(w) => w.as_ptr() as usize,
             Self::Callable(w) => w.as_ptr() as usize,
             Self::Proxy(w) => w.as_ptr() as usize,
+            Self::Promise(w) => w.as_ptr() as usize,
             Self::ArrayBuffer(w) => w.as_ptr() as usize,
             Self::TypedArray(w) => w.as_ptr() as usize,
             Self::DataView(w) => w.as_ptr() as usize,
@@ -79,9 +109,19 @@ impl WeakTarget {
         match self {
             Self::Symbol(_) => true,
             Self::Object(w) => w.strong_count() > 0,
+            Self::Error(w) => w.strong_count() > 0,
+            Self::RegExp(w) => w.strong_count() > 0,
+            Self::Date(w) => w.strong_count() > 0,
+            Self::WeakSet(w) => w.strong_count() > 0,
+            Self::WeakMap(w) => w.strong_count() > 0,
+            Self::WeakRef(w) => w.strong_count() > 0,
+            Self::FinalizationRegistry(w) => w.strong_count() > 0,
+            Self::Namespace(w) => w.strong_count() > 0,
+            Self::Temporal(w) => w.strong_count() > 0,
             Self::Array(w) => w.strong_count() > 0,
             Self::Callable(w) => w.strong_count() > 0,
             Self::Proxy(w) => w.strong_count() > 0,
+            Self::Promise(w) => w.strong_count() > 0,
             Self::ArrayBuffer(w) => w.strong_count() > 0,
             Self::TypedArray(w) => w.strong_count() > 0,
             Self::DataView(w) => w.strong_count() > 0,
@@ -94,9 +134,19 @@ impl WeakTarget {
         match self {
             Self::Symbol(id) => Some(Value::Symbol(*id)),
             Self::Object(w) => w.upgrade().map(Value::Object),
+            Self::Error(w) => w.upgrade().map(Value::Error),
+            Self::RegExp(w) => w.upgrade().map(Value::RegExp),
+            Self::Date(w) => w.upgrade().map(Value::Date),
+            Self::WeakSet(w) => w.upgrade().map(Value::WeakSet),
+            Self::WeakMap(w) => w.upgrade().map(Value::WeakMap),
+            Self::WeakRef(w) => w.upgrade().map(Value::WeakRef),
+            Self::FinalizationRegistry(w) => w.upgrade().map(Value::FinalizationRegistry),
+            Self::Namespace(w) => w.upgrade().map(Value::Namespace),
+            Self::Temporal(w) => w.upgrade().map(Value::Temporal),
             Self::Array(w) => w.upgrade().map(|a| Value::Array(super::ArrayHandle(a))),
             Self::Callable(w) => w.upgrade().map(Value::Function),
             Self::Proxy(w) => w.upgrade().map(Value::Proxy),
+            Self::Promise(w) => w.upgrade().map(|p| Value::Promise(promise::PromiseHandle(p))),
             Self::ArrayBuffer(w) => w.upgrade().map(Value::ArrayBuffer),
             Self::TypedArray(w) => w.upgrade().map(Value::TypedArray),
             Self::DataView(w) => w.upgrade().map(Value::DataView),
@@ -943,24 +993,27 @@ fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakSet requires 'new'")));
         }
-        let ws = Rc::new(RefCell::new(WeakSetData {
+        let prototype = super::new_target_prototype(&new_target, weakset_prototype)?;
+        let set = Value::WeakSet(Rc::new(RefCell::new(WeakSetData {
             entries: Vec::new(),
-            properties: RefCell::new(ObjectStorage { prototype: Some(weakset_prototype()), ..ObjectStorage::default() }),
-        }));
+            properties: RefCell::new(ObjectStorage { prototype: Some(prototype), ..ObjectStorage::default() }),
+        })));
         let init = argument(args, 0);
         if !matches!(init, Value::Undefined | Value::Null) {
+            let adder = super::get(&set, &Value::Text(js_text("add")))?;
+            if !adder.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "WeakSet add is not callable")));
+            }
             let mut iter = get_iterator(&init)?;
-            while let Some(v) = iter.step()? {
-                let target = WeakTarget::from_value(&v)?;
-                let id = target.identity();
-                let mut s = ws.borrow_mut();
-                if !s.entries.iter().any(|k| k.identity() == id) {
-                    s.entries.push(target);
+            while let Some(value) = iter.step()? {
+                if let Err(error) = adder.clone().call_with_receiver(set.clone(), &[value]) {
+                    let _ = iter.close();
+                    return Err(error);
                 }
             }
         }
-        Ok(Value::WeakSet(ws))
-    }).with_builtin_signature("WeakSet", 0);
+        Ok(set)
+    }).with_self_allocating_constructor().with_builtin_signature("WeakSet", 0);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -1016,11 +1069,12 @@ fn make_weakref_intrinsics() -> (ObjectHandle, Value) {
             return Err(JsError::Thrown(Value::error("TypeError", "Constructor WeakRef requires 'new'")));
         }
         let target = WeakTarget::from_value(&argument(args, 0))?;
+        let prototype = super::new_target_prototype(&new_target, weakref_prototype)?;
         Ok(Value::WeakRef(Rc::new(WeakRefData {
             target,
-            properties: RefCell::new(ObjectStorage { prototype: Some(weakref_prototype()), ..ObjectStorage::default() }),
+            properties: RefCell::new(ObjectStorage { prototype: Some(prototype), ..ObjectStorage::default() }),
         })))
-    }).with_builtin_signature("WeakRef", 1);
+    }).with_self_allocating_constructor().with_builtin_signature("WeakRef", 1);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
