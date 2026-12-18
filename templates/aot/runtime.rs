@@ -1642,6 +1642,7 @@ pub fn global_this() -> Value {
                     ("Iterator", extras::iterator_function()),
                     ("DisposableStack", extras::disposable_stack_function()),
                     ("AsyncDisposableStack", extras::async_disposable_stack_function()),
+                    ("Temporal", temporal::temporal_object()),
                     ("AggregateError", date::aggregate_error_constructor()),
                     ("SuppressedError", date::suppressed_error_constructor()),
                     ("parseInt", parse_int_function()),
@@ -7681,6 +7682,30 @@ fn make_math_object() -> Value {
                 }).with_builtin_signature(name, 1),
             );
         }
+        storage.insert_hidden(
+            JsText::Owned(Rc::new("random".encode_utf16().collect())),
+            Value::compiled_function(false, |_, _, _| {
+                thread_local! {
+                    static RNG: Cell<u64> = Cell::new({
+                        let ns = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0x9e3779b97f4a7c15);
+                        if ns == 0 { 0x9e3779b97f4a7c15 } else { ns }
+                    });
+                }
+                let val = RNG.with(|cell| {
+                    let mut x = cell.get();
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    cell.set(x);
+                    let r = x.wrapping_mul(0x2545F4914F6CDD1D);
+                    ((r >> 11) as f64) * (1.0 / 9007199254740992.0)
+                });
+                Ok(Value::Number(val))
+            }).with_builtin_signature("random", 0),
+        );
         storage.insert_hidden(
             JsText::Owned(Rc::new("sumPrecise".encode_utf16().collect())),
             Value::function(math_sum_precise).with_builtin_signature("sumPrecise", 1),
