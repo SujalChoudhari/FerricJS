@@ -75,7 +75,9 @@ pub enum Op {
     GetProp(u16),
     GetElem,
     SetProp(u16),
+    DefineLiteralProp(u16),
     SetElem,
+    DeleteElem,
     Call(u16),
     CallMethod(u16, u16),
     New(u16),
@@ -357,12 +359,12 @@ impl VmFrame {
                 Op::Eq => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(Value::Bool(loose_eq(&l, &r)?));
+                    self.stack.push(Value::Bool(runtime::loose_equal(&l, &r)?));
                 }
                 Op::Ne => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(Value::Bool(!loose_eq(&l, &r)?));
+                    self.stack.push(Value::Bool(!runtime::loose_equal(&l, &r)?));
                 }
                 Op::StrictEq => {
                     let r = self.pop();
@@ -432,12 +434,22 @@ impl VmFrame {
                     let res = runtime::set_property(&obj, &key, val, bc.strict)?;
                     self.stack.push(res);
                 }
+                Op::DefineLiteralProp(idx) => {
+                    let value = self.pop();
+                    let object = self.pop();
+                    runtime::define_literal_property(&object, runtime::property_key(Value::text(&names[idx as usize]))?, value, true)?;
+                }
                 Op::SetElem => {
                     let val = self.pop();
                     let key = self.pop();
                     let obj = self.pop();
                     let res = runtime::set_property(&obj, &key, val, bc.strict)?;
                     self.stack.push(res);
+                }
+                Op::DeleteElem => {
+                    let key = self.pop();
+                    let target = self.pop();
+                    self.stack.push(runtime::delete_property(target, key, bc.strict)?);
                 }
                 Op::Call(argc) => {
                     let start = self.stack.len().saturating_sub(argc as usize);
@@ -525,21 +537,6 @@ fn strict_eq(l: &Value, r: &Value) -> bool {
     }
 }
 
-fn loose_eq(l: &Value, r: &Value) -> JsResult<bool> {
-    if std::mem::discriminant(l) == std::mem::discriminant(r) {
-        return Ok(strict_eq(l, r));
-    }
-    match (l, r) {
-        (Value::Undefined | Value::Hole, Value::Null)
-        | (Value::Null, Value::Undefined | Value::Hole) => Ok(true),
-        (Value::Number(_), Value::Text(_))
-        | (Value::Text(_), Value::Number(_))
-        | (Value::Bool(_), _)
-        | (_, Value::Bool(_)) => Ok(l.number()? == r.number()?),
-        _ => Ok(false),
-    }
-}
-
 fn load_global(name: &[u16]) -> JsResult<Value> {
     let g = runtime::global_this();
     let key = Value::text(name);
@@ -592,38 +589,16 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
         "ReferenceError" => Some(runtime::error_constructor("ReferenceError")),
         "SyntaxError" => Some(runtime::error_constructor("SyntaxError")),
         "RangeError" => Some(runtime::error_constructor("RangeError")),
-        "Promise" => {
-            let ctor = Value::compiled_function(true, |_, _, args| {
-                runtime::promise::construct(args.first().cloned().unwrap_or(Value::Undefined))
-            });
-            let resolve_fn = Value::compiled_function(false, |_, _, args| {
-                Ok(runtime::promise::resolved(args.first().cloned().unwrap_or(Value::Undefined)))
-            });
-            let reject_fn = Value::compiled_function(false, |_, _, args| {
-                Ok(runtime::promise::rejected(args.first().cloned().unwrap_or(Value::Undefined)))
-            });
-            let _ = runtime::set(&ctor, &Value::text(&"resolve".encode_utf16().collect::<Vec<_>>()), resolve_fn);
-            let _ = runtime::set(&ctor, &Value::text(&"reject".encode_utf16().collect::<Vec<_>>()), reject_fn);
-            Some(ctor)
-        }
+        "Promise" => Some(runtime::promise::promise_function()),
         "parseInt" => Some(Value::compiled_function(false, |_, _, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
             let r = args.get(1).cloned();
             Ok(Value::Number(runtime::parse_int(v, r)?))
         })),
-        "Number" => Some(Value::compiled_function(false, |_, _, args| {
-            Ok(Value::Number(
-                args.first().cloned().unwrap_or(Value::Number(0.0)).number()?,
-            ))
-        })),
-        "String" => Some(Value::compiled_function(false, |_, _, args| {
-            runtime::to_string(args.first().cloned().unwrap_or(Value::text(&[])))
-        })),
-        "Boolean" => Some(Value::compiled_function(false, |_, _, args| {
-            Ok(Value::Bool(is_truthy(
-                args.first().unwrap_or(&Value::Undefined),
-            )))
-        })),
+        "Number" => Some(runtime::number_function()),
+        "String" => Some(runtime::string_function()),
+        "Boolean" => Some(runtime::boolean_function()),
+        "Object" => Some(runtime::object_function()),
         "Array" => Some(Value::compiled_function(true, |_, _, args| {
             runtime::array_new(args.to_vec())
         })),
@@ -638,38 +613,7 @@ fn lookup_builtin(name: &[u16]) -> Option<Value> {
             let _ = runtime::set(&obj, &Value::text(&"log".encode_utf16().collect::<Vec<_>>()), log);
             Some(obj)
         }
-        "Math" => {
-            let obj = Value::object();
-            let floor = Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Number(args.first().unwrap_or(&Value::Undefined).number()?.floor()))
-            });
-            let abs = Value::compiled_function(false, |_, _, args| {
-                Ok(Value::Number(args.first().unwrap_or(&Value::Undefined).number()?.abs()))
-            });
-            let max = Value::compiled_function(false, |_, _, args| {
-                let mut m = f64::NEG_INFINITY;
-                for a in args {
-                    let n = a.number()?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
-                    if n > m { m = n; }
-                }
-                Ok(Value::Number(m))
-            });
-            let min = Value::compiled_function(false, |_, _, args| {
-                let mut m = f64::INFINITY;
-                for a in args {
-                    let n = a.number()?;
-                    if n.is_nan() { return Ok(Value::Number(f64::NAN)); }
-                    if n < m { m = n; }
-                }
-                Ok(Value::Number(m))
-            });
-            let _ = runtime::set(&obj, &Value::text(&"floor".encode_utf16().collect::<Vec<_>>()), floor);
-            let _ = runtime::set(&obj, &Value::text(&"abs".encode_utf16().collect::<Vec<_>>()), abs);
-            let _ = runtime::set(&obj, &Value::text(&"max".encode_utf16().collect::<Vec<_>>()), max);
-            let _ = runtime::set(&obj, &Value::text(&"min".encode_utf16().collect::<Vec<_>>()), min);
-            Some(obj)
-        }
+        "Math" => Some(runtime::math_object()),
         _ => None,
     }
 }
@@ -686,6 +630,12 @@ pub fn make_callable(bc: Rc<Bytecode>, bindings: Vec<Binding>) -> Value {
         }
         exec_bytecode(bc.clone(), this, args, bindings.clone())
     });
+    let fn_val = match kind {
+        FunctionKind::Normal => fn_val,
+        FunctionKind::Async => fn_val.with_function_kind_prototype(true, false),
+        FunctionKind::Generator => fn_val.with_function_kind_prototype(false, true),
+        FunctionKind::AsyncGenerator => fn_val.with_function_kind_prototype(true, true),
+    };
     if let Some(src) = source {
         let to_str = Value::compiled_function(false, move |_, _, _| {
             Ok(Value::text_vec(src.encode_utf16().collect()))
@@ -910,13 +860,13 @@ fn exec_sync_fast(
                 sp -= 1;
                 let r = std::mem::replace(&mut stack[sp], Value::Undefined);
                 let l = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
-                stack[sp - 1] = Value::Bool(loose_eq(&l, &r)?);
+                stack[sp - 1] = Value::Bool(runtime::loose_equal(&l, &r)?);
             }
             Op::Ne => {
                 sp -= 1;
                 let r = std::mem::replace(&mut stack[sp], Value::Undefined);
                 let l = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
-                stack[sp - 1] = Value::Bool(!loose_eq(&l, &r)?);
+                stack[sp - 1] = Value::Bool(!runtime::loose_equal(&l, &r)?);
             }
             Op::StrictEq => {
                 sp -= 1;
@@ -989,11 +939,23 @@ fn exec_sync_fast(
                 let key = Value::text(&names[idx as usize]);
                 stack[sp - 1] = runtime::set_property(&stack[sp - 1], &key, val, bc.strict)?;
             }
+            Op::DefineLiteralProp(idx) => {
+                sp -= 2;
+                let object = std::mem::replace(&mut stack[sp], Value::Undefined);
+                let value = std::mem::replace(&mut stack[sp + 1], Value::Undefined);
+                runtime::define_literal_property(&object, runtime::property_key(Value::text(&names[idx as usize]))?, value, true)?;
+            }
             Op::SetElem => {
                 sp -= 2;
                 let val = std::mem::replace(&mut stack[sp + 1], Value::Undefined);
                 let key = std::mem::replace(&mut stack[sp], Value::Undefined);
                 stack[sp - 1] = runtime::set_property(&stack[sp - 1], &key, val, bc.strict)?;
+            }
+            Op::DeleteElem => {
+                sp -= 1;
+                let key = std::mem::replace(&mut stack[sp], Value::Undefined);
+                let target = std::mem::replace(&mut stack[sp - 1], Value::Undefined);
+                stack[sp - 1] = runtime::delete_property(target, key, bc.strict)?;
             }
             Op::Call(argc) => {
                 let start = sp - argc as usize;
@@ -2084,8 +2046,7 @@ mod compiler {
                         let name_idx = self.intern_name(&name);
                         self.ops.push(Op::Dup);
                         self.compile_expr(val)?;
-                        self.ops.push(Op::SetProp(name_idx));
-                        self.ops.push(Op::Pop);
+                        self.ops.push(Op::DefineLiteralProp(name_idx));
                     }
                 }
                 Expression::PropertyAccess(PropertyAccess::Simple(prop)) => {
@@ -2196,6 +2157,9 @@ mod compiler {
         }
 
         fn compile_unary(&mut self, u: &Unary) -> Result<(), String> {
+            if u.op() == UnaryOp::Delete {
+                return self.compile_delete(u.target());
+            }
             self.compile_expr(u.target())?;
             let op = match u.op() {
                 UnaryOp::Minus => Op::Neg,
@@ -2211,6 +2175,36 @@ mod compiler {
                 _ => return Err("unsupported unary op".into()),
             };
             self.ops.push(op);
+            Ok(())
+        }
+
+        fn compile_delete(&mut self, mut target: &Expression) -> Result<(), String> {
+            while let Expression::Parenthesized(parenthesized) = target {
+                target = parenthesized.expression();
+            }
+            match target {
+                Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
+                    self.compile_expr(property.target())?;
+                    match property.field() {
+                        PropertyAccessField::Const(name) => {
+                            let key = self.interner.resolve_expect(name.sym()).utf16().to_vec();
+                            let slot = self.add_const(ConstVal::Text(key));
+                            self.ops.push(Op::LoadConst(slot));
+                        }
+                        PropertyAccessField::Expr(key) => self.compile_expr(key)?,
+                    }
+                    self.ops.push(Op::DeleteElem);
+                    return Ok(());
+                }
+                Expression::Identifier(_) | Expression::Optional(_) | Expression::PropertyAccess(_) =>
+                    return Err("unsupported delete reference in FerricVM".into()),
+                _ => {
+                    self.compile_expr(target)?;
+                    self.ops.push(Op::Pop);
+                }
+            }
+            let slot = self.add_const(ConstVal::Bool(true));
+            self.ops.push(Op::LoadConst(slot));
             Ok(())
         }
 

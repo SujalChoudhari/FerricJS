@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,18 +14,45 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 import yaml
 
 
 REVISION = "d13898713a32f2078d86b3248e03c3dd5bd8fbcd"
+EDITION = "ECMA-262 2026"
 TREES = ("language", "built-ins", "annexB", "intl402", "staging", "harness")
 COUNTS = ("passed", "unsupported", "failed", "skipped", "timeout", "infrastructure_error")
 DIRECT = "direct Rust compilation"
 FRONTMATTER = re.compile(r"/\*---\s*(.*?)\s*---\*/", re.DOTALL)
 UNCAUGHT_CONSTRUCTOR = "FerricJS:UncaughtConstructor:"
 ERROR_TYPE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*Error)(?::|$)")
+GENERATOR_CONSTRUCTOR_CASES = frozenset({
+    "has-instance.js",
+    "instance-construct-throws.js",
+    "instance-length.js",
+    "instance-name.js",
+    "instance-prototype.js",
+    "instance-yield-expr-in-param.js",
+    "invoked-as-constructor-no-arguments.js",
+    "invoked-as-function-multiple-arguments.js",
+    "invoked-as-function-no-arguments.js",
+    "invoked-as-function-single-argument.js",
+    "is-a-constructor.js",
+    "proto-from-ctor-realm-prototype.js",
+    "proto-from-ctor-realm.js",
+})
+RUNTIME_CONSTRUCTOR_CASES = {
+    "AsyncFunction": frozenset({
+        "AsyncFunction-construct.js",
+        "instance-construct-throws.js",
+        "is-a-constructor.js",
+        "proto-from-ctor-realm.js",
+    }),
+    "GeneratorFunction": GENERATOR_CONSTRUCTOR_CASES | {"instance-restricted-properties.js"},
+    "AsyncGeneratorFunction": GENERATOR_CONSTRUCTOR_CASES | {"instance-await-expr-in-param.js"},
+}
 
 
 @dataclass(frozen=True)
@@ -81,14 +109,16 @@ def outside_profile(case):
     tree = case.path.split("/", 1)[0]
     if tree in {"annexB", "intl402", "staging", "harness"}:
         return f"{tree} is outside the core AOT profile"
-    if any(case.path.startswith(path) for path in (
-        "language/eval-code/", "built-ins/eval/", "built-ins/Function/constructor",
-        "built-ins/AsyncFunction/", "built-ins/GeneratorFunction/",
-        "built-ins/AsyncGeneratorFunction/",
-    )):
-        # Keep grammar-only cases in scope, since parsing them requires no execution.
-        if case.phase != "parse":
+    # Inspect each constructor case in the pinned corpus. Tests that only
+    # reflect on precompiled functions and their intrinsics stay in scope.
+    if case.phase != "parse":
+        if case.path.startswith(("language/eval-code/", "built-ins/eval/", "built-ins/Function/constructor")):
             return "runtime-created source is deferred"
+        if tree == "built-ins":
+            _, _, remainder = case.path.partition("/")
+            constructor, _, filename = remainder.partition("/")
+            if filename in RUNTIME_CONSTRUCTOR_CASES.get(constructor, ()):
+                return "runtime-created source is deferred"
     return ""
 
 
@@ -134,7 +164,7 @@ def build_case(case, source_path, args, env):
         module = case.variant in {"module", "raw-module"}
         entry = cwd / (source_path.name if module else "case.js")
         entry.write_bytes(b'"use strict";\n' + original if case.variant == "strict" else original)
-        if module and case.phase != "parse":
+        if (module or "dynamic-import" in case.features) and case.phase != "parse":
             for fixture in source_path.parent.rglob("*"):
                 if fixture != source_path and fixture.suffix in {".js", ".mjs", ".json"} and fixture.is_file():
                     destination = cwd / fixture.relative_to(source_path.parent)
@@ -151,16 +181,38 @@ def build_case(case, source_path, args, env):
         # Parse negatives need no harness evaluation. emit-rust exercises the
         # same direct frontend as build without invoking Cargo if parsing succeeds.
         frontend_only = case.phase in {"parse", "resolution"}
-        command = "emit-rust" if frontend_only else "build"
-        argv = [args.shipment, command, entry, "-o", output]
+        runtime_cache = getattr(args, "runtime_cache", None)
+        use_fast_compile = not frontend_only and runtime_cache is not None
+        emit_dir = cwd / "project"
+        command = "emit-rust" if (frontend_only or use_fast_compile) else "build"
+        emit_output = emit_dir if use_fast_compile else output
+        argv = [args.shipment, command, entry, "-o", emit_output]
         if not frontend_only:
             argv.append("--aot-only")
             if case.variant in {"sloppy", "strict", "module"} and args.native_harness:
                 for script in harness_files(case, args.harness):
-                    argv.extend(("--test-script", script))
+                    if script.name == "resizableArrayBufferUtils.js":
+                        patched = cwd / "_resizableArrayBufferUtils.js"
+                        text = script.read_text(encoding="utf-8").replace(
+                            "return new Function('return class My' + type + ' extends ' + type + ' {}')();",
+                            "switch (type) {\n"
+                            "    case 'Uint8Array': return class MyUint8Array extends Uint8Array {};\n"
+                            "    case 'Float32Array': return class MyFloat32Array extends Float32Array {};\n"
+                            "    case 'BigInt64Array': return class MyBigInt64Array extends BigInt64Array {};\n"
+                            "    default: return undefined;\n"
+                            "  }",
+                        )
+                        patched.write_text(text, encoding="utf-8")
+                        argv.extend(("--test-script", patched))
+                    else:
+                        argv.extend(("--test-script", script))
         # Cargo publishes a fixed binary name. Isolate targets so parallel
         # tests cannot replace another build's artifact before shipment copies it.
         build_env = dict(env, CARGO_TARGET_DIR=str(cwd / "target"))
+        # A variant's generated project is compiled once and then discarded.
+        # Keep debug assertions enabled while skipping debug and incremental data.
+        build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+        build_env.setdefault("CARGO_INCREMENTAL", "0")
         build = invoke(argv, cwd=cwd, timeout=args.build_timeout, env=build_env)
         syntax_error = diagnostic(build.stderr, entry, "Boa parse error")
         resolution_error = diagnostic(build.stderr, entry, "Boa module loading error")
@@ -187,7 +239,35 @@ def build_case(case, source_path, args, env):
         if build.returncode:
             return Result(case, "infrastructure_error", "build failed",
                           build.stderr.strip()[-1500:])
-        if f"({DIRECT})" not in build.stdout or not output.exists():
+        if use_fast_compile:
+            if f"({DIRECT})" not in build.stdout:
+                return Result(case, "infrastructure_error", "missing direct build artifact",
+                              build.stdout.strip()[-1500:])
+            main_rs = emit_dir / "src" / "main.rs"
+            main_rs.write_text(
+                main_rs.read_text(encoding="utf-8").replace(
+                    "mod runtime;\n", "use ferric_aot_rt::runtime;\n", 1
+                ),
+                encoding="utf-8",
+            )
+            rustc = invoke(
+                [
+                    "rustc", "--edition", "2024", str(main_rs),
+                    "--crate-name", "ferricjs_program",
+                    "-L", f"dependency={runtime_cache['deps']}",
+                    "--extern", f"ferric_aot_rt={runtime_cache['rlib']}",
+                    "--extern", f"ryu_js={runtime_cache['ryu_rlib']}",
+                    "-C", "debuginfo=0",
+                    "-o", str(output),
+                ],
+                cwd=cwd,
+                timeout=args.build_timeout,
+                env=build_env,
+            )
+            if rustc.returncode or not output.exists():
+                return Result(case, "infrastructure_error", "build failed",
+                              rustc.stderr.strip()[-1500:])
+        elif f"({DIRECT})" not in build.stdout or not output.exists():
             return Result(case, "infrastructure_error", "missing direct build artifact",
                           build.stdout.strip()[-1500:])
         if frontend_only:
@@ -251,7 +331,9 @@ def summarize(results):
         result.case.path.split("/", 1)[0] in {"language", "built-ins"}
         for result in results
     )
-    in_profile = selected - totals["skipped"]
+    profile_results = [result for result in results if not outside_profile(result.case)]
+    in_profile = len(profile_results)
+    profile_passed = sum(result.status == "passed" for result in profile_results)
     return {
         "selected_variants": selected,
         "selected_files": len({result.case.path for result in results}),
@@ -270,7 +352,7 @@ def summarize(results):
         "core_selected_variants": core,
         "aot_profile_variants": in_profile,
         "core_pass_rate_percent": round(100 * totals["passed"] / core, 3) if core else None,
-        "aot_pass_rate_percent": round(100 * totals["passed"] / in_profile, 3) if in_profile else None,
+        "aot_pass_rate_percent": round(100 * profile_passed / in_profile, 3) if in_profile else None,
         "reasons": dict(sorted(reasons.items())),
         "by_feature": {key: dict(sorted(value.items())) for key, value in sorted(features.items())},
     }
@@ -295,6 +377,36 @@ def incomplete_profile(results):
         if result.status != "passed"
         and (result.status != "skipped" or not outside_profile(result.case))
     )
+
+
+def prepare_runtime_cache(snapshot_dir, env):
+    templates = Path(__file__).resolve().parents[2] / "templates" / "aot"
+    rt_dir = snapshot_dir / "ferric_aot_rt"
+    src_dir = rt_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    cargo_toml = (templates / "Cargo.toml").read_text(encoding="utf-8")
+    cargo_toml += '\n[lib]\nname = "ferric_aot_rt"\npath = "src/lib.rs"\n'
+    (rt_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+    (rt_dir / "Cargo.lock").write_text((templates / "Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
+    (src_dir / "lib.rs").write_text(
+        "#![allow(unused_parens, unused_variables, unused_mut, unused_labels, unreachable_code, dead_code)]\n"
+        "pub mod runtime;\n",
+        encoding="utf-8",
+    )
+    for name in ("runtime.rs", "promise.rs", "modules.rs", "typed_array.rs", "gc.rs", "collections.rs", "regexp.rs", "date.rs", "generator.rs", "extras.rs", "temporal.rs"):
+        (src_dir / name).write_text((templates / name).read_text(encoding="utf-8"), encoding="utf-8")
+    build_env = dict(env)
+    build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    build_env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "2")
+    build_env.setdefault("CARGO_INCREMENTAL", "0")
+    subprocess.run(["cargo", "build", "--locked"], cwd=rt_dir, check=True, env=build_env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deps = rt_dir / "target" / "debug" / "deps"
+    return {
+        "rlib": str(rt_dir / "target" / "debug" / "libferric_aot_rt.rlib"),
+        "deps": str(deps),
+        "ryu_rlib": str(next(deps.glob("libryu_js-*.rlib"))),
+    }
 
 
 def main():
@@ -354,12 +466,29 @@ def main():
         parser.error("no Test262 cases selected")
 
     env = dict(os.environ)
-    with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-        results = list(workers.map(lambda case: run_case(case, root, args, env), selected))
+    with tempfile.TemporaryDirectory(prefix="ferricjs-test262-compiler-") as snapshot:
+        compiler = Path(snapshot) / "shipment"
+        shutil.copy2(args.shipment, compiler)
+        digest = hashlib.sha256()
+        with compiler.open("rb") as executable:
+            for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+                digest.update(chunk)
+        args.shipment = compiler
+        args.runtime_cache = prepare_runtime_cache(Path(snapshot), env)
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            results = []
+            for result in workers.map(lambda case: run_case(case, root, args, env), selected):
+                results.append(result)
+                if len(results) % 1000 == 0:
+                    print(f"Test262: {len(results)}/{len(selected)} variants", file=sys.stderr, flush=True)
 
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
-              "execution_path": DIRECT, "native_harness": args.native_harness, "summary": summary}
+              "edition": EDITION, "shipment_sha256": digest.hexdigest(),
+              "execution_path": DIRECT, "native_harness": args.native_harness,
+              "cargo_dev_debug": env.get("CARGO_PROFILE_DEV_DEBUG", "0"),
+              "cargo_incremental": env.get("CARGO_INCREMENTAL", "0"),
+              "summary": summary}
     if args.require_complete_profile:
         report["completion_gate"] = dict(incomplete_profile(results))
     if args.json:

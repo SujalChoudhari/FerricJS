@@ -1,0 +1,57 @@
+const array = [1, 2];
+array[4294967294] = "last";
+array[4294967295] = "named";
+console.log(array.length);
+console.log(array[4294967294]);
+console.log(array[4294967295]);
+console.log(1000000 in array);
+console.log(Object.keys(array).join(","));
+Object.defineProperty(array, "4294967294", {enumerable: false, writable: false});
+console.log(Object.keys(array).join(","));
+console.log(Object.getOwnPropertyNames(array).join(","));
+console.log(array.slice(4294967293).join(","));
+console.log(delete array[4294967294]);
+console.log(array.length);
+array.length = 2;
+console.log(array.length);
+console.log(array[4294967295]);
+console.log(array.push(3));
+console.log(array.join(","));
+
+const empty = new Array(4294967295);
+console.log(empty.length);
+console.log(Object.keys(empty).length);
+empty[4294967293] = 7;
+console.log(empty.indexOf(7, 4294967292));
+console.log(empty.slice(4294967293).join(","));
+console.log(empty.pop());
+console.log(empty.pop());
+console.log(empty.length);
+
+const source = new Array(20000);
+source[10] = 2;
+Array.prototype[19998] = 4;
+let sum = 0;
+source.forEach(function (value, index, array) {
+    sum += value;
+    if (index === 10) array[19999] = 6;
+});
+console.log(sum);
+const mapped = source.map(function (value) { return value * 2; });
+console.log(mapped.length);
+console.log(Object.keys(mapped).join(","));
+console.log(mapped[19998]);
+console.log(source.indexOf(6));
+console.log(source.includes(undefined));
+const copy = source.slice(0);
+console.log(copy.length);
+console.log(Object.keys(copy).join(","));
+delete Array.prototype[19998];
+
+const originalPrototype = Object.getPrototypeOf(Array.prototype);
+Object.setPrototypeOf(Array.prototype, new String("xy"));
+const inherited = new Array(20000);
+let letters = "";
+inherited.forEach(function (letter) { letters += letter; });
+console.log(letters);
+Object.setPrototypeOf(Array.prototype, originalPrototype);

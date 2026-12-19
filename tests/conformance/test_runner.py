@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test262 import Case, Result, cases_for, incomplete_profile, run_case, summarize
+from test262 import Case, Result, cases_for, incomplete_profile, outside_profile, run_case, summarize
 
 
 class Test262RunnerTests(unittest.TestCase):
@@ -60,6 +60,8 @@ class Test262RunnerTests(unittest.TestCase):
                 self.assertIn("--aot-only", argv)
                 self.assertEqual(argv[2].read_bytes(), original)
                 self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), argv[2].parent / "target")
+                self.assertEqual(options["env"]["CARGO_PROFILE_DEV_DEBUG"], "0")
+                self.assertEqual(options["env"]["CARGO_INCREMENTAL"], "0")
                 argv[4].touch()
                 return subprocess.CompletedProcess(argv, 0, "Built (direct Rust compilation)", "")
 
@@ -157,6 +159,9 @@ class Test262RunnerTests(unittest.TestCase):
         core = Case("language/test.js", "strict", (), (), False, None, None)
         deferred = Case("language/eval-code/test.js", "strict", (), (), False, None, None)
         self.assertEqual(incomplete_profile([Result(core, "passed"), Result(deferred, "skipped")]), {})
+        summary = summarize([Result(core, "skipped"), Result(deferred, "skipped")])
+        self.assertEqual(summary["aot_profile_variants"], 1)
+        self.assertEqual(summary["aot_pass_rate_percent"], 0)
         for status in ("skipped", "unsupported", "failed", "timeout", "infrastructure_error"):
             with self.subTest(status=status):
                 self.assertEqual(incomplete_profile([Result(core, status)]), {status: 1})
@@ -173,6 +178,24 @@ class Test262RunnerTests(unittest.TestCase):
         self.assertEqual(summary["aot_profile_variants"], 1)
         self.assertEqual(summary["core_selected_variants"], 2)
         self.assertEqual(summary["selected_variants"], sum(summary["counts"].values()))
+
+    def test_constructor_reflection_remains_in_aot_profile(self):
+        for path in (
+            "built-ins/AsyncFunction/instance-length.js",
+            "built-ins/GeneratorFunction/prototype/constructor.js",
+            "built-ins/AsyncGeneratorFunction/name.js",
+        ):
+            case = Case(path, "strict", (), (), False, None, None)
+            self.assertEqual(outside_profile(case), "")
+        for path in (
+            "built-ins/AsyncFunction/AsyncFunction-construct.js",
+            "built-ins/GeneratorFunction/instance-length.js",
+            "built-ins/AsyncGeneratorFunction/instance-await-expr-in-param.js",
+        ):
+            case = Case(path, "strict", (), (), False, None, None)
+            self.assertEqual(outside_profile(case), "runtime-created source is deferred")
+            parse_case = Case(path, "strict", (), (), False, "parse", "SyntaxError")
+            self.assertEqual(outside_profile(parse_case), "")
 
 
 if __name__ == "__main__":

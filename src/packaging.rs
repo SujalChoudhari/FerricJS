@@ -15,10 +15,17 @@ use boa_engine::{
     },
 };
 
+pub struct ModuleSource {
+    pub path: PathBuf,
+    pub source: Result<String, String>,
+}
+
 #[derive(Default)]
 struct RecordingLoader {
+    canonical_paths: bool,
     native: RefCell<BTreeMap<String, Module>>,
     modules: RefCell<BTreeMap<PathBuf, (String, Module)>>,
+    invalid_sources: RefCell<BTreeMap<PathBuf, String>>,
 }
 
 impl ModuleLoader for RecordingLoader {
@@ -53,6 +60,13 @@ impl ModuleLoader for RecordingLoader {
             referrer.path(),
             &mut context.borrow_mut(),
         )?;
+        let path = if self.canonical_paths {
+            path.canonicalize().map_err(|error| {
+                JsNativeError::typ().with_message(format!("{specifier:?}: {error}"))
+            })?
+        } else {
+            path
+        };
         if let Some((_, module)) = self.modules.borrow().get(&path) {
             return Ok(module.clone());
         }
@@ -62,10 +76,14 @@ impl ModuleLoader for RecordingLoader {
                 referrer.path().unwrap_or(Path::new("<entry>")).display()
             ))
         })?;
-        let module =
-            ferricjs::parse_module(&mut context.borrow_mut(), &source, &path).map_err(|error| {
-                JsNativeError::syntax().with_message(format!("{}: {error}", path.display()))
-            })?;
+        let module = match ferricjs::parse_module(&mut context.borrow_mut(), &source, &path) {
+            Ok(module) => module,
+            Err(error) => {
+                let message = format!("{}: {error}", path.display());
+                self.invalid_sources.borrow_mut().insert(path, error.to_string());
+                return Err(JsNativeError::syntax().with_message(message).into());
+            }
+        };
         self.modules
             .borrow_mut()
             .insert(path, (source, module.clone()));
@@ -85,51 +103,59 @@ fn load_graph(module: &Module, context: &mut Context) -> JsResult<()> {
     }
 }
 
-fn include_literal_imports(loader: &RecordingLoader, context: &mut Context) {
+fn include_literal_imports(
+    loader: &RecordingLoader,
+    context: &mut Context,
+    entry: &Path,
+    script_requests: &[String],
+) {
     let mut scanned = BTreeSet::new();
+    let mut requests: Vec<_> = script_requests.iter()
+        .map(|request| (entry.to_owned(), request.clone()))
+        .collect();
     loop {
-        let next = loader
-            .modules
-            .borrow()
-            .iter()
-            .find(|(path, _)| !scanned.contains(*path))
-            .map(|(path, (source, _))| (path.clone(), source.clone()));
-        let Some((path, source)) = next else { break };
-        scanned.insert(path.clone());
-        let Ok(requests) = crate::module_aot::literal_dynamic_requests(&path, &source) else {
-            continue;
-        };
-        for request in requests {
+        for (path, request) in requests.drain(..) {
             if !request.starts_with("./") && !request.starts_with("../") {
                 continue;
             }
-            let Ok(candidate) = path
-                .parent()
-                .unwrap_or(Path::new(""))
-                .join(request)
-                .canonicalize()
-            else {
+            let Ok(candidate) = path.with_file_name(&request).canonicalize() else {
                 continue;
             };
-            if loader.modules.borrow().contains_key(&candidate) {
+            if candidate.to_str().is_none()
+                || loader.modules.borrow().contains_key(&candidate)
+                || loader.invalid_sources.borrow().contains_key(&candidate)
+            {
                 continue;
             }
             let Ok(source) = fs::read_to_string(&candidate) else {
                 continue;
             };
-            let Ok(module) = ferricjs::parse_module(context, &source, &candidate) else {
-                continue;
+            let module = match ferricjs::parse_module(context, &source, &candidate) {
+                Ok(module) => module,
+                Err(error) => {
+                    loader.invalid_sources.borrow_mut().insert(candidate, error.to_string());
+                    continue;
+                }
             };
-            // Optional imports may never execute. Preserve the original graph if
-            // this candidate cannot be linked.
+            // Keep syntax and linkage failures in the graph so import() can
+            // reject its promise when the module is requested.
             let previous = loader.modules.borrow().clone();
-            loader
-                .modules
-                .borrow_mut()
-                .insert(candidate, (source, module.clone()));
-            if load_graph(&module, context).is_err() {
+            loader.modules.borrow_mut().insert(candidate, (source, module.clone()));
+            if let Err(error) = load_graph(&module, context)
+                && !error.try_native(context).is_ok_and(|native| native.is_syntax())
+            {
                 *loader.modules.borrow_mut() = previous;
             }
+        }
+        let next = loader.modules.borrow().iter()
+            .find(|(path, _)| !scanned.contains(*path))
+            .map(|(path, (source, _))| (path.clone(), source.clone()));
+        let Some((path, source)) = next else { break };
+        scanned.insert(path.clone());
+        if let Ok(specifiers) = crate::module_aot::literal_dynamic_requests(
+            &path, &source, ferricjs::SourceType::Module,
+        ) {
+            requests.extend(specifiers.into_iter().map(|specifier| (path.clone(), specifier)));
         }
     }
 }
@@ -139,8 +165,12 @@ pub fn collect(
     source: String,
     config: &crate::native_config::Config,
     include_dynamic: bool,
-) -> JsResult<Vec<(PathBuf, String)>> {
-    let loader = Rc::new(RecordingLoader::default());
+    script_requests: Option<&[String]>,
+) -> JsResult<Vec<ModuleSource>> {
+    let loader = Rc::new(RecordingLoader {
+        canonical_paths: include_dynamic,
+        ..RecordingLoader::default()
+    });
     let context = &mut Context::builder().module_loader(loader.clone()).build()?;
     let native = ferricjs::host::standalone_exports()
         .map(|(name, exports)| {
@@ -166,20 +196,22 @@ pub fn collect(
         })
         .collect();
     *loader.native.borrow_mut() = native;
-    let module = ferricjs::parse_module(context, &source, entry)?;
-    loader
-        .modules
-        .borrow_mut()
-        .insert(entry.to_owned(), (source, module.clone()));
-    load_graph(&module, context)?;
+    if script_requests.is_none() {
+        let module = ferricjs::parse_module(context, &source, entry)?;
+        loader
+            .modules
+            .borrow_mut()
+            .insert(entry.to_owned(), (source, module.clone()));
+        load_graph(&module, context)?;
+    }
     if include_dynamic {
-        include_literal_imports(&loader, context);
+        include_literal_imports(&loader, context, entry, script_requests.unwrap_or_default());
     }
 
-    Ok(loader
-        .modules
-        .borrow()
-        .iter()
-        .map(|(path, (source, _))| (path.clone(), source.clone()))
-        .collect())
+    let mut sources = BTreeMap::new();
+    sources.extend(loader.modules.borrow().iter()
+        .map(|(path, (source, _))| (path.clone(), Ok(source.clone()))));
+    sources.extend(std::mem::take(&mut *loader.invalid_sources.borrow_mut())
+        .into_iter().map(|(path, error)| (path, Err(error))));
+    Ok(sources.into_iter().map(|(path, source)| ModuleSource { path, source }).collect())
 }

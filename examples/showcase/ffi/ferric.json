@@ -1,0 +1,18 @@
+{
+  "crates": {
+    "rust_math": {
+      "path": "rust-math",
+      "package": "rust-math",
+      "exports": {
+        "fib_fast": {
+          "args": ["number"],
+          "returns": "number"
+        },
+        "greet": {
+          "args": ["string"],
+          "returns": "string"
+        }
+      }
+    }
+  }
+}

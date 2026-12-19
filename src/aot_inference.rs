@@ -661,7 +661,6 @@ pub struct Intrinsics {
     pub last_index_of: Option<Sym>,
     pub substring: Option<Sym>,
     pub string: Option<Sym>,
-    pub from_char_code: Option<Sym>,
 }
 
 #[derive(Clone, Default)]
@@ -1760,12 +1759,6 @@ impl Facts {
                         && Some(obj.sym()) == self.intrinsics.math
                     {
                         return Fact::Number;
-                    }
-                    if let Expression::Identifier(obj) = unwrap_parens(prop.target())
-                        && Some(obj.sym()) == self.intrinsics.string
-                        && Some(method.sym()) == self.intrinsics.from_char_code
-                    {
-                        return Fact::String;
                     }
                     if Some(method.sym()) == self.intrinsics.char_code_at {
                         return Fact::Number;

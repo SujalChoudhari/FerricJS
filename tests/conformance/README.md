@@ -16,6 +16,9 @@ git -C /tmp/ferricjs-test262 checkout --detach FETCH_HEAD
 Run the complete inventory and write the detailed report. This can take several
 minutes and produce a report of tens of megabytes. The runner validates the
 revision and refuses modified tests and harness files.
+It snapshots the compiler before running any variants and records its SHA-256
+and the target ECMAScript edition in the JSON report. An in-profile skip stays
+in the AOT pass-rate denominator and fails the completion gate.
 
 ```sh
 /tmp/ferricjs-conformance-venv/bin/python tests/conformance/test262.py \
@@ -26,6 +29,11 @@ To execute Script and Module cases with the pinned Test262 assertion harness,
 enable `--native-harness` and select a focused group. This adds a native
 build per supported variant, so a full enabled run takes substantially longer
 than the frontend inventory.
+Each generated project is built once in its own Cargo target directory. The
+runner defaults to `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=0` to
+avoid generating data that would be discarded with that directory. Debug
+assertions remain enabled. The report records both settings and honors any
+values supplied in the environment.
 
 ```sh
 python3 tests/conformance/test262.py /tmp/ferricjs-test262 --native-harness \
@@ -64,7 +72,10 @@ matches the metadata. The remaining `$262` host APIs and dynamic imports outside
   APIs belong to separate host compatibility targets.
 - The **core** denominator includes all selected `language` and `built-ins`
   variants, including known runtime-source groups that are deferred. The
-  **AOT profile** omits those deferred groups. Annex B, Intl, staging, and
+  **AOT profile** omits the deferred runtime-source cases. Test cases that
+  inspect async or generator functions and their intrinsics remain eligible
+  unless they execute a dynamic constructor or evaluate runtime source.
+  Annex B, Intl, staging, and
   harness self-tests are inventoried as skipped and sit outside both scores.
   The per-feature counters overlap because cases can carry multiple tags.
   These scores describe the selected pinned test variants. The first baseline

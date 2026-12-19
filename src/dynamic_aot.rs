@@ -10,7 +10,7 @@ use boa_ast::{
     Declaration, Expression, Script, Spanned, Statement, StatementListItem,
     declaration::{Binding, LexicalDeclaration, VarDeclaration},
     expression::{
-        Identifier, NewTarget, This,
+        Identifier, NewTarget, Optional, OptionalOperationKind, This,
         access::{PropertyAccess, PropertyAccessField},
         ImportPhase,
         literal::{LiteralKind, PropertyDefinition},
@@ -22,12 +22,14 @@ use boa_ast::{
     },
     function::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
-        FormalParameterList, FunctionBody, FunctionDeclaration, FunctionExpression,
+        ClassElement, ClassElementName, FormalParameterList, FunctionBody, FunctionDeclaration,
+        FunctionExpression,
     },
-    operations::{lexically_declared_names, var_declared_names},
+    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names, var_declared_names},
+    pattern::{ArrayPatternElement, ObjectPatternElement, Pattern},
     property::{MethodDefinitionKind, PropertyName},
     scope::Scope,
-    statement::{Block, Switch, Try},
+    statement::{Block, Switch, Try, iteration::IterableLoopInitializer},
     visitor::{VisitWith, Visitor},
 };
 use boa_interner::{Interner, Sym};
@@ -117,8 +119,8 @@ pub fn lower_module_body_with_vm(
     for item in items {
         match item {
             ModuleStatement::Item(item) => {
-                if let Some((symbol, parameters, body, asynchronous)) = general_function(item) {
-                    let value = compiler.closure(parameters, body, &locals, asynchronous, FunctionKind::Ordinary)?;
+                if let Some((symbol, parameters, body, asynchronous, generator)) = general_function(item) {
+                    let value = compiler.closure_gen(parameters, body, &locals, asynchronous, generator, FunctionKind::Ordinary, None)?;
                     let name = if symbol == Sym::DEFAULT_EXPORT {
                         "Value::static_text(&[100, 101, 102, 97, 117, 108, 116])".into()
                     } else {
@@ -131,11 +133,7 @@ pub fn lower_module_body_with_vm(
             }
             ModuleStatement::Default(expression) => {
                 let mut value = compiler.expression(expression, &locals)?;
-                if matches!(
-                    unwrap_parens_expr(expression),
-                    Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_)
-                    | Expression::FunctionExpression(_) | Expression::AsyncFunctionExpression(_)
-                ) {
+                if is_anonymous_function_def(expression) {
                     value = format!("({value}).with_function_name(Value::static_text(&[100, 101, 102, 97, 117, 108, 116]))");
                 }
                 writeln!(evaluate, "v{}.initialize({value});", Sym::DEFAULT_EXPORT.get()).unwrap();
@@ -151,12 +149,16 @@ pub fn lower_module_body_with_vm(
 }
 
 
-struct TryFinder;
+struct SharedScopeFinder;
 
-impl Visitor<'_> for TryFinder {
+impl Visitor<'_> for SharedScopeFinder {
     type BreakTy = ();
 
     fn visit_try(&mut self, _: &Try) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn visit_with(&mut self, _: &boa_ast::statement::With) -> ControlFlow<()> {
         ControlFlow::Break(())
     }
 }
@@ -211,6 +213,23 @@ impl Visitor<'_> for ReferencedNames {
         self.bindings.insert(name.sym());
         ControlFlow::Continue(())
     }
+
+    fn visit_super_property_access(
+        &mut self,
+        node: &boa_ast::expression::access::SuperPropertyAccess,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.receiver = true;
+        node.visit_with(self)
+    }
+
+    fn visit_super_call(
+        &mut self,
+        node: &boa_ast::expression::SuperCall,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.receiver = true;
+        self.new_target = true;
+        node.visit_with(self)
+    }
 }
 
 pub struct LoweredScript {
@@ -246,6 +265,16 @@ pub fn lower_with_vm(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
 ) -> Result<LoweredScript> {
+    lower_script_with_graph(source, specialize, allow_ferric_vm, force_ferric_vm, None)
+}
+
+pub fn lower_script_with_graph(
+    source: &str,
+    specialize: bool,
+    allow_ferric_vm: bool,
+    force_ferric_vm: bool,
+    referrer: Option<usize>,
+) -> Result<LoweredScript> {
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
@@ -265,12 +294,13 @@ pub fn lower_with_vm(
                 let mut f = EvalOrDynamicFinder { eval: Some(gt) };
                 item.visit_with(&mut f).is_break()
             }));
-    // Closures can mutate captured bindings, and unwinding can bypass assignments.
+    // Closures can mutate captured bindings, unwinding can bypass assignments,
+    // and with can resolve identifiers to object properties at runtime.
     // Note: `new Function(...)` only accesses global scope, so it does not require shared_bindings.
     let shared_bindings = force_ferric_vm
         || has_direct_eval
         || items.iter().any(|item| {
-            item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut TryFinder).is_break()
+            item.visit_with(&mut ClosureFinder).is_break() || item.visit_with(&mut SharedScopeFinder).is_break()
         });
     let lowered = lower_items(
         &script,
@@ -280,6 +310,7 @@ pub fn lower_with_vm(
         allow_ferric_vm,
         force_ferric_vm,
         has_global_this,
+        referrer,
     );
     if shared_bindings {
         lowered
@@ -287,16 +318,17 @@ pub fn lower_with_vm(
         // Direct calls keep their specialized signatures. A function used as
         // a value requires the general calling convention and lexical slots.
         lowered.or_else(|original| {
-            lower_items(&script, &interner, false, true, allow_ferric_vm, force_ferric_vm, has_global_this)
+            lower_items(&script, &interner, false, true, allow_ferric_vm, force_ferric_vm, has_global_this, referrer)
                 .map_err(|_| original)
         })
     }
 }
 
 /// Compile separately parsed scripts into a shared native realm.
-pub fn lower_test_scripts(preludes: &[String], entry: &str) -> Result<String> {
-    let (body, _) = lower_test_script_bodies(preludes.iter().map(String::as_str).chain([entry]))?;
-    Ok(format!("{RUST_PREAMBLE}fn run() -> JsResult<Value> {{\n{body}\nOk(Value::Undefined)\n}}\n{TEST_MAIN}"))
+pub fn lower_test_scripts(preludes: &[String], entry: &str, referrer: Option<usize>) -> Result<String> {
+    let (body, _) = lower_test_script_bodies(preludes.iter().map(String::as_str).chain([entry]), referrer)?;
+    let install = script_module_setup(referrer);
+    Ok(format!("{RUST_PREAMBLE}fn run() -> JsResult<Value> {{\n{install}{body}\nOk(Value::Undefined)\n}}\n{TEST_MAIN}"))
 }
 
 pub struct TestPrelude {
@@ -305,7 +337,7 @@ pub struct TestPrelude {
 }
 
 pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
-    let (mut body, bindings) = lower_test_script_bodies(sources.iter().map(String::as_str))?;
+    let (mut body, bindings) = lower_test_script_bodies(sources.iter().map(String::as_str), None)?;
     let mut globals = Vec::with_capacity(bindings.len());
     body.push_str("Ok(vec![");
     for (symbol, name, mutable) in bindings {
@@ -316,7 +348,7 @@ pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
     Ok(TestPrelude { rust: body, bindings: globals })
 }
 
-fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
+fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>, referrer: Option<usize>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
     let mut interner = Interner::default();
     let scripts = sources.map(|source| {
             Parser::new(Source::from_bytes(source))
@@ -326,6 +358,7 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
         .collect::<Result<Vec<_>>>()?;
     let mut compiler = Compiler::new(&interner, false, true);
     compiler.test_host = true;
+    compiler.module_referrer = referrer;
     let mut locals = Locals::new();
     let mut out = String::new();
     // Allocate future global slots before emitting closures. The slots become
@@ -333,10 +366,9 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
     for script in &scripts {
         let mut declarations = Locals::new();
         for name in var_declared_names(script).into_iter().chain(lexically_declared_names(script)) {
-            if locals.contains_key(&name) || compiler.reserved(name) {
-                return Err("redeclaring a prior binding or shadowing a native built-in is outside the native subset".into());
+            if !locals.contains_key(&name) {
+                declarations.insert(name, true);
             }
-            declarations.insert(name, true);
         }
         for item in script.statements().statements() {
             if let StatementListItem::Declaration(declaration) = item
@@ -375,6 +407,10 @@ fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>) -> Resul
     Ok((out, bindings))
 }
 
+fn script_module_setup(referrer: Option<usize>) -> &'static str {
+    if referrer.is_some() { "install_script_modules()?;\n" } else { "" }
+}
+
 fn lower_items(
     script: &Script,
     interner: &Interner,
@@ -383,6 +419,7 @@ fn lower_items(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
     needs_global_eval: bool,
+    referrer: Option<usize>,
 ) -> Result<LoweredScript> {
     let items = script.statements().statements();
     let specialize = specialize && !shared_bindings;
@@ -392,6 +429,7 @@ fn lower_items(
     compiler.uses_ferric_vm.set(force_ferric_vm);
     compiler.vm_needs_parser.set(needs_global_eval);
     compiler.strict = script.strict();
+    compiler.module_referrer = referrer;
     let intrinsics = compiler.intrinsics;
     if !shared_bindings {
         for item in items {
@@ -430,6 +468,7 @@ fn lower_items(
     if needs_global_eval {
         body.push_str("ferric_vm::install_globals()?;\n");
     }
+    body.push_str(script_module_setup(referrer));
     let mut locals = Locals::new();
     if shared_bindings {
         compiler.declare_var_scope(var_declared_names(script), items, &Locals::new(), &mut locals, &mut body)?;
@@ -463,16 +502,22 @@ fn function(item: &StatementListItem) -> Option<&FunctionDeclaration> {
     None
 }
 
-fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterList, &FunctionBody, bool)> {
+fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterList, &FunctionBody, bool, bool)> {
     let StatementListItem::Declaration(declaration) = item else {
         return None;
     };
     match declaration.as_ref() {
         Declaration::FunctionDeclaration(function) => {
-            Some((function.name().sym(), function.parameters(), function.body(), false))
+            Some((function.name().sym(), function.parameters(), function.body(), false, false))
         }
         Declaration::AsyncFunctionDeclaration(function) => {
-            Some((function.name().sym(), function.parameters(), function.body(), true))
+            Some((function.name().sym(), function.parameters(), function.body(), true, false))
+        }
+        Declaration::GeneratorDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), false, true))
+        }
+        Declaration::AsyncGeneratorDeclaration(function) => {
+            Some((function.name().sym(), function.parameters(), function.body(), true, true))
         }
         _ => None,
     }
@@ -483,6 +528,13 @@ enum FunctionKind {
     Ordinary,
     Arrow,
     Method,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindMode {
+    Initialize,
+    AssignVar,
+    AssignExpr,
 }
 
 struct Compiler<'a> {
@@ -502,10 +554,18 @@ struct Compiler<'a> {
     control_targets: Vec<ControlTarget>,
     completion_boundary: Option<usize>,
     shared_bindings: bool,
+    with_scopes: Vec<String>,
+    with_binding_depths: HashMap<Sym, usize>,
     asynchronous: bool,
+    in_async_generator: bool,
     strict: bool,
     receiver: &'static str,
     new_target: &'static str,
+    home_object: Option<&'static str>,
+    super_ctor: Option<&'static str>,
+    pending_label: Option<Sym>,
+    private_ids: HashMap<Sym, u64>,
+    next_private_id: std::rc::Rc<std::cell::Cell<u64>>,
     test_host: bool,
     module_referrer: Option<usize>,
     allow_ferric_vm: bool,
@@ -516,8 +576,9 @@ struct Compiler<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlTarget {
-    Loop,
+    Loop(Option<Sym>),
     Switch,
+    Label(Sym),
 }
 
 #[derive(Clone, Copy)]
@@ -551,7 +612,6 @@ impl<'a> Compiler<'a> {
             last_index_of: interner.get("lastIndexOf"),
             substring: interner.get("substring"),
             string: interner.get("String"),
-            from_char_code: interner.get("fromCharCode"),
         };
         Self {
             intrinsics,
@@ -569,10 +629,18 @@ impl<'a> Compiler<'a> {
             control_targets: Vec::new(),
             completion_boundary: None,
             shared_bindings,
+            with_scopes: Vec::new(),
+            with_binding_depths: HashMap::new(),
             asynchronous: false,
+            in_async_generator: false,
             strict: false,
             receiver: "runtime::global_this()",
             new_target: "Value::Undefined",
+            home_object: None,
+            super_ctor: None,
+            pending_label: None,
+            private_ids: HashMap::new(),
+            next_private_id: std::rc::Rc::new(std::cell::Cell::new(1)),
             test_host: false,
             module_referrer: None,
             specialize,
@@ -616,13 +684,23 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    fn can_resolve_global_property(&self, symbol: Sym) -> bool {
+        // Keep unavailable standard and harness bindings visible as lowering
+        // gaps. Treating them as absent would give misleading negative passes.
+        self.shared_bindings && !self.reserved(symbol) && self.error_name(symbol).is_none()
+            && !matches!(self.name(symbol), Some(
+                "Intl" | "eval" | "globalThis" |
+                "escape" | "unescape" | "$262" | "$DONE" | "print"
+            ))
+    }
+
     fn binding(&self, locals: &mut Locals, name: Sym, mutable: bool) -> Result<()> {
-        if self.reserved(name)
-            || self.functions.contains_key(&name)
-            || locals.insert(name, mutable).is_some()
+        if !self.shared_bindings
+            && (self.reserved(name) || self.functions.contains_key(&name) || locals.contains_key(&name))
         {
             return Err("shadowed or reserved binding is outside the native subset".into());
         }
+        locals.insert(name, mutable);
         Ok(())
     }
 
@@ -826,7 +904,28 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
-        self.declare_shared_scope(items, locals, out)?;
+        self.statement_list_with_parameters(items, locals, in_function, out, &Locals::new())
+    }
+
+    fn statement_list_with_parameters(
+        &mut self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        in_function: bool,
+        out: &mut String,
+        parameters: &Locals,
+    ) -> Result<()> {
+        self.declare_shared_scope_with_parameters(items, locals, out, parameters)?;
+        let has_using = items.iter().any(|item| {
+            matches!(
+                item,
+                StatementListItem::Declaration(d)
+                    if matches!(d.as_ref(), Declaration::Lexical(LexicalDeclaration::Using(_) | LexicalDeclaration::AwaitUsing(_)))
+            )
+        });
+        if has_using {
+            writeln!(out, "let mut _using_scope = runtime::extras::UsingScope::new();").unwrap();
+        }
         let mut idx = 0;
         while idx < items.len() {
             if self.specialize
@@ -893,53 +992,80 @@ impl<'a> Compiler<'a> {
             self.item(&items[idx], locals, in_function, out)?;
             idx += 1;
         }
+        if has_using {
+            if self.asynchronous {
+                writeln!(out, "_using_scope.dispose_async().await?;").unwrap();
+            } else {
+                writeln!(out, "_using_scope.dispose()?;").unwrap();
+            }
+        }
         Ok(())
     }
 
     fn declare_shared_scope(
-        &self,
+        &mut self,
         items: &[StatementListItem],
         locals: &mut Locals,
         out: &mut String,
+    ) -> Result<()> {
+        self.declare_shared_scope_with_parameters(items, locals, out, &Locals::new())
+    }
+
+    fn declare_shared_scope_with_parameters(
+        &mut self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        out: &mut String,
+        parameters: &Locals,
     ) -> Result<()> {
         if !self.shared_bindings {
             return Ok(());
         }
         let mut declarations = Locals::new();
         for item in items {
-            if let Some((symbol, _, _, _)) = general_function(item) {
-                self.binding(&mut declarations, symbol, true)?;
-                writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
-                    .unwrap();
+            if let Some((symbol, _, _, _, _)) = general_function(item) {
+                if !parameters.contains_key(&symbol) && !declarations.contains_key(&symbol) {
+                    self.binding(&mut declarations, symbol, true)?;
+                    writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
+                        .unwrap();
+                }
                 continue;
             }
             let StatementListItem::Declaration(declaration) = item else {
                 continue;
             };
+            if let Declaration::ClassDeclaration(class) = declaration.as_ref() {
+                let sym = class.name().sym();
+                self.binding(&mut declarations, sym, true)?;
+                writeln!(out, "let mut v{} = runtime::Binding::uninitialized();", sym.get())
+                    .unwrap();
+                continue;
+            }
             let Declaration::Lexical(lexical) = declaration.as_ref() else {
                 continue;
             };
             let (variables, mutable) = match lexical {
                 LexicalDeclaration::Let(variables) => (variables, true),
-                LexicalDeclaration::Const(variables) => (variables, false),
-                _ => return Err("unsupported lexical declaration".into()),
+                LexicalDeclaration::Const(variables)
+                | LexicalDeclaration::Using(variables)
+                | LexicalDeclaration::AwaitUsing(variables) => (variables, false),
             };
             for variable in variables.as_ref() {
-                let Binding::Identifier(name) = variable.binding() else {
-                    return Err("destructuring is outside the native subset".into());
-                };
-                self.binding(&mut declarations, name.sym(), mutable)?;
-                writeln!(out, "let mut v{} = runtime::Binding::uninitialized();", name.sym().get())
-                    .unwrap();
+                for name in bound_names(variable.binding()) {
+                    self.binding(&mut declarations, name, mutable)?;
+                    writeln!(out, "let mut v{} = runtime::Binding::uninitialized();", name.get())
+                        .unwrap();
+                }
             }
         }
+        self.record_with_bindings(declarations.keys().copied());
         locals.extend(declarations);
         self.initialize_functions(items, locals, out)
     }
 
     fn initialize_functions(&self, items: &[StatementListItem], locals: &Locals, out: &mut String) -> Result<()> {
-        for (symbol, parameters, body, asynchronous) in items.iter().filter_map(general_function) {
-            let value = self.closure(parameters, body, locals, asynchronous, FunctionKind::Ordinary)?;
+        for (symbol, parameters, body, asynchronous, generator) in items.iter().filter_map(general_function) {
+            let value = self.closure_gen(parameters, body, locals, asynchronous, generator, FunctionKind::Ordinary, None)?;
             let name = self.text(symbol);
             writeln!(out, "v{}.initialize(({value}).with_function_name({name}));", symbol.get()).unwrap();
         }
@@ -955,13 +1081,10 @@ impl<'a> Compiler<'a> {
         out: &mut String,
     ) -> Result<()> {
         let functions: BTreeSet<_> = items.iter().filter_map(general_function)
-            .map(|(symbol, _, _, _)| symbol).collect();
+            .map(|(symbol, _, _, _, _)| symbol).collect();
         for symbol in names.into_iter().collect::<BTreeSet<_>>() {
             if parameters.contains_key(&symbol) || functions.contains(&symbol) {
                 continue;
-            }
-            if self.reserved(symbol) {
-                return Err("var binding shadows a native built-in".into());
             }
             locals.insert(symbol, true);
             writeln!(out, "let v{} = runtime::Binding::new(Value::Undefined);", symbol.get())
@@ -972,12 +1095,18 @@ impl<'a> Compiler<'a> {
 
     fn variable_statement(&self, declaration: &VarDeclaration, locals: &Locals, out: &mut String) -> Result<()> {
         for variable in declaration.0.as_ref() {
-            let Binding::Identifier(name) = variable.binding() else {
-                return Err("destructured var declarations are outside the native subset".into());
-            };
-            if let Some(initializer) = variable.init() {
-                let value = self.expression(initializer, locals)?;
-                writeln!(out, "v{}.set({value}, true)?;", name.sym().get()).unwrap();
+            match variable.binding() {
+                Binding::Identifier(name) => {
+                    if let Some(initializer) = variable.init() {
+                        let value = self.expression(initializer, locals)?;
+                        self.emit_bind_identifier(name.sym(), &value, locals, BindMode::AssignVar, out)?;
+                    }
+                }
+                Binding::Pattern(pattern) => {
+                    let initializer = variable.init().ok_or("var destructuring requires an initializer")?;
+                    let value = self.expression(initializer, locals)?;
+                    self.emit_bind_pattern(pattern, &value, locals, BindMode::AssignVar, out)?;
+                }
             }
         }
         Ok(())
@@ -998,20 +1127,54 @@ impl<'a> Compiler<'a> {
                 if self.shared_bindings && general_function(item).is_some() {
                     return Ok(());
                 }
+                if let Declaration::ClassDeclaration(class) = declaration.as_ref() {
+                    let sym = class.name().sym();
+                    let val = self.compile_class(
+                        Some(sym),
+                        None,
+                        class.super_ref(),
+                        class.constructor(),
+                        class.elements(),
+                        locals,
+                    )?;
+                    if self.shared_bindings {
+                        writeln!(out, "v{}.initialize({val});", sym.get()).unwrap();
+                    } else {
+                        writeln!(out, "let v{} = {val};", sym.get()).unwrap();
+                        self.binding(locals, sym, true)?;
+                    }
+                    return Ok(());
+                }
                 let Declaration::Lexical(declaration) = declaration.as_ref() else {
                     return Err(
                         "only top-level functions and lexical declarations can compile directly"
                             .into(),
                     );
                 };
-                let (variables, mutable) = match declaration {
-                    LexicalDeclaration::Let(variables) => (variables, true),
-                    LexicalDeclaration::Const(variables) => (variables, false),
-                    _ => return Err("unsupported lexical declaration".into()),
+                let (variables, mutable, using_async) = match declaration {
+                    LexicalDeclaration::Let(variables) => (variables, true, None),
+                    LexicalDeclaration::Const(variables) => (variables, false, None),
+                    LexicalDeclaration::Using(variables) => (variables, false, Some(false)),
+                    LexicalDeclaration::AwaitUsing(variables) => (variables, false, Some(true)),
                 };
                 for variable in variables.as_ref() {
                     let Binding::Identifier(name) = variable.binding() else {
-                        return Err("destructuring is outside the native subset".into());
+                        let init = variable.init().ok_or("destructuring declaration needs an initializer")?;
+                        let rhs = self.expression(init, locals)?;
+                        let Binding::Pattern(pattern) = variable.binding() else { unreachable!() };
+                        if !self.shared_bindings {
+                            for sym in bound_names(pattern) {
+                                let modifier = if mutable { "mut " } else { "" };
+                                writeln!(out, "let {modifier}v{};", sym.get()).unwrap();
+                            }
+                        }
+                        self.emit_bind_pattern(pattern, &rhs, locals, BindMode::Initialize, out)?;
+                        if !self.shared_bindings {
+                            for sym in bound_names(pattern) {
+                                self.binding(locals, sym, mutable)?;
+                            }
+                        }
+                        continue;
                     };
                     let sym = name.sym();
                     let modifier = if mutable { "mut " } else { "" };
@@ -1134,6 +1297,11 @@ impl<'a> Compiler<'a> {
                             .map(|expr| self.expression(expr, locals))
                             .transpose()?
                             .unwrap_or_else(|| "Value::Undefined".into());
+                        let init = if let Some(is_async) = using_async {
+                            format!("_using_scope.push({init}, {is_async})?")
+                        } else {
+                            init
+                        };
                         if self.shared_bindings {
                             writeln!(out, "v{}.initialize({init});", sym.get())
                                 .unwrap();
@@ -1157,8 +1325,33 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
+        let saved_depths = (!self.with_scopes.is_empty()).then(|| self.with_binding_depths.clone());
+        let result = self.statement_inner(statement, locals, in_function, out);
+        if let Some(depths) = saved_depths {
+            self.with_binding_depths = depths;
+        }
+        result
+    }
+
+    fn statement_inner(
+        &mut self,
+        statement: &Statement,
+        locals: &Locals,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<()> {
         match statement {
             Statement::Empty => {}
+            Statement::With(with_stmt) if self.shared_bindings => {
+                let object = self.expression(with_stmt.expression(), locals)?;
+                let name = format!("__with_{}", self.with_scopes.len());
+                writeln!(out, "{{\nlet {name} = runtime::to_with_object({object})?;").unwrap();
+                self.with_scopes.push(name);
+                let result = self.statement(with_stmt.statement(), locals, in_function, out);
+                self.with_scopes.pop();
+                result?;
+                out.push_str("}\n");
+            }
             Statement::Var(declaration) if self.shared_bindings => {
                 self.variable_statement(declaration, locals, out)?;
             }
@@ -1252,11 +1445,37 @@ impl<'a> Compiler<'a> {
                 }
                 self.for_loop_inner(loop_, locals, in_function, out)?;
             }
-            Statement::Break(brk) if brk.label().is_none() => {
-                out.push_str(&self.transfer(Transfer::Break).ok_or("break needs a target")?);
+            Statement::Break(brk) => {
+                out.push_str(&self.transfer(Transfer::Break, brk.label()).ok_or("break needs a target")?);
             }
-            Statement::Continue(cont) if cont.label().is_none() => {
-                out.push_str(&self.transfer(Transfer::Continue).ok_or("continue needs a loop")?);
+            Statement::Continue(cont) => {
+                out.push_str(&self.transfer(Transfer::Continue, cont.label()).ok_or("continue needs a loop")?);
+            }
+            Statement::Labelled(labelled) => {
+                let label = labelled.label();
+                let is_loop = matches!(
+                    labelled.item(),
+                    boa_ast::statement::LabelledItem::Statement(
+                        Statement::WhileLoop(_) | Statement::DoWhileLoop(_) | Statement::ForLoop(_) | Statement::ForInLoop(_) | Statement::ForOfLoop(_)
+                    )
+                );
+                if is_loop {
+                    let prev = self.pending_label.replace(label);
+                    let boa_ast::statement::LabelledItem::Statement(stmt) = labelled.item() else { unreachable!() };
+                    self.statement(stmt, locals, in_function, out)?;
+                    self.pending_label = prev;
+                } else {
+                    let target_id = self.control_targets.len();
+                    writeln!(out, "'js_target{target_id}: {{").unwrap();
+                    self.control_targets.push(ControlTarget::Label(label));
+                    let res = match labelled.item() {
+                        boa_ast::statement::LabelledItem::Statement(stmt) => self.statement(stmt, locals, in_function, out),
+                        boa_ast::statement::LabelledItem::FunctionDeclaration(_) => Err("labelled function declaration is outside the native subset".into()),
+                    };
+                    self.control_targets.pop();
+                    res?;
+                    out.push_str("}\n");
+                }
             }
             Statement::Switch(switch) if self.shared_bindings => {
                 self.switch_statement(switch, locals, in_function, out)?;
@@ -1265,11 +1484,11 @@ impl<'a> Compiler<'a> {
                 self.try_statement(try_, locals, in_function, out)?;
             }
             Statement::Block(block) => {
-                if self.shared_bindings && block.statement_list().statements().iter().any(|item| general_function(item).is_some()) {
-                    return Err("block-level function declarations are outside the native subset".into());
-                }
                 out.push_str("{\n");
                 let mut scope = locals.clone();
+                if self.shared_bindings {
+                    self.declare_shared_scope(block.statement_list().statements(), &mut scope, out)?;
+                }
                 self.statement_list(block.statement_list().statements(), &mut scope, in_function, out)?;
                 out.push_str("}\n");
             }
@@ -1365,6 +1584,11 @@ impl<'a> Compiler<'a> {
                     .map(|expr| self.expression(expr, locals))
                     .transpose()?
                     .unwrap_or_else(|| "Value::Undefined".into());
+                let value = if self.in_async_generator && return_.target().is_some() {
+                    format!("runtime::promise::await_value({value}).await?")
+                } else {
+                    value
+                };
                 if self.completion_boundary.is_some() {
                     writeln!(out, "return Ok(runtime::Completion::Return({value}));").unwrap();
                 } else {
@@ -1374,6 +1598,12 @@ impl<'a> Compiler<'a> {
             Statement::Throw(throw_) => {
                 let value = self.expression(throw_.target(), locals)?;
                 writeln!(out, "return Err(runtime::JsError::Thrown({value}));").unwrap();
+            }
+            Statement::ForInLoop(loop_) => {
+                self.for_in_loop(loop_, locals, in_function, out)?;
+            }
+            Statement::ForOfLoop(loop_) => {
+                self.for_of_loop(loop_, locals, in_function, out)?;
             }
             _ => return Err("statement is outside the native subset".into()),
         }
@@ -1387,22 +1617,29 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
-        self.control_targets.push(ControlTarget::Loop);
+        let label = self.pending_label.take();
+        self.control_targets.push(ControlTarget::Loop(label));
         let result = self.statement(body, locals, in_function, out);
         self.control_targets.pop();
         result
     }
 
-    fn transfer(&self, transfer: Transfer) -> Option<String> {
+    fn transfer(&self, transfer: Transfer, label: Option<Sym>) -> Option<String> {
         let (index, _) = self.control_targets.iter().enumerate().rev().find(|(_, target)| {
-            matches!(transfer, Transfer::Break) || **target == ControlTarget::Loop
+            match (transfer, label, target) {
+                (_, Some(l), ControlTarget::Loop(Some(tl))) => l == *tl,
+                (Transfer::Break, Some(l), ControlTarget::Label(tl)) => l == *tl,
+                (Transfer::Break, None, ControlTarget::Loop(_) | ControlTarget::Switch) => true,
+                (Transfer::Continue, None, ControlTarget::Loop(_)) => true,
+                _ => false,
+            }
         })?;
         let (variant, keyword) = match transfer {
             Transfer::Break => ("Break", "break"),
             Transfer::Continue => ("Continue", "continue"),
         };
         if self.completion_boundary.is_some_and(|boundary| index < boundary) {
-            Some(format!("return Ok(runtime::Completion::{variant});\n"))
+            Some(format!("return Ok(runtime::Completion::{variant}({index}));\n"))
         } else {
             Some(format!("{keyword} 'js_target{index};\n"))
         }
@@ -1420,9 +1657,6 @@ impl<'a> Compiler<'a> {
         writeln!(out, "{{\nlet switch_value = {value};").unwrap();
         let items = switch.cases().iter().flat_map(|case| case.body().statements())
             .cloned().collect::<Vec<_>>();
-        if items.iter().any(|item| general_function(item).is_some()) {
-            return Err("case-level function declarations are outside the native subset".into());
-        }
         let mut scope = locals.clone();
         self.declare_shared_scope(&items, &mut scope, out)?;
         out.push_str("let mut selected = None;\n");
@@ -1462,29 +1696,43 @@ impl<'a> Compiler<'a> {
         parameter: Option<&Binding>,
         out: &mut String,
     ) -> Result<()> {
-        if self.shared_bindings && block.statement_list().statements().iter().any(|item| general_function(item).is_some()) {
-            return Err("block-level function declarations are outside the native subset".into());
-        }
+        let saved_depths = self.with_binding_depths.clone();
+        let result = self.completion_block_inner(block, locals, in_function, parameter, out);
+        self.with_binding_depths = saved_depths;
+        result
+    }
+
+    fn completion_block_inner(
+        &mut self,
+        block: &Block,
+        locals: &Locals,
+        in_function: bool,
+        parameter: Option<&Binding>,
+        out: &mut String,
+    ) -> Result<()> {
         if self.asynchronous {
             out.push_str("(async {\n");
         } else {
             out.push_str("(|| -> JsResult<runtime::Completion> {\n");
         }
         let mut scope = locals.clone();
+        if self.shared_bindings {
+            self.declare_shared_scope(block.statement_list().statements(), &mut scope, out)?;
+        }
         if let Some(parameter) = parameter {
-            let Binding::Identifier(name) = parameter else {
-                return Err("destructured catch bindings are outside the native subset".into());
-            };
-            let symbol = name.sym();
-            if self.reserved(symbol) || self.functions.contains_key(&symbol) {
-                return Err("catch binding shadows a native function or built-in".into());
+            self.record_with_bindings(bound_names(parameter));
+            for symbol in bound_names(parameter) {
+                if !self.shared_bindings && (self.reserved(symbol) || self.functions.contains_key(&symbol)) {
+                    return Err("catch binding shadows a native function or built-in".into());
+                }
+                scope.insert(symbol, true);
+                if self.shared_bindings {
+                    writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get()).unwrap();
+                } else {
+                    writeln!(out, "let mut v{} = Value::Undefined;", symbol.get()).unwrap();
+                }
             }
-            scope.insert(symbol, true);
-            if self.shared_bindings {
-                writeln!(out, "let v{} = runtime::Binding::new(thrown);", symbol.get()).unwrap();
-            } else {
-                writeln!(out, "let mut v{} = thrown;", symbol.get()).unwrap();
-            }
+            self.emit_bind(parameter, "thrown", &scope, BindMode::Initialize, out)?;
         }
         let boundary = self.completion_boundary.replace(self.control_targets.len());
         let result = self.statement_list(
@@ -1527,6 +1775,12 @@ impl<'a> Compiler<'a> {
                 ";\nif !matches!(cleanup, Ok(runtime::Completion::Normal)) { completion = cleanup; }\n",
             );
         }
+        self.emit_completion_dispatch(in_function, out);
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn emit_completion_dispatch(&self, in_function: bool, out: &mut String) {
         out.push_str("match completion? {\nruntime::Completion::Normal => {},\n");
         let return_code = if self.completion_boundary.is_some() {
             "return Ok(runtime::Completion::Return(value))"
@@ -1536,12 +1790,22 @@ impl<'a> Compiler<'a> {
             "unreachable!()"
         };
         writeln!(out, "runtime::Completion::Return(value) => {return_code},").unwrap();
-        for (variant, transfer) in [("Break", Transfer::Break), ("Continue", Transfer::Continue)] {
-            let transfer_code = self.transfer(transfer).unwrap_or_else(|| "unreachable!();".into());
-            writeln!(out, "runtime::Completion::{variant} => {{ {transfer_code} }},").unwrap();
+        for (variant, keyword, is_continue) in [("Break", "break", false), ("Continue", "continue", true)] {
+            writeln!(out, "runtime::Completion::{variant}(idx) => match idx {{").unwrap();
+            for (idx, target) in self.control_targets.iter().enumerate() {
+                if is_continue && !matches!(target, ControlTarget::Loop(_)) {
+                    continue;
+                }
+                let action = if self.completion_boundary.is_some_and(|b| idx < b) {
+                    format!("return Ok(runtime::Completion::{variant}({idx}))")
+                } else {
+                    format!("{keyword} 'js_target{idx}")
+                };
+                writeln!(out, "{idx} => {action},").unwrap();
+            }
+            out.push_str("_ => unreachable!(),\n},\n");
         }
-        out.push_str("}\n}\n");
-        Ok(())
+        out.push_str("}\n");
     }
 
     fn text(&self, symbol: Sym) -> String {
@@ -1549,6 +1813,18 @@ impl<'a> Compiler<'a> {
             "Value::static_text(&{:?})",
             self.interner.resolve_expect(symbol).utf16()
         )
+    }
+
+    fn private_method_name(&self, symbol: Sym, kind: MethodDefinitionKind) -> String {
+        let prefix = match kind {
+            MethodDefinitionKind::Get => "get #",
+            MethodDefinitionKind::Set => "set #",
+            _ => "#",
+        };
+        let units = prefix.encode_utf16()
+            .chain(self.interner.resolve_expect(symbol).utf16().iter().copied())
+            .collect::<Vec<_>>();
+        format!("Value::static_text(&{units:?})")
     }
 
     fn value_ref_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
@@ -1573,6 +1849,54 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(format!("&({})", self.expression(expr, locals)?))
+    }
+
+    // Prepare a read/write reference before either the read or the RHS.
+    fn property_assignment_reference(
+        &self,
+        property: &PropertyAccess,
+        locals: &Locals,
+    ) -> Result<(String, String, String)> {
+        let strict = self.strict;
+        Ok(match property {
+            PropertyAccess::Private(access) => {
+                let id = self.private_ids.get(&access.field().description())
+                    .ok_or("undeclared private field")?;
+                let target = self.expression(access.target(), locals)?;
+                (
+                    format!("let _target = {target};"),
+                    format!("runtime::get_private_field(&_target, private_id{id})?"),
+                    format!("runtime::set_private_field(&_target, private_id{id}, _value)?"),
+                )
+            }
+            PropertyAccess::Super(access) => {
+                let home = self.home_object.ok_or("super property write outside method")?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(expr) => self.expression(expr, locals)?,
+                };
+                (
+                    format!("let _receiver = {}; let _key = runtime::property_key({key})?; let _target = runtime::get_prototype_of({home}.clone())?;", self.receiver),
+                    "runtime::get_property_key_with_receiver(&_target, &_key, &_receiver)?".into(),
+                    format!("runtime::set_property_key_with_receiver(&_target, _key, _value, &_receiver, {strict})?"),
+                )
+            }
+            PropertyAccess::Simple(access) => {
+                // Reading an unboxed vector as a Value creates a copy, which
+                // cannot serve as the target of a property write.
+                if self.vec_mode(access.target()).is_some() {
+                    return Err("property write requires a boxed array".into());
+                }
+                let (target, key) = self.property(property, locals)?;
+                (
+                    format!("let _target = {target}; let _raw_key = {key};
+                        let _target = runtime::require_object_coercible(_target)?;
+                        let _key = runtime::property_key(_raw_key)?;"),
+                    "runtime::get_property_key_with_receiver(&_target, &_key, &_target)?".into(),
+                    format!("runtime::set_property_key_with_receiver(&_target, _key, _value, &_target, {strict})?"),
+                )
+            }
+        })
     }
 
     fn property_ref(&self, property: &PropertyAccess, locals: &Locals) -> Result<(String, String)> {
@@ -2324,6 +2648,9 @@ impl<'a> Compiler<'a> {
         let Expression::Identifier(name) = call.function() else {
             return Ok(None);
         };
+        if call.args().iter().any(|arg| matches!(arg, Expression::Spread(_))) {
+            return Ok(None);
+        }
         let symbol = name.sym();
         let Some(&arity) = self.functions.get(&symbol) else {
             return Ok(None);
@@ -3018,6 +3345,7 @@ impl<'a> Compiler<'a> {
                     UpdateTarget::PropertyAccess(PropertyAccess::Simple(prop)) => {
                         if let PropertyAccessField::Expr(key) = prop.field()
                             && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                            && self.facts.expression(key).is_numeric_or_undef()
                         {
                             let id = sym.get();
                             let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -3060,7 +3388,7 @@ impl<'a> Compiler<'a> {
                 if operation == ArithmeticOp::Exp {
                     let left = self.number_expression(binary.lhs(), locals)?;
                     let right = self.number_expression(binary.rhs(), locals)?;
-                    return Ok(format!("({left}).powf({right})"));
+                    return Ok(format!("runtime::number_pow({left}, {right})"));
                 }
                 if operation == ArithmeticOp::Mod {
                     let left = self.number_expression(binary.lhs(), locals)?;
@@ -3142,13 +3470,13 @@ impl<'a> Compiler<'a> {
                     if rhs_fact.is_number() {
                         let rhs = self.number_expression(assign.rhs(), locals)?;
                         return Ok(Some(format!(
-                            "({receiver}).set_nested_number({row}, {col}, {rhs})?;"
+                            "({receiver}).set_nested_number({row}, {col}, {rhs}, {})?;", self.strict
                         )));
                     }
                     if rhs_fact.is_numeric_or_undef() {
                         let rhs = self.number_opt_expression(assign.rhs(), locals)?;
                         return Ok(Some(format!(
-                            "({receiver}).set_nested_number_opt({row}, {col}, {rhs})?;"
+                            "({receiver}).set_nested_number_opt({row}, {col}, {rhs}, {})?;", self.strict
                         )));
                     }
                 }
@@ -3236,11 +3564,11 @@ impl<'a> Compiler<'a> {
                     let receiver = self.array_ref_expression(prop.target(), locals)?;
                     if rhs_fact.is_number() {
                         let rhs = self.number_expression(assign.rhs(), locals)?;
-                        return Ok(Some(format!("({receiver}).set_number({idx}, {rhs})?;")));
+                        return Ok(Some(format!("({receiver}).set_number({idx}, {rhs}, {})?;", self.strict)));
                     }
                     if rhs_fact.is_numeric_or_undef() {
                         let rhs = self.number_opt_expression(assign.rhs(), locals)?;
-                        return Ok(Some(format!("({receiver}).set_number_opt({idx}, {rhs})?;")));
+                        return Ok(Some(format!("({receiver}).set_number_opt({idx}, {rhs}, {})?;", self.strict)));
                     }
                 }
             }
@@ -3249,12 +3577,131 @@ impl<'a> Compiler<'a> {
         Ok(None)
     }
 
+    fn record_with_bindings(&mut self, names: impl IntoIterator<Item = Sym>) {
+        if !self.with_scopes.is_empty() {
+            let depth = self.with_scopes.len();
+            self.with_binding_depths.extend(names.into_iter().map(|name| (name, depth)));
+        }
+    }
+
+    fn with_objects(&self, sym: Sym) -> &[String] {
+        &self.with_scopes[self.with_binding_depths.get(&sym).copied().unwrap_or(0)..]
+    }
+
+    fn with_lookup(&self, sym: Sym) -> Option<String> {
+        let objects = self.with_objects(sym);
+        if objects.is_empty() {
+            return None;
+        }
+        let objects = objects.iter().rev().map(|name| format!("&{name}")).collect::<Vec<_>>();
+        Some(format!(
+            "let __key = {}; let __object = runtime::resolve_with(&__key, &[{}])?;",
+            self.text(sym), objects.join(", ")
+        ))
+    }
+
+    fn with_read(&self, name: Identifier, locals: &Locals) -> String {
+        self.expression_inner(&Expression::Identifier(name), locals)
+            .unwrap_or_else(|_| format!("runtime::read_global({}, false)?", self.text(name.sym())))
+    }
+
+    fn with_write(&self, sym: Sym, locals: &Locals, value: &str) -> String {
+        let fallback = match locals.get(&sym) {
+            Some(mutable) => format!("v{}.set(__value, {mutable})?", sym.get()),
+            None => format!("runtime::write_global(__key.clone(), __value, {})?", self.strict),
+        };
+        format!(
+            "{{ let __value = {value}; if let Some(__target) = __object {{
+                runtime::write_with_binding(__target, &__key, __value, {})?
+            }} else {{ {fallback} }} }}", self.strict
+        )
+    }
+
     fn expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
+        if let Expression::Identifier(name) = expr
+            && let Some(lookup) = self.with_lookup(name.sym())
+        {
+            let fallback = self.with_read(*name, locals);
+            return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                runtime::get(__target, &__key)?
+            }} else {{ {fallback} }} }}"));
+        }
+        if let Expression::Call(call) = expr
+            && let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+            && let Some(lookup) = self.with_lookup(name.sym())
+        {
+            let args = self.build_spread_args(call.args(), locals)?;
+            let fallback = self.expression_inner(expr, locals).unwrap_or_else(|_| {
+                let callee = self.with_read(*name, locals);
+                format!("({callee}).call(&({args}))?")
+            });
+            return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                let __callee = runtime::get(__target, &__key)?;
+                __callee.call_with_receiver(__target.clone(), &({args}))?
+            }} else {{ {fallback} }} }}"));
+        }
+        self.expression_inner(expr, locals)
+    }
+
+    fn optional_chain(&self, chain: &Optional, locals: &Locals) -> Result<String> {
+        let (target, receiver) = match unwrap_parens_expr(chain.target()) {
+            Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
+                let target = self.expression(access.target(), locals)?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                };
+                (format!("runtime::get(&chain_receiver, &({key}))?"), target)
+            }
+            Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+                let target = self.expression(access.target(), locals)?;
+                let id = self.private_ids.get(&access.field().description()).ok_or("undeclared private field")?;
+                (format!("runtime::get_private_field(&chain_receiver, private_id{id})?"), target)
+            }
+            Expression::PropertyAccess(PropertyAccess::Super(access)) => {
+                let home = self.home_object.ok_or("super property access outside method")?;
+                let key = match access.field() {
+                    PropertyAccessField::Const(name) => self.text(name.sym()),
+                    PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                };
+                (format!("runtime::super_get(&{home}, &({key}), &chain_receiver)?"), self.receiver.into())
+            }
+            target => (self.expression(target, locals)?, "Value::Undefined".into()),
+        };
+        let mut code = format!("{{ let chain_receiver = {receiver}; let mut chain_value = {target}; 'optional: {{");
+        for operation in chain.chain() {
+            if operation.shorted() {
+                code.push_str("if matches!(chain_value, Value::Null | Value::Undefined) { break 'optional (Value::Undefined, Value::Undefined); }");
+            }
+            match operation.kind() {
+                OptionalOperationKind::SimplePropertyAccess { field } => {
+                    let key = match field {
+                        PropertyAccessField::Const(name) => self.text(name.sym()),
+                        PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                    };
+                    write!(code, "let chain_receiver = chain_value; chain_value = runtime::get(&chain_receiver, &({key}))?;").unwrap();
+                }
+                OptionalOperationKind::PrivatePropertyAccess { field } => {
+                    let id = self.private_ids.get(&field.description()).ok_or("undeclared private field")?;
+                    write!(code, "let chain_receiver = chain_value; chain_value = runtime::get_private_field(&chain_receiver, private_id{id})?;").unwrap();
+                }
+                OptionalOperationKind::Call { args } => {
+                    let args = self.build_spread_args(args, locals)?;
+                    write!(code, "let chain_args = {args}; chain_value = chain_value.call_with_receiver(chain_receiver, &chain_args)?; let chain_receiver = Value::Undefined;").unwrap();
+                }
+            }
+        }
+        code.push_str("(chain_value, chain_receiver) } }");
+        Ok(code)
+    }
+
+    fn expression_inner(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         let unsupported = || at(expr, "expression is outside the native subset");
         Ok(match expr {
             Expression::Literal(literal) => match literal.kind() {
                 LiteralKind::Int(value) => number(f64::from(*value)),
                 LiteralKind::Num(value) => number(*value),
+                LiteralKind::BigInt(value) => format!("runtime::bigint_str({:?})", value.to_string()),
                 LiteralKind::Bool(value) => format!("Value::Bool({value})"),
                 LiteralKind::String(symbol) => self.text(*symbol),
                 LiteralKind::Null => "Value::Null".into(),
@@ -3307,12 +3754,60 @@ impl<'a> Compiler<'a> {
                         Some("Infinity") => number(f64::INFINITY),
                         Some("NaN") => number(f64::NAN),
                         Some("globalThis") if self.shared_bindings => "runtime::global_this()".into(),
+                        Some("$262") if self.shared_bindings => "runtime::test262_object()".into(),
                         Some("JSON") => "runtime::json_object()".into(),
+                        Some("Symbol") => "runtime::symbol_function()".into(),
+                        Some("Reflect") => "runtime::reflect_object()".into(),
+                        Some("Proxy") => "runtime::proxy_function()".into(),
+                        Some("Map") => "runtime::collections::map_function()".into(),
+                        Some("Set") => "runtime::collections::set_function()".into(),
+                        Some("WeakMap") => "runtime::collections::weakmap_function()".into(),
+                        Some("WeakSet") => "runtime::collections::weakset_function()".into(),
+                        Some("WeakRef") => "runtime::collections::weakref_function()".into(),
+                        Some("FinalizationRegistry") => "runtime::collections::finalization_registry_function()".into(),
+                        Some("RegExp") => "runtime::regexp::regexp_function()".into(),
+                        Some("Date") => "runtime::date::date_function()".into(),
+                        Some("Promise") => "runtime::promise::promise_function()".into(),
+                        Some("Atomics") => "runtime::typed_array::atomics_object()".into(),
+                        Some("Temporal") => "runtime::temporal::temporal_object()".into(),
+                        Some("Iterator") => "runtime::extras::iterator_function()".into(),
+                        Some("DisposableStack") => "runtime::extras::disposable_stack_function()".into(),
+                        Some("AsyncDisposableStack") => "runtime::extras::async_disposable_stack_function()".into(),
+                        Some("AggregateError") => "runtime::date::aggregate_error_constructor()".into(),
+                        Some("SuppressedError") => "runtime::date::suppressed_error_constructor()".into(),
+                        Some("parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                            | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent") => {
+                            format!("runtime::read_global({}, false)?", self.text(symbol))
+                        }
+                        Some("ArrayBuffer") => "runtime::typed_array::array_buffer_function()".into(),
+                        Some("SharedArrayBuffer") => "runtime::typed_array::shared_array_buffer_function()".into(),
+                        Some("DataView") => "runtime::typed_array::data_view_function()".into(),
+                        Some("Int8Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Int8)".into(),
+                        Some("Uint8Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Uint8)".into(),
+                        Some("Uint8ClampedArray") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Uint8Clamped)".into(),
+                        Some("Int16Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Int16)".into(),
+                        Some("Uint16Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Uint16)".into(),
+                        Some("Int32Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Int32)".into(),
+                        Some("Uint32Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Uint32)".into(),
+                        Some("Float16Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Float16)".into(),
+                        Some("Float32Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Float32)".into(),
+                        Some("Float64Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::Float64)".into(),
+                        Some("BigInt64Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::BigInt64)".into(),
+                        Some("BigUint64Array") => "runtime::typed_array::typed_array_function(runtime::typed_array::TypedArrayKind::BigUint64)".into(),
+                        Some("Object") => "runtime::object_function()".into(),
                         Some("String") => "runtime::string_function()".into(),
+                        Some("Number") => "runtime::number_function()".into(),
+                        Some("Array") => "runtime::array_function()".into(),
+                        Some("Math") => "runtime::math_object()".into(),
+                        Some("BigInt") => "runtime::bigint_function()".into(),
+                        Some("Boolean") => "runtime::boolean_function()".into(),
                         Some("eval") if self.allow_ferric_vm => {
                             self.uses_ferric_vm.set(true);
                             self.vm_needs_parser.set(true);
                             "Value::compiled_function(false, |_, _, args| ferric_vm::indirect_eval(args))".into()
+                        }
+                        Some("eval") if self.shared_bindings => {
+                            "Value::compiled_function(false, |_, _, _| Err(\"runtime-created JavaScript source is outside the native subset\".into()))".into()
                         }
                         Some(ctor_name) if self.allow_ferric_vm && dynamic_function_kind(ctor_name).is_some() => {
                             let kind = dynamic_function_kind(ctor_name).unwrap();
@@ -3321,6 +3816,9 @@ impl<'a> Compiler<'a> {
                             format!("Value::compiled_function(true, |_, _, args| ferric_vm::dynamic_function({kind}, args))")
                         }
                         Some("Function") => "runtime::function_constructor()".into(),
+                        _ if self.can_resolve_global_property(symbol) => {
+                            format!("runtime::read_global({}, false)?", self.text(symbol))
+                        }
                         _ => return Err(at(expr, "unbound identifier or unsupported capture")),
                     }
                 }
@@ -3330,17 +3828,23 @@ impl<'a> Compiler<'a> {
             Expression::ArrowFunction(function) => {
                 self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Arrow)?
             }
-            Expression::FunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, false, FunctionKind::Ordinary)?
+            Expression::FunctionExpression(function) => {
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, false, false,
+                )?
             }
             Expression::AsyncArrowFunction(function) => {
                 self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Arrow)?
             }
-            Expression::AsyncFunctionExpression(function) if !function.has_binding_identifier() => {
-                self.closure(function.parameters(), function.body(), locals, true, FunctionKind::Ordinary)?
+            Expression::AsyncFunctionExpression(function) => {
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, true, false,
+                )?
             }
             Expression::GeneratorExpression(function)
-                if self.force_ferric_vm && !function.has_binding_identifier() =>
+                if self.force_ferric_vm && self.with_scopes.is_empty() && !function.has_binding_identifier() =>
             {
                 self.uses_ferric_vm.set(true);
                 self.precompile_vm_fn(
@@ -3351,7 +3855,7 @@ impl<'a> Compiler<'a> {
                 )?
             }
             Expression::AsyncGeneratorExpression(function)
-                if self.force_ferric_vm && !function.has_binding_identifier() =>
+                if self.force_ferric_vm && self.with_scopes.is_empty() && !function.has_binding_identifier() =>
             {
                 self.uses_ferric_vm.set(true);
                 self.precompile_vm_fn(
@@ -3361,9 +3865,107 @@ impl<'a> Compiler<'a> {
                     "ferric_vm::FunctionKind::AsyncGenerator",
                 )?
             }
+            Expression::GeneratorExpression(function) => {
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, false, true,
+                )?
+            }
+            Expression::AsyncGeneratorExpression(function) => {
+                self.closure_named(
+                    function.name().map(|id| id.sym()), function.has_binding_identifier(),
+                    function.parameters(), function.body(), locals, true, true,
+                )?
+            }
+            Expression::Optional(chain) if self.shared_bindings => format!("({}).0", self.optional_chain(chain, locals)?),
+            Expression::BinaryInPrivate(b) => {
+                let id = self.private_ids.get(&b.lhs().description())
+                    .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
+                let rhs = self.expression(b.rhs(), locals)?;
+                format!("Value::Bool(runtime::has_private_field(&({rhs}), private_id{id})?)")
+            }
+            Expression::TemplateLiteral(tmpl) => {
+                let mut parts = Vec::new();
+                for elem in tmpl.elements() {
+                    match elem {
+                        boa_ast::expression::literal::TemplateElement::String(sym) => {
+                            let s = self.text(*sym);
+                            if !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                        boa_ast::expression::literal::TemplateElement::Expr(e) => {
+                            let ev = self.expression(e, locals)?;
+                            parts.push(format!("runtime::to_string({ev})?"));
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    "Value::static_text(&[])".into()
+                } else if parts.len() == 1 {
+                    parts.into_iter().next().unwrap()
+                } else {
+                    format!("runtime::concat_strings(&[{}])?", parts.join(", "))
+                }
+            }
+            Expression::TaggedTemplate(tagged) => {
+                let mut cooked_parts = Vec::new();
+                for c in tagged.cookeds() {
+                    match c {
+                        Some(sym) => cooked_parts.push(self.text(*sym)),
+                        None => cooked_parts.push("Value::Undefined".into()),
+                    }
+                }
+                let mut raw_parts = Vec::new();
+                for r in tagged.raws() {
+                    raw_parts.push(self.text(*r));
+                }
+                let mut arg_exprs = Vec::new();
+                for e in tagged.exprs() {
+                    arg_exprs.push(self.expression(e, locals)?);
+                }
+                let tag_call = match unwrap_parens_expr(tagged.tag()) {
+                    Expression::PropertyAccess(prop) => {
+                        let (recv, key) = self.property(prop, locals)?;
+                        format!("{{ let _recv = {recv}; let _key = {key}; let _fn = runtime::get(&_recv, &_key)?; _fn.call_with_receiver(_recv, &_targs)? }}")
+                    }
+                    other => {
+                        let callee = self.expression(other, locals)?;
+                        format!("({callee}).call(&_targs)?")
+                    }
+                };
+                format!(
+                    "{{ let _raw = Value::array(vec![{}]); runtime::freeze_array(&_raw)?; let _tmpl = Value::array(vec![{}]); runtime::set_template_raw(&_tmpl, _raw)?; let mut _targs = vec![_tmpl]; _targs.extend([{}]); {tag_call} }}",
+                    raw_parts.join(", "),
+                    cooked_parts.join(", "),
+                    arg_exprs.join(", "),
+                )
+            }
+            Expression::Yield(yield_expr) => {
+                let target = yield_expr.target()
+                    .map(|e| self.expression(e, locals))
+                    .transpose()?
+                    .unwrap_or_else(|| "Value::Undefined".into());
+                let suspension = if yield_expr.delegate() {
+                    format!(
+                        "runtime::generator::yield_delegate(__gen_ch_body.clone(), {target}, {}).await?",
+                        self.in_async_generator
+                    )
+                } else if self.in_async_generator {
+                    format!("runtime::generator::yield_async_value(__gen_ch_body.clone(), {target}).await?")
+                } else {
+                    format!("runtime::generator::yield_value(__gen_ch_body.clone(), {target}).await?")
+                };
+                let completion = if self.completion_boundary.is_some() {
+                    "runtime::Completion::Return(value)"
+                } else {
+                    "value"
+                };
+                format!("match {suspension} {{ runtime::generator::Resume::Next(value) => value, runtime::generator::Resume::Return(value) => return Ok({completion}), }}")
+            }
             Expression::ImportCall(call) if call.phase() == ImportPhase::Evaluation => {
-                let referrer = self.module_referrer.ok_or_else(unsupported)?;
-                if self.allow_ferric_vm
+                let referrer = self.module_referrer;
+                if referrer.is_some() && self.allow_ferric_vm
                     && !matches!(
                         unwrap_parens_expr(call.specifier()),
                         Expression::Literal(lit) if matches!(lit.kind(), LiteralKind::String(_))
@@ -3372,10 +3974,47 @@ impl<'a> Compiler<'a> {
                     self.uses_ferric_vm.set(true);
                     self.vm_needs_parser.set(true);
                 }
+                let has_operand = |symbol| {
+                    contains(call.specifier(), symbol)
+                        || call.options().is_some_and(|options| contains(options, symbol))
+                };
+                let yields = has_operand(ContainsSymbol::YieldExpression);
+                let suspends = yields || has_operand(ContainsSymbol::AwaitExpression);
                 let specifier = self.expression(call.specifier(), locals)?;
                 let options = call.options().map(|options| self.expression(options, locals))
                     .transpose()?.unwrap_or_else(|| "Value::Undefined".into());
-                format!("runtime::modules::import({referrer}, {specifier}, {options})")
+                let operands = format!("let specifier = {specifier}; let options = {options};");
+                if yields {
+                    // A generator return resumes at the yield and must leave
+                    // the generator instead of becoming an import rejection.
+                    let (outcome, normal) = if self.completion_boundary.is_some() {
+                        ("runtime::Completion", "runtime::Completion::Normal")
+                    } else {
+                        ("Value", "Value::Undefined")
+                    };
+                    format!(
+                        "{{ let mut operands = None; let outcome: JsResult<{outcome}> = async {{
+                            {operands} operands = Some((specifier, options)); Ok({normal})
+                        }}.await; match outcome {{
+                            Ok(value) => match operands {{
+                                Some(values) => runtime::modules::import({referrer:?}, Ok(values)),
+                                None => return Ok(value),
+                            }},
+                            Err(error) => runtime::modules::import({referrer:?}, Err(error)),
+                        }} }}"
+                    )
+                } else {
+                    let evaluate = if suspends {
+                        format!("async {{ {operands} Ok((specifier, options)) }}.await")
+                    } else {
+                        format!("(|| {{ {operands} Ok((specifier, options)) }})()")
+                    };
+                    format!("runtime::modules::import({referrer:?}, {evaluate})")
+                }
+            }
+            Expression::ImportMeta(_) => {
+                let referrer = self.module_referrer.ok_or_else(unsupported)?;
+                format!("runtime::modules::import_meta({referrer})?")
             }
             Expression::Await(await_) if self.asynchronous => {
                 let operand = self.expression(await_.target(), locals)?;
@@ -3383,6 +4022,24 @@ impl<'a> Compiler<'a> {
             }
             Expression::Parenthesized(inner) => self.expression(inner.expression(), locals)?,
             Expression::ArrayLiteral(array) => {
+                if array.as_ref().iter().any(|element| matches!(element, Some(Expression::Spread(_)))) {
+                    let mut code = String::from("{ let mut items = Vec::new();");
+                    for element in array.as_ref() {
+                        match element {
+                            Some(Expression::Spread(spread)) => {
+                                let target = self.expression(spread.target(), locals)?;
+                                write!(code, "let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ items.push(v); }}").unwrap();
+                            }
+                            Some(element) => {
+                                let val = self.expression(element, locals)?;
+                                write!(code, "items.push({val});").unwrap();
+                            }
+                            None => code.push_str("items.push(Value::Hole);"),
+                        }
+                    }
+                    code.push_str("Value::array(items) }");
+                    return Ok(code);
+                }
                 if self.specialize
                     && array.as_ref().iter().all(|element| {
                         element
@@ -3414,23 +4071,47 @@ impl<'a> Compiler<'a> {
             Expression::ObjectLiteral(object) => {
                 let mut code = String::from("{ let object = Value::object();");
                 for property in object.properties() {
-                    let (name, value) = match property {
+                    if let PropertyDefinition::SpreadObject(spread) = property {
+                        let source = self.expression(spread, locals)?;
+                        write!(code, "runtime::copy_data_properties(&object, &({source}), &[])?;").unwrap();
+                        continue;
+                    }
+                    if let PropertyDefinition::IdentifierReference(ident) = property {
+                        let key = self.text(ident.sym());
+                        let id_expr = Expression::Identifier(*ident);
+                        let value = self.expression(&id_expr, locals)?;
+                        write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, false)?;").unwrap();
+                        continue;
+                    }
+                    let (name, value, prototype_setter, accessor, is_method) = match property {
                         PropertyDefinition::Property(name, value) => {
-                            (name, self.expression(value, locals)?)
+                            (name, self.expression(value, locals)?,
+                                matches!(name, PropertyName::Literal(name) if self.name(name.sym()) == Some("__proto__")), None, false)
                         }
                         PropertyDefinition::MethodDefinition(method)
                             if self.shared_bindings && matches!(
                                 method.kind(), MethodDefinitionKind::Ordinary | MethodDefinitionKind::Async
+                                    | MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator
+                                    | MethodDefinitionKind::Get | MethodDefinitionKind::Set
                             ) =>
                         {
-                            let value = self.closure(
+                            let mc = self.clone_for_body(self.receiver, Some("home_object"), self.super_ctor);
+                            let value = mc.closure_gen(
                                 method.parameters(),
                                 method.body(),
                                 locals,
-                                method.kind() == MethodDefinitionKind::Async,
+                                matches!(method.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
+                                matches!(method.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
                                 FunctionKind::Method,
+                                None,
                             )?;
-                            (method.name(), value)
+                            let value = format!("{{ let home_object = object.clone(); {value} }}");
+                            let accessor = match method.kind() {
+                                MethodDefinitionKind::Get => Some(true),
+                                MethodDefinitionKind::Set => Some(false),
+                                _ => None,
+                            };
+                            (method.name(), value, false, accessor, true)
                         }
                         _ => return Err(at(expr, "object literal requires data properties or ordinary methods")),
                     };
@@ -3438,14 +4119,72 @@ impl<'a> Compiler<'a> {
                         PropertyName::Literal(name) => self.text(name.sym()),
                         PropertyName::Computed(key) => self.expression(key, locals)?,
                     };
-                    write!(code, "runtime::set(&object, &({key}), {value})?;").unwrap();
+                    if let Some(getter) = accessor {
+                        let prefix = if getter { "Some(\"get \")" } else { "Some(\"set \")" };
+                        write!(code, "{{ let __k = runtime::property_key({key})?; let __v = ({value}).with_function_name_for_key(&__k, {prefix}); runtime::define_literal_accessor(&object, __k, __v, {getter}); }}").unwrap();
+                    } else if is_method {
+                        write!(code, "{{ let __k = runtime::property_key({key})?; let __v = ({value}).with_function_name_for_key(&__k, None); runtime::define_literal_property(&object, __k, __v, {prototype_setter})?; }}").unwrap();
+                    } else {
+                        write!(code, "runtime::define_literal_property(&object, runtime::property_key({key})?, {value}, {prototype_setter})?;").unwrap();
+                    }
                 }
                 code.push_str("object }");
                 code
             }
+            Expression::RegExpLiteral(re) => {
+                let pat = self.name(re.pattern()).unwrap_or("");
+                let flags = self.name(re.flags()).unwrap_or("");
+                format!("runtime::regexp::make_regexp({pat:?}, {flags:?})?")
+            }
+            Expression::ClassExpression(class) => {
+                let name = class.name().map(|name| name.sym());
+                let (binding_name, inferred_name) = if class.name_scope().is_some() {
+                    (name, None)
+                } else {
+                    (None, name)
+                };
+                self.compile_class(
+                    binding_name,
+                    inferred_name.map(|sym| self.text(sym)),
+                    class.super_ref(),
+                    class.constructor(),
+                    class.elements(),
+                    locals,
+                )?
+            }
+            Expression::SuperCall(call) => {
+                let super_ctor = self.super_ctor.ok_or_else(|| at(expr, "super() call outside derived constructor"))?;
+                let args = if call.arguments().iter().any(|a| matches!(a, Expression::Spread(_))) {
+                    self.build_spread_args(call.arguments(), locals)?
+                } else {
+                    let list = call.arguments().iter().map(|a| self.expression(a, locals)).collect::<Result<Vec<_>>>()?;
+                    format!("vec![{}]", list.join(", "))
+                };
+                format!(
+                    "{{ let super_constructor = {super_ctor}.super_constructor()?; let super_args = {args}; {super_ctor}.construct(super_constructor, &super_args)? }}"
+                )
+            }
             Expression::PropertyAccess(property) => {
+                match property {
+                    PropertyAccess::Private(priv_acc) => {
+                        let id = self.private_ids.get(&priv_acc.field().description())
+                            .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
+                        let target = self.expression(priv_acc.target(), locals)?;
+                        return Ok(format!("runtime::get_private_field(&({target}), private_id{id})?"));
+                    }
+                    PropertyAccess::Super(super_acc) => {
+                        let home = self.home_object.ok_or_else(|| at(expr, "super property access outside method"))?;
+                        let key = match super_acc.field() {
+                            PropertyAccessField::Const(name) => self.text(name.sym()),
+                            PropertyAccessField::Expr(e) => self.expression(e, locals)?,
+                        };
+                        return Ok(format!("runtime::super_get(&{home}, &({key}), &({}))?", self.receiver));
+                    }
+                    PropertyAccess::Simple(_) => {}
+                }
                 if let PropertyAccess::Simple(property) = property
                     && let Expression::Identifier(object) = property.target()
+                    && self.with_objects(object.sym()).is_empty()
                     && matches!(self.name(object.sym()), Some("Object" | "Array"))
                     && let PropertyAccessField::Const(name) = property.field()
                     && self.name(name.sym()) == Some("prototype")
@@ -3489,7 +4228,7 @@ impl<'a> Compiler<'a> {
                         });
                     }
                     let receiver = self.array_ref_expression(prop.target(), locals)?;
-                    return Ok(format!("({receiver}).get_numeric_int({idx})"));
+                    return Ok(format!("({receiver}).get_numeric_int({idx})?"));
                 }
                 if let Some((receiver, index)) = self.numeric_array_access(property, locals)? {
                     if let PropertyAccess::Simple(prop) = property
@@ -3512,7 +4251,7 @@ impl<'a> Compiler<'a> {
                             ),
                         });
                     }
-                    return Ok(format!("({receiver}).get_numeric({index})"));
+                    return Ok(format!("({receiver}).get_numeric({index})?"));
                 }
                 if let PropertyAccess::Simple(property) = property
                     && self.facts.expression(property.target()).is_array()
@@ -3530,6 +4269,50 @@ impl<'a> Compiler<'a> {
                 format!("runtime::get({target}, {key})?")
             }
             Expression::Assign(assign) => {
+                let rhs = || -> Result<String> {
+                    if let AssignTarget::Identifier(name) = assign.lhs()
+                        && matches!(assign.op(), AssignOp::Assign | AssignOp::BoolAnd | AssignOp::BoolOr | AssignOp::Coalesce)
+                    {
+                        if let Expression::ClassExpression(class) = unwrap_parens_expr(assign.rhs())
+                            && class.name_scope().is_none()
+                        {
+                            return self.compile_class(
+                                None, Some(self.text(name.sym())), class.super_ref(), class.constructor(),
+                                class.elements(), locals,
+                            );
+                        }
+                        if is_anonymous_function_def(assign.rhs()) {
+                            let value = self.expression(assign.rhs(), locals)?;
+                            return Ok(format!("({value}).with_function_name({})", self.text(name.sym())));
+                        }
+                    }
+                    self.expression(assign.rhs(), locals)
+                };
+                if let AssignTarget::Identifier(name) = assign.lhs()
+                    && let Some(lookup) = self.with_lookup(name.sym())
+                {
+                    let sym = name.sym();
+                    let rhs = rhs()?;
+                    let operation = match assign.op() {
+                        AssignOp::Assign => self.with_write(sym, locals, &rhs),
+                        op => {
+                            let fallback = self.with_read(*name, locals);
+                            let read = format!("if let Some(__target) = __object {{
+                                runtime::get(__target, &__key)?
+                            }} else {{ {fallback} }}");
+                            let binary = compound_to_binary(op).ok_or_else(unsupported)?;
+                            let result = if matches!(binary, BinaryOp::Logical(_)) {
+                                let write = self.with_write(sym, locals, &rhs);
+                                binary_code(binary, "__old", &write).ok_or_else(unsupported)?
+                            } else {
+                                let value = binary_code(binary, "__old", &rhs).ok_or_else(unsupported)?;
+                                self.with_write(sym, locals, &value)
+                            };
+                            format!("let __old = {read}; {result}")
+                        }
+                    };
+                    return Ok(format!("{{ {lookup} {operation} }}"));
+                }
                 if assign.op() == AssignOp::Assign {
                     match assign.lhs() {
                         AssignTarget::Identifier(name)
@@ -3538,7 +4321,7 @@ impl<'a> Compiler<'a> {
                             let sym = name.sym();
                             let name = sym.get();
                             if self.shared_bindings {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let mutable = locals[&sym];
                                 return Ok(format!("v{name}.set({rhs}, {mutable})?"));
                             }
@@ -3569,11 +4352,34 @@ impl<'a> Compiler<'a> {
                                     "{{ let value = {rhs}; v{name} = value.clone(); Value::Array(value) }}"
                                 )
                             } else {
-                                let value = self.expression(assign.rhs(), locals)?;
+                                let value = rhs()?;
                                 format!(
                                     "{{ let value = {value}; v{name} = value.clone(); value }}"
                                 )
                             }
+                        }
+                        AssignTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                            && self.can_resolve_global_property(name.sym()) =>
+                        {
+                            let key = self.text(name.sym());
+                            let value = rhs()?;
+                            format!("runtime::write_global({key}, {value}, {})?", self.strict)
+                        }
+                        AssignTarget::Access(PropertyAccess::Private(priv_acc)) => {
+                            let id = self.private_ids.get(&priv_acc.field().description())
+                                .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
+                            let target = self.expression(priv_acc.target(), locals)?;
+                            let value = rhs()?;
+                            format!("runtime::set_private_field(&({target}), private_id{id}, {value})?")
+                        }
+                        AssignTarget::Access(PropertyAccess::Super(super_acc)) => {
+                            let home = self.home_object.ok_or_else(|| at(expr, "super property write outside method"))?;
+                            let key = match super_acc.field() {
+                                PropertyAccessField::Const(name) => self.text(name.sym()),
+                                PropertyAccessField::Expr(e) => self.expression(e, locals)?,
+                            };
+                            let value = rhs()?;
+                            format!("runtime::super_set(&{home}, &({key}), {value}, &({}), {})?", self.receiver, self.strict)
                         }
                         AssignTarget::Access(property) => {
                             if let PropertyAccess::Simple(prop) = property
@@ -3607,14 +4413,21 @@ impl<'a> Compiler<'a> {
                                     "{{ let _idx = {idx}; let _val = {rhs}; Value::Number(runtime::vec_set({mut_code}, _idx, _val)?) }}"
                                 ));
                             }
-                            let value = self.expression(assign.rhs(), locals)?;
+                            let value = rhs()?;
                             if let Some((receiver, index)) =
                                 self.numeric_array_access(property, locals)?
                             {
-                                return Ok(format!("({receiver}).set_numeric({index}, {value})?"));
+                                return Ok(format!("({receiver}).set_numeric({index}, {value}, {})?", self.strict));
                             }
                             let (target, key) = self.property_ref(property, locals)?;
                             format!("runtime::set_property({target}, {key}, {value}, {})?", self.strict)
+                        }
+                        AssignTarget::Pattern(pattern) => {
+                            let rhs = rhs()?;
+                            let mut code = format!("{{ let rhs_val = {rhs};\n");
+                            self.emit_bind_pattern(pattern, "rhs_val.clone()", locals, BindMode::AssignExpr, &mut code)?;
+                            code.push_str("rhs_val }");
+                            code
                         }
                         _ => {
                             return Err(at(
@@ -3631,12 +4444,32 @@ impl<'a> Compiler<'a> {
                         {
                             let sym = name.sym();
                             let id = sym.get();
+                            if matches!(bin_op, BinaryOp::Logical(_)) {
+                                let read = self.with_read(*name, locals);
+                                let write = if self.shared_bindings {
+                                    format!("v{id}.set({}, {})?", rhs()?, locals[&sym])
+                                } else {
+                                    let fact = self.facts.binding(sym);
+                                    if matches!(fact, Fact::Int | Fact::Number | Fact::NumberOrUndefined | Fact::Boolean)
+                                        || fact.is_array()
+                                    {
+                                        return Err(at(expr, "logical assignment requires a dynamic binding"));
+                                    }
+                                    format!("{{ let _value = {}; v{id} = _value.clone(); _value }}", rhs()?)
+                                };
+                                return binary_code(bin_op, &read, &write).ok_or_else(unsupported);
+                            }
                             if self.shared_bindings {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let value = binary_code(bin_op, &format!("v{id}.get()?"), &rhs)
                                     .ok_or_else(unsupported)?;
                                 let mutable = locals[&sym];
                                 return Ok(format!("v{id}.set({value}, {mutable})?"));
+                            }
+                            if self.facts.binding(sym).is_numeric_or_undef()
+                                && !self.facts.expression(assign.rhs()).is_numeric_or_undef()
+                            {
+                                return Err(at(expr, "compound assignment requires a dynamic binding"));
                             }
                             if self.facts.binding(sym) == Fact::Int {
                                 if let Some(int_expr) = int_compound_code(
@@ -3683,17 +4516,30 @@ impl<'a> Compiler<'a> {
                                     rendered.join(", ")
                                 )
                             } else {
-                                let rhs = self.expression(assign.rhs(), locals)?;
+                                let rhs = rhs()?;
                                 let op_expr = binary_code(bin_op, &format!("v{id}.clone()"), &rhs)
                                     .ok_or_else(unsupported)?;
                                 format!("{{ let value = {op_expr}; v{id} = value.clone(); value }}")
                             }
                         }
+                        AssignTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                            && self.can_resolve_global_property(name.sym()) =>
+                        {
+                            let key = self.text(name.sym());
+                            let read = "runtime::read_global(_key.clone(), false)?";
+                            let write = format!("runtime::write_global(_key, _value, {})?", self.strict);
+                            let operation = compound_assignment_code(bin_op, read, &rhs()?, &write)
+                                .ok_or_else(unsupported)?;
+                            format!("{{ let _key = {key}; {operation} }}")
+                        }
                         AssignTarget::Access(property) => {
-                            if let PropertyAccess::Simple(prop) = property
+                            if !matches!(bin_op, BinaryOp::Logical(_))
+                                && let PropertyAccess::Simple(prop) = property
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && let Some((sym, mode)) = self.vec_mode(prop.target())
                                 && matches!(mode, VecMode::MutRef | VecMode::I32MutRef)
+                                && self.facts.expression(key).is_numeric_or_undef()
+                                && self.facts.expression(assign.rhs()).is_numeric_or_undef()
                             {
                                 let id = sym.get();
                                 let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
@@ -3756,8 +4602,11 @@ impl<'a> Compiler<'a> {
                                     "{{ let _idx = {idx}; let _cur = runtime::vec_get({ref_code}, _idx).unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(runtime::vec_set({ref_code}, _idx, _nv)?) }}"
                                 ));
                             }
-                            if let PropertyAccess::Simple(prop) = property
+                            if !matches!(bin_op, BinaryOp::Logical(_))
+                                && let PropertyAccess::Simple(prop) = property
+                                && self.vec_mode(prop.target()).is_none()
                                 && self.facts.expression(prop.target()).is_number_array()
+                                && self.facts.expression(assign.rhs()).is_number()
                                 && let PropertyAccessField::Expr(key) = prop.field()
                                 && self.facts.expression(key).is_numeric_or_undef()
                             {
@@ -3768,16 +4617,13 @@ impl<'a> Compiler<'a> {
                                         .ok_or_else(unsupported)?;
                                 let receiver = self.array_ref_expression(prop.target(), locals)?;
                                 return Ok(format!(
-                                    "{{ let _idx = {idx}; let _cur = ({receiver}).get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(({receiver}).set_number(_idx, _nv)?) }}"
+                                    "{{ let _receiver = ({receiver}).clone(); let _idx = {idx}; let _cur = _receiver.get_number(_idx)?.unwrap_or(f64::NAN); let _nv = {op_expr}; Value::Number(_receiver.set_number(_idx, _nv, {})?) }}", self.strict
                                 ));
                             }
-                            let (target, key) = self.property(property, locals)?;
-                            let rhs = self.expression(assign.rhs(), locals)?;
-                            let cur = format!("runtime::get(&_t, &_k)?");
-                            let op_expr = binary_code(bin_op, &cur, &rhs).ok_or_else(unsupported)?;
-                            format!(
-                                "{{ let _t = {target}; let _k = {key}; let _v = {op_expr}; runtime::set_property(&_t, &_k, _v, {})? }}", self.strict
-                            )
+                            let (setup, read, write) = self.property_assignment_reference(property, locals)?;
+                            let operation = compound_assignment_code(bin_op, &read, &rhs()?, &write)
+                                .ok_or_else(unsupported)?;
+                            format!("{{ {setup} {operation} }}")
                         }
                         _ => {
                             return Err(at(
@@ -3798,15 +4644,30 @@ impl<'a> Compiler<'a> {
                     update.op(),
                     UpdateOp::IncrementPost | UpdateOp::DecrementPost
                 );
+                let result = if is_post { "_old" } else { "_new" };
                 match update.target() {
+                    UpdateTarget::Identifier(name) if !self.with_objects(name.sym()).is_empty() => {
+                        let sym = name.sym();
+                        let lookup = self.with_lookup(sym).unwrap();
+                        let fallback = self.with_read(*name, locals);
+                        let write = self.with_write(sym, locals, "__new.clone()");
+                        let result = if is_post { "__old" } else { "__new" };
+                        format!("{{ {lookup}
+                            let __value = if let Some(__target) = __object {{
+                                runtime::get(__target, &__key)?
+                            }} else {{ {fallback} }};
+                            let (__old, __new) = runtime::update_values(__value, {delta})?;
+                            let _ = {write};
+                            {result}
+                        }}")
+                    }
                     UpdateTarget::Identifier(name) if self.can_assign_binding(locals, name.sym()) => {
                         let sym = name.sym();
                         let id = sym.get();
                         if self.shared_bindings {
-                            let result = if is_post { "old" } else { "old + delta" };
                             let mutable = locals[&sym];
                             return Ok(format!(
-                                "{{ let old = v{id}.get()?.number()?; let delta = {delta}; v{id}.set(Value::Number(old + delta), {mutable})?; Value::Number({result}) }}"
+                                "{{ let (_old, _new) = runtime::update_values(v{id}.get()?, {delta})?; v{id}.set(_new.clone(), {mutable})?; {result} }}"
                             ));
                         }
                         if self.facts.binding(sym) == Fact::Int {
@@ -3837,20 +4698,23 @@ impl<'a> Compiler<'a> {
                                     "{{ let _new = v{id}.unwrap_or(f64::NAN) + {delta}; v{id} = Some(_new); Value::Number(_new) }}"
                                 )
                             }
-                        } else if is_post {
-                            format!(
-                                "{{ let _old = v{id}.number()?; v{id} = Value::Number(_old + {delta}); Value::Number(_old) }}"
-                            )
                         } else {
                             format!(
-                                "{{ let _new = v{id}.number()? + {delta}; v{id} = Value::Number(_new); Value::Number(_new) }}"
+                                "{{ let (_old, _new) = runtime::update_values(v{id}.clone(), {delta})?; v{id} = _new.clone(); {result} }}"
                             )
                         }
+                    }
+                    UpdateTarget::Identifier(name) if !locals.contains_key(&name.sym())
+                        && self.can_resolve_global_property(name.sym()) =>
+                    {
+                        let key = self.text(name.sym());
+                        format!("{{ let _key = {key}; let (_old, _new) = runtime::update_values(runtime::read_global(_key.clone(), false)?, {delta})?; runtime::write_global(_key, _new.clone(), {})?; {result} }}", self.strict)
                     }
                     UpdateTarget::PropertyAccess(property) => {
                         if let PropertyAccess::Simple(prop) = property
                             && let PropertyAccessField::Expr(key) = prop.field()
                             && let Some((sym, VecMode::MutRef)) = self.vec_mode(prop.target())
+                            && self.facts.expression(key).is_numeric_or_undef()
                         {
                             let idx = self.number_expression(key, locals)?;
                             let id = sym.get();
@@ -3869,16 +4733,8 @@ impl<'a> Compiler<'a> {
                                 )
                             });
                         }
-                        let (target, key) = self.property(property, locals)?;
-                        if is_post {
-                            format!(
-                                "{{ let _t = {target}; let _k = {key}; let _old = runtime::get(&_t, &_k)?.number()?; runtime::set_property(&_t, &_k, Value::Number(_old + {delta}), {})?; Value::Number(_old) }}", self.strict
-                            )
-                        } else {
-                            format!(
-                                "{{ let _t = {target}; let _k = {key}; let _new = runtime::get(&_t, &_k)?.number()? + {delta}; runtime::set_property(&_t, &_k, Value::Number(_new), {})?; Value::Number(_new) }}", self.strict
-                            )
-                        }
+                        let (setup, read, write) = self.property_assignment_reference(property, locals)?;
+                        format!("{{ {setup} let (_old, _new) = runtime::update_values({read}, {delta})?; let _value = _new.clone(); {write}; {result} }}")
                     }
                     _ => return Err(at(expr, "update requires a mutable identifier or property")),
                 }
@@ -3894,17 +4750,85 @@ impl<'a> Compiler<'a> {
                 format!("(if {c} {{ {t} }} else {{ {f} }})")
             }
             Expression::Unary(unary) => {
+                if matches!(unary.op(), UnaryOp::Delete | UnaryOp::TypeOf)
+                    && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
+                    && let Some(lookup) = self.with_lookup(name.sym())
+                {
+                    let (property, fallback) = if unary.op() == UnaryOp::Delete {
+                        let fallback = if locals.contains_key(&name.sym()) || matches!(
+                            self.name(name.sym()), Some("undefined" | "NaN" | "Infinity")
+                        ) {
+                            "Value::Bool(false)"
+                        } else {
+                            "runtime::delete_property(runtime::global_this(), __key, false)?"
+                        };
+                        ("runtime::delete_property(__target.clone(), __key, false)?", fallback.into())
+                    } else {
+                        let fallback = if locals.contains_key(&name.sym()) {
+                            format!("v{}.type_of()?", name.sym().get())
+                        } else if self.can_resolve_global_property(name.sym()) {
+                            "runtime::read_global(__key, true)?.type_of()".into()
+                        } else {
+                            match self.expression_inner(&Expression::Identifier(*name), locals) {
+                                Ok(read) => format!("({read}).type_of()"),
+                                Err(_) => "Value::Undefined.type_of()".into(),
+                            }
+                        };
+                        ("runtime::get(__target, &__key)?.type_of()", fallback)
+                    };
+                    return Ok(format!("{{ {lookup} if let Some(__target) = __object {{
+                        {property}
+                    }} else {{ {fallback} }} }}"));
+                }
+                if unary.op() == UnaryOp::Delete {
+                    return match unwrap_parens_expr(unary.target()) {
+                        Expression::PropertyAccess(PropertyAccess::Super(_)) => {
+                            Ok("return Err(runtime::JsError::Thrown(Value::error(\"ReferenceError\", \"Unsupported reference to 'super'\")))".into())
+                        }
+                        Expression::PropertyAccess(property) => {
+                            let (target, key) = self.property(property, locals)?;
+                            Ok(format!("runtime::delete_property({target}, {key}, {})?", self.strict))
+                        }
+                        Expression::Identifier(name) if locals.contains_key(&name.sym())
+                            || self.functions.contains_key(&name.sym()) =>
+                        {
+                            Ok("Value::Bool(false)".into())
+                        }
+                        Expression::Identifier(name) if matches!(self.name(name.sym()),
+                            Some("undefined" | "NaN" | "Infinity")) =>
+                        {
+                            Ok("Value::Bool(false)".into())
+                        }
+                        Expression::Identifier(name) if self.can_resolve_global_property(name.sym()) && !self.strict =>
+                            Ok(format!("runtime::delete_property(runtime::global_this(), {}, false)?", self.text(name.sym()))),
+                        Expression::Identifier(_) | Expression::Optional(_) =>
+                            Err(at(expr, "delete of this reference is outside the native subset")),
+                        _ => {
+                            let target = self.expression(unary.target(), locals)?;
+                            Ok(format!("{{ let _ = {target}; Value::Bool(true) }}"))
+                        }
+                    };
+                }
                 if self.shared_bindings && unary.op() == UnaryOp::TypeOf
                     && let Expression::Identifier(name) = unwrap_parens_expr(unary.target())
-                    && locals.contains_key(&name.sym())
                 {
-                    return Ok(format!("v{}.type_of()?", name.sym().get()));
+                    if locals.contains_key(&name.sym()) {
+                        return Ok(format!("v{}.type_of()?", name.sym().get()));
+                    }
+                    if self.can_resolve_global_property(name.sym()) {
+                        return Ok(format!("runtime::read_global({}, true)?.type_of()", self.text(name.sym())));
+                    }
+                    if self.shared_bindings && !self.reserved(name.sym()) && self.error_name(name.sym()).is_none()
+                        && !matches!(self.name(name.sym()), Some("eval" | "globalThis" | "Function" | "Boolean" | "String" | "BigInt" | "Symbol" | "Reflect"))
+                    {
+                        return Ok("Value::static_text(&[117, 110, 100, 101, 102, 105, 110, 101, 100])".into());
+                    }
                 }
                 let target = self.expression(unary.target(), locals)?;
                 match unary.op() {
                     UnaryOp::Plus => format!("Value::Number(({target}).number()?)"),
-                    UnaryOp::Minus => format!("Value::Number(-({target}).number()?)"),
-                    UnaryOp::Tilde => format!("Value::Number(runtime::bit_not(({target}).number()?))"),
+                    UnaryOp::Minus => format!("runtime::unary_neg({target})?"),
+                    UnaryOp::Tilde => format!("runtime::unary_bitnot({target})?"),
                     UnaryOp::Not => format!("Value::Bool(!({target}).truthy())"),
                     UnaryOp::TypeOf => format!("({target}).type_of()"),
                     UnaryOp::Void => format!("{{ let _ = {target}; Value::Undefined }}"),
@@ -3981,48 +4905,103 @@ impl<'a> Compiler<'a> {
                         ));
                     }
                 }
-                let args = call
-                    .args()
-                    .iter()
-                    .map(|arg| self.expression(arg, locals))
-                    .collect::<Result<Vec<_>>>()?;
-                match unwrap_parens_expr(call.function()) {
-                    Expression::Identifier(name)
-                        if self.shared_bindings && locals.contains_key(&name.sym()) =>
-                    {
-                        format!("v{}.get()?.call(&[{}])?", name.sym().get(), args.join(", "))
+                let has_spread = call.args().iter().any(|arg| matches!(arg, Expression::Spread(_)));
+                if !self.allow_ferric_vm
+                    && let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+                    && !locals.contains_key(&name.sym())
+                    && !self.functions.contains_key(&name.sym())
+                    && self.with_objects(name.sym()).is_empty()
+                    && self.name(name.sym()) == Some("Function")
+                {
+                    return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
+                }
+                if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
+                    && !locals.contains_key(&name.sym())
+                    && self.name(name.sym()) == Some("eval")
+                {
+                    if !self.allow_ferric_vm {
+                        return Err(at(expr, "runtime-created JavaScript source is outside the native subset"));
                     }
-                    Expression::Identifier(name)
-                        if !self.shared_bindings && locals.contains_key(&name.sym()) =>
-                    {
-                        format!("v{}.clone().call(&[{}])?", name.sym().get(), args.join(", "))
-                    }
-                    Expression::Identifier(name)
-                        if !locals.contains_key(&name.sym()) && self.error_name(name.sym()).is_some() =>
-                    {
-                        let name = self.error_name(name.sym()).unwrap();
-                        format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
-                    }
-                    Expression::Identifier(name)
-                        if self.allow_ferric_vm
-                            && !locals.contains_key(&name.sym())
-                            && self.name(name.sym()) == Some("eval") =>
-                    {
+                    if !has_spread {
                         self.uses_ferric_vm.set(true);
                         self.vm_needs_parser.set(true);
+                        let args = call.args().iter()
+                            .map(|arg| self.expression(arg, locals))
+                            .collect::<Result<Vec<_>>>()?;
                         let mut env_pairs = Vec::new();
                         for sym in locals.keys() {
                             if let Some(ident) = self.name(*sym) {
                                 env_pairs.push(format!("({ident:?}, v{}.clone())", sym.get()));
                             }
                         }
-                        format!(
+                        return Ok(format!(
                             "ferric_vm::direct_eval(&[{}], &[{}], {}, {})?",
                             args.join(", "),
                             env_pairs.join(", "),
                             self.strict,
                             self.receiver,
-                        )
+                        ));
+                    }
+                }
+                if let Expression::Optional(chain) = unwrap_parens_expr(call.function()) {
+                    let reference = self.optional_chain(chain, locals)?;
+                    let args = self.build_spread_args(call.args(), locals)?;
+                    return Ok(format!("{{ let (callee, _call_recv) = {reference}; let call_args = {args}; callee.call_with_receiver(_call_recv, &call_args)? }}"));
+                }
+                if has_spread {
+                    let args_vec = self.build_spread_args(call.args(), locals)?;
+                    return Ok(match unwrap_parens_expr(call.function()) {
+                        Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
+                            let receiver = self.expression(property.target(), locals)?;
+                            let key = match property.field() {
+                                PropertyAccessField::Const(name) => self.text(name.sym()),
+                                PropertyAccessField::Expr(expr) => self.expression(expr, locals)?,
+                            };
+                            format!(
+                                "{{ let _call_recv = {receiver}; let callee = runtime::get(&_call_recv, &({key}))?; let spread_args = {args_vec}; callee.call_with_receiver(_call_recv, &spread_args)? }}"
+                            )
+                        }
+                        Expression::PropertyAccess(PropertyAccess::Private(access)) => {
+                            let id = self.private_ids.get(&access.field().description())
+                                .ok_or_else(|| at(expr, "undeclared private field"))?;
+                            let receiver = self.expression(access.target(), locals)?;
+                            format!("{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, private_id{id})?; let spread_args = {args_vec}; _priv_callee.call_with_receiver(_priv_recv, &spread_args)? }}")
+                        }
+                        Expression::PropertyAccess(PropertyAccess::Super(access)) => {
+                            let home = self.home_object.ok_or_else(|| at(expr, "super method call outside method"))?;
+                            let key = match access.field() {
+                                PropertyAccessField::Const(name) => self.text(name.sym()),
+                                PropertyAccessField::Expr(key) => self.expression(key, locals)?,
+                            };
+                            format!("{{ let _super_recv = {}; let callee = runtime::super_get(&{home}, &({key}), &_super_recv)?; let spread_args = {args_vec}; callee.call_with_receiver(_super_recv, &spread_args)? }}", self.receiver)
+                        }
+                        function => {
+                            let target = if let Expression::Identifier(name) = function
+                                && !self.with_objects(name.sym()).is_empty()
+                            {
+                                self.with_read(*name, locals)
+                            } else {
+                                self.expression(function, locals)?
+                            };
+                            format!("{{ let callee = {target}; let spread_args = {args_vec}; callee.call(&spread_args)? }}")
+                        }
+                    });
+                }
+                let args = call
+                    .args()
+                    .iter()
+                    .map(|arg| self.expression(arg, locals))
+                    .collect::<Result<Vec<_>>>()?;
+                match unwrap_parens_expr(call.function()) {
+                    Expression::Identifier(name) if locals.contains_key(&name.sym()) => {
+                        let callee = self.expression_inner(&Expression::Identifier(*name), locals)?;
+                        format!("({callee}).call(&[{}])?", args.join(", "))
+                    }
+                    Expression::Identifier(name)
+                        if !locals.contains_key(&name.sym()) && self.error_name(name.sym()).is_some() =>
+                    {
+                        let name = self.error_name(name.sym()).unwrap();
+                        format!("runtime::error_constructor({name:?}).call(&[{}])?", args.join(", "))
                     }
                     Expression::Identifier(name)
                         if self.allow_ferric_vm
@@ -4037,28 +5016,53 @@ impl<'a> Compiler<'a> {
                             args.join(", "),
                         )
                     }
-                    Expression::Identifier(name) => {
+                    Expression::Identifier(name) if !locals.contains_key(&name.sym()) && !self.functions.contains_key(&name.sym()) => {
                         match (self.name(name.sym()), args.as_slice()) {
                             (Some("readText"), []) => "runtime::read_text()?".into(),
                             (Some("print"), [value]) if self.test_host => format!("runtime::log({value})?"),
-                            (Some("Number"), [arg]) => format!("Value::Number(({arg}).number()?)"),
-                            (Some("String"), [arg]) => format!("runtime::to_string({arg})?"),
-                            (Some("parseInt"), [arg]) => {
-                                format!("Value::Number(runtime::parse_int({arg}, None)?)")
+                            (Some("Number"), _) => format!("runtime::number_function().call(&[{}])?", args.join(", ")),
+                            (Some("Boolean"), _) => format!("runtime::boolean_function().call(&[{}])?", args.join(", ")),
+                            (Some("Object"), _) => format!("runtime::object_function().call(&[{}])?", args.join(", ")),
+                            (Some("BigInt"), _) => format!("runtime::bigint_function().call(&[{}])?", args.join(", ")),
+                            (Some("Symbol"), _) => format!("runtime::symbol_function().call(&[{}])?", args.join(", ")),
+                            (Some("Promise"), _) => format!("runtime::promise::promise_function().call(&[{}])?", args.join(", ")),
+                            (Some("DisposableStack" | "AsyncDisposableStack"), _) => {
+                                format!("({}).call(&[{}])?", self.expression(call.function(), locals)?, args.join(", "))
                             }
-                            (Some("parseInt"), [arg, radix]) => {
-                                format!("Value::Number(runtime::parse_int({arg}, Some({radix}))?)")
+                            (Some("String"), _) => format!("runtime::string_function().call(&[{}])?", args.join(", ")),
+                            (Some("parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                                | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent"), _) => {
+                                format!("runtime::read_global({}, false)?.call(&[{}])?", self.text(name.sym()), args.join(", "))
                             }
                             (Some("Array"), _) => {
                                 format!("runtime::array_new(vec![{}])?", args.join(", "))
                             }
                             _ => {
-                                return Err(at(
-                                    expr,
-                                    "direct call requires a supported builtin or named function",
-                                ));
+                                let callee = self.expression_inner(&Expression::Identifier(*name), locals)?;
+                                format!("({callee}).call(&[{}])?", args.join(", "))
                             }
                         }
+                    }
+                    Expression::PropertyAccess(PropertyAccess::Super(super_acc)) => {
+                        let home = self.home_object.ok_or_else(|| at(expr, "super method call outside method"))?;
+                        let key = match super_acc.field() {
+                            PropertyAccessField::Const(name) => self.text(name.sym()),
+                            PropertyAccessField::Expr(e) => self.expression(e, locals)?,
+                        };
+                        format!(
+                            "{{ let _super_recv = {}; let _super_callee = runtime::super_get(&{home}, &({key}), &_super_recv)?; let _super_args = [{}]; _super_callee.call_with_receiver(_super_recv, &_super_args)? }}",
+                            self.receiver,
+                            args.join(", "),
+                        )
+                    }
+                    Expression::PropertyAccess(PropertyAccess::Private(priv_acc)) => {
+                        let id = self.private_ids.get(&priv_acc.field().description())
+                            .copied().ok_or_else(|| at(expr, "undeclared private field"))?;
+                        let receiver = self.expression(priv_acc.target(), locals)?;
+                        format!(
+                            "{{ let _priv_recv = {receiver}; let _priv_callee = runtime::get_private_field(&_priv_recv, private_id{id})?; let _priv_args = [{}]; _priv_callee.call_with_receiver(_priv_recv, &_priv_args)? }}",
+                            args.join(", "),
+                        )
                     }
                     Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
                         let PropertyAccessField::Const(name) = property.field() else {
@@ -4069,53 +5073,60 @@ impl<'a> Compiler<'a> {
                                 let receiver = self.expression(property.target(), locals)?;
                                 let key = self.expression(key, locals)?;
                                 return Ok(format!(
-                                    "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                    "{{ let _call_recv = {receiver}; let _call_callee = runtime::get(&_call_recv, &({key}))?; let _call_args = [{}]; _call_callee.call_with_receiver(_call_recv, &_call_args)? }}",
                                     args.join(", "),
                                 ));
                             }
                             return Err(unsupported());
                         };
                         let method = self.name(name.sym()).ok_or_else(unsupported)?;
-                        let target_name = match property.target() {
-                            Expression::Identifier(id) => self.name(id.sym()),
+                        let receiver_id = match property.target() {
+                            Expression::Identifier(id) => Some(id.sym()),
                             _ => None,
                         };
-                        if target_name == Some("console") && method == "log" && args.len() == 1 {
-                            format!("runtime::log({})?", args[0])
-                        } else if target_name == Some("performance")
-                            && method == "now"
-                            && args.is_empty()
-                        {
-                            "runtime::monotonic_millis()".into()
-                        } else if target_name == Some("Object") {
-                            match (method, args.as_slice()) {
-                                ("keys", [object]) => format!("runtime::object_keys({object})?"),
-                                ("create", [prototype]) => format!("runtime::object_create({prototype})?"),
-                                ("getPrototypeOf", [object]) => format!("runtime::get_prototype_of({object})?"),
-                                ("setPrototypeOf", [object, prototype]) => {
-                                    format!("runtime::set_prototype_of({object}, {prototype})?")
-                                }
-                                ("hasOwn", [object, key]) => format!("runtime::has_own({object}, {key})?"),
-                                _ => return Err(at(expr, "Object method is outside the native subset")),
+                        let target_name = receiver_id.and_then(|id| self.name(id));
+                        let shortcut = match (target_name, method, args.as_slice()) {
+                            (Some("console"), "log", [value]) => Some(format!("runtime::log({value})?")),
+                            (Some("performance"), "now", []) => Some("runtime::monotonic_millis()".into()),
+                            (Some("Math"), _, _) if receiver_id.is_some_and(|id| !locals.contains_key(&id)) => {
+                                math_call(method, &args)
                             }
-                        } else if target_name == Some("String")
-                            && method == "fromCharCode"
-                            && args.len() == 1
-                        {
+                            _ => None,
+                        };
+                        if let Some(fallback) = shortcut {
+                            if let Some(lookup) = receiver_id.and_then(|id| self.with_lookup(id)) {
+                                let key = self.text(name.sym());
+                                format!("{{ {lookup} if let Some(__target) = __object {{
+                                    let _call_recv = runtime::get(__target, &__key)?;
+                                    let _call_callee = runtime::get(&_call_recv, &({key}))?;
+                                    let _call_args = [{}];
+                                    _call_callee.call_with_receiver(_call_recv, &_call_args)?
+                                }} else {{ {fallback} }} }}", args.join(", "))
+                            } else {
+                                fallback
+                            }
+                        } else if matches!(target_name, Some(
+                            "Object" | "Number" | "String" | "Array" | "BigInt" | "JSON" | "Symbol" | "Reflect" | "Proxy" | "Math"
+                            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "RegExp" | "Date" | "Atomics" | "Temporal" | "Iterator" | "DisposableStack" | "AsyncDisposableStack"
+                            | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
+                            | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
+                            | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+                            | "Float16Array" | "Float32Array" | "Float64Array"
+                            | "BigInt64Array" | "BigUint64Array"
+                        )) {
+                            let receiver = self.expression(property.target(), locals)?;
                             format!(
-                                "Value::text(&[runtime::to_u32(({}).number()?) as u16])",
-                                args[0]
-                            )
-                        } else if target_name == Some("Promise")
-                            && matches!(method, "resolve" | "reject")
-                        {
-                            let helper = if method == "resolve" { "resolved" } else { "rejected" };
-                            format!(
-                                "runtime::promise::{helper}([{}].first().cloned().unwrap_or(Value::Undefined))",
+                                "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
                                 args.join(", ")
                             )
-                        } else if target_name == Some("Math") {
-                            math_call(method, &args).ok_or_else(unsupported)?
+                        } else if target_name == Some("Promise")
+                            && matches!(method, "resolve" | "reject" | "all" | "race" | "allSettled" | "any" | "withResolvers" | "try")
+                        {
+                            let receiver = self.expression(property.target(), locals)?;
+                            format!(
+                                "runtime::prepare_method({receiver}, {method:?})?.invoke(vec![{}])?",
+                                args.join(", ")
+                            )
                         } else if self.specialize
                             && method == "fill"
                             && let [val_arg] = call.args()
@@ -4143,7 +5154,9 @@ impl<'a> Compiler<'a> {
                                 format!("{{ v{id}.push({number}); Value::Number(v{id}.len() as f64) }}")
                             } else {
                                 let receiver = self.array_ref_expression(property.target(), locals)?;
-                                format!("({receiver}).push_number({number})")
+                                format!(
+                                    "{{ let array = {receiver}; if let Some(callee) = array.own_push() {{ callee.call_with_receiver(Value::Array(array.clone()), &[Value::Number({number})])? }} else {{ array.push_number({number})? }} }}"
+                                )
                             }
                         } else if method == "pop"
                             && args.is_empty()
@@ -4169,6 +5182,10 @@ impl<'a> Compiler<'a> {
                                 | "fill"
                                 | "join"
                                 | "reverse"
+                                | "valueOf"
+                                | "propertyIsEnumerable"
+                                | "toString"
+                                | "toLocaleString"
                                 | "then"
                                 | "catch"
                         ) {
@@ -4181,24 +5198,24 @@ impl<'a> Compiler<'a> {
                             let receiver = self.expression(property.target(), locals)?;
                             let key = self.text(name.sym());
                             format!(
-                                "{{ let receiver = {receiver}; let callee = runtime::get(&receiver, &({key}))?; callee.call_with_receiver(receiver, &[{}])? }}",
+                                "{{ let _call_recv = {receiver}; let _call_callee = runtime::get(&_call_recv, &({key}))?; let _call_args = [{}]; _call_callee.call_with_receiver(_call_recv, &_call_args)? }}",
                                 args.join(", "),
                             )
                         } else {
                             return Err(at(expr, "method is outside the native subset"));
                         }
                     }
-                    function if self.shared_bindings => {
+                    function => {
                         let target = self.expression(function, locals)?;
                         format!("({target}).call(&[{}])?", args.join(", "))
                     }
-                    _ => return Err(unsupported()),
                 }
             }
             Expression::New(new_expr) => {
                 let call = new_expr.call();
                 if let Expression::Identifier(name) = unwrap_parens_expr(call.function())
                     && !locals.contains_key(&name.sym())
+                    && self.with_objects(name.sym()).is_empty()
                     && let Some(kind) = self.name(name.sym()).and_then(dynamic_function_kind)
                 {
                     if self.allow_ferric_vm {
@@ -4219,6 +5236,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if let Expression::Identifier(name) = call.function()
+                    && self.with_objects(name.sym()).is_empty()
                     && self.name(name.sym()) == Some("Array")
                 {
                     let args = call
@@ -4227,21 +5245,18 @@ impl<'a> Compiler<'a> {
                         .map(|arg| self.expression(arg, locals))
                         .collect::<Result<Vec<_>>>()?;
                     format!("runtime::array_new(vec![{}])?", args.join(", "))
-                } else if let Expression::Identifier(name) = call.function()
-                    && self.name(name.sym()) == Some("Promise")
-                    && !locals.contains_key(&name.sym())
+                } else if self.shared_bindings || matches!(unwrap_parens_expr(call.function()),
+                    Expression::Identifier(name) if matches!(self.name(name.sym()), Some("Number" | "BigInt" | "Boolean" | "String" | "Object" | "Symbol" | "Promise")))
                 {
-                    let args = call.args().iter().map(|arg| self.expression(arg, locals))
-                        .collect::<Result<Vec<_>>>()?;
-                    format!(
-                        "runtime::promise::construct([{}].first().cloned().unwrap_or(Value::Undefined))?",
-                        args.join(", ")
-                    )
-                } else if self.shared_bindings {
                     let target = self.expression(call.function(), locals)?;
-                    let args = call.args().iter().map(|arg| self.expression(arg, locals))
-                        .collect::<Result<Vec<_>>>()?;
-                    format!("({target}).construct(&[{}])?", args.join(", "))
+                    if call.args().iter().any(|arg| matches!(arg, Expression::Spread(_))) {
+                        let args_vec = self.build_spread_args(call.args(), locals)?;
+                        format!("{{ let spread_args = {args_vec}; ({target}).construct(&spread_args)? }}")
+                    } else {
+                        let args = call.args().iter().map(|arg| self.expression(arg, locals))
+                            .collect::<Result<Vec<_>>>()?;
+                        format!("({target}).construct(&[{}])?", args.join(", "))
+                    }
                 } else {
                     return Err(unsupported());
                 }
@@ -4254,6 +5269,789 @@ impl<'a> Compiler<'a> {
         locals.get(&symbol).is_some_and(|mutable| *mutable || self.shared_bindings)
     }
 
+    fn build_spread_args(&self, args: &[Expression], locals: &Locals) -> Result<String> {
+        let mut code = String::from("{ let mut spread_args = Vec::new();");
+        for arg in args {
+            match arg {
+                Expression::Spread(spread) => {
+                    let target = self.expression(spread.target(), locals)?;
+                    write!(code, "let mut iter = runtime::get_iterator(&({target}))?; while let Some(v) = iter.step()? {{ spread_args.push(v); }}").unwrap();
+                }
+                expr => {
+                    let val = self.expression(expr, locals)?;
+                    write!(code, "spread_args.push({val});").unwrap();
+                }
+            }
+        }
+        code.push_str("spread_args }");
+        Ok(code)
+    }
+
+    fn property_name_expr(&self, name: &PropertyName, locals: &Locals) -> Result<String> {
+        match name {
+            PropertyName::Literal(ident) => Ok(self.text(ident.sym())),
+            PropertyName::Computed(expr) => self.expression(expr, locals),
+        }
+    }
+
+    fn emit_bind_identifier(&self, sym: Sym, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
+        if self.shared_bindings {
+            if matches!(mode, BindMode::AssignExpr | BindMode::AssignVar)
+                && let Some(lookup) = self.with_lookup(sym)
+            {
+                let write = self.with_write(sym, locals, val_expr);
+                writeln!(out, "{{ {lookup} let _ = {write}; }}").unwrap();
+                return Ok(());
+            }
+            match mode {
+                BindMode::Initialize => writeln!(out, "v{}.initialize({val_expr});", sym.get()).unwrap(),
+                BindMode::AssignVar => writeln!(out, "v{}.set({val_expr}, true)?;", sym.get()).unwrap(),
+                BindMode::AssignExpr => {
+                    if let Some(&mutable) = locals.get(&sym) {
+                        writeln!(out, "v{}.set({val_expr}, {mutable})?;", sym.get()).unwrap();
+                    } else if self.can_resolve_global_property(sym) {
+                        writeln!(out, "runtime::write_global({}, {val_expr}, {})?;", self.text(sym), self.strict).unwrap();
+                    } else {
+                        return Err("unbound identifier in destructuring assignment".into());
+                    }
+                }
+            }
+        } else {
+            writeln!(out, "v{} = {val_expr};", sym.get()).unwrap();
+        }
+        Ok(())
+    }
+
+    fn emit_property_access_assign(&self, access: &PropertyAccess, val_expr: &str, locals: &Locals, out: &mut String) -> Result<()> {
+        out.push_str("{\n");
+        let assignment = self.emit_assignment_reference(access, val_expr, locals, out)?;
+        writeln!(out, "{assignment}\n}}").unwrap();
+        Ok(())
+    }
+
+    fn emit_assignment_reference(&self, access: &PropertyAccess, value: &str, locals: &Locals, out: &mut String) -> Result<String> {
+        let property = |field: &PropertyAccessField| match field {
+            PropertyAccessField::Const(name) => Ok(self.text(name.sym())),
+            PropertyAccessField::Expr(expr) => self.expression(expr, locals),
+        };
+        Ok(match access {
+            PropertyAccess::Simple(access) => {
+                let target = self.expression(access.target(), locals)?;
+                let key = property(access.field())?;
+                writeln!(out, "let assign_target = {target}; let assign_key = {key};").unwrap();
+                format!("runtime::set_property(&assign_target, &assign_key, {value}, {})?;", self.strict)
+            }
+            PropertyAccess::Private(access) => {
+                let target = self.expression(access.target(), locals)?;
+                let id = self.private_ids.get(&access.field().description()).ok_or("undeclared private field")?;
+                writeln!(out, "let assign_target = {target};").unwrap();
+                format!("runtime::set_private_field(&assign_target, private_id{id}, {value})?;")
+            }
+            PropertyAccess::Super(access) => {
+                let home = self.home_object.ok_or("super property write outside method")?;
+                let key = property(access.field())?;
+                writeln!(out, "let assign_target = {}; let assign_key = {key};", self.receiver).unwrap();
+                format!("runtime::super_set(&{home}, &assign_key, {value}, &assign_target, {})?;", self.strict)
+            }
+        })
+    }
+
+    fn emit_bind(&self, binding: &Binding, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
+        match binding {
+            Binding::Identifier(ident) => self.emit_bind_identifier(ident.sym(), val_expr, locals, mode, out),
+            Binding::Pattern(pattern) => self.emit_bind_pattern(pattern, val_expr, locals, mode, out),
+        }
+    }
+
+    fn emit_bind_pattern(&self, pattern: &Pattern, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
+        match pattern {
+            Pattern::Object(obj_pat) => {
+                let has_rest = obj_pat.bindings().iter().any(|b| matches!(b, ObjectPatternElement::RestProperty { .. } | ObjectPatternElement::AssignmentRestPropertyAccess { .. }));
+                writeln!(out, "{{\nlet obj_val = {val_expr};\nruntime::require_object_coercible(obj_val.clone())?;").unwrap();
+                if has_rest {
+                    out.push_str("let mut excluded_keys: Vec<Value> = Vec::new();\n");
+                }
+                for elem in obj_pat.bindings() {
+                    match elem {
+                        ObjectPatternElement::SingleName { name, ident, default_init } => {
+                            let key = self.property_name_expr(name, locals)?;
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
+                            if has_rest {
+                                out.push_str("excluded_keys.push(key_val.clone());\n");
+                            }
+                            out.push_str("let mut prop_val = runtime::get(&obj_val, &key_val)?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                let def = if is_anonymous_function_def(init) {
+                                    format!("({def}).with_function_name({})", self.text(ident.sym()))
+                                } else {
+                                    def
+                                };
+                                writeln!(out, "if matches!(prop_val, Value::Undefined) {{ prop_val = {def}; }}").unwrap();
+                            }
+                            self.emit_bind_identifier(ident.sym(), "prop_val", locals, mode, out)?;
+                        }
+                        ObjectPatternElement::Pattern { name, pattern, default_init } => {
+                            let key = self.property_name_expr(name, locals)?;
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
+                            if has_rest {
+                                out.push_str("excluded_keys.push(key_val.clone());\n");
+                            }
+                            out.push_str("let mut prop_val = runtime::get(&obj_val, &key_val)?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                writeln!(out, "if matches!(prop_val, Value::Undefined) {{ prop_val = {def}; }}").unwrap();
+                            }
+                            self.emit_bind_pattern(pattern, "prop_val", locals, mode, out)?;
+                        }
+                        ObjectPatternElement::RestProperty { ident } => {
+                            out.push_str("let rest_obj = Value::object();\nruntime::copy_data_properties(&rest_obj, &obj_val, &excluded_keys)?;\n");
+                            self.emit_bind_identifier(ident.sym(), "rest_obj", locals, mode, out)?;
+                        }
+                        ObjectPatternElement::AssignmentPropertyAccess { name, access, default_init } => {
+                            let key = self.property_name_expr(name, locals)?;
+                            writeln!(out, "let key_val = runtime::property_key({key})?.into_value();").unwrap();
+                            if has_rest {
+                                out.push_str("excluded_keys.push(key_val.clone());\n");
+                            }
+                            let assignment = self.emit_assignment_reference(access, "prop_val", locals, out)?;
+                            out.push_str("let mut prop_val = runtime::get(&obj_val, &key_val)?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                writeln!(out, "if matches!(prop_val, Value::Undefined) {{ prop_val = {def}; }}").unwrap();
+                            }
+                            writeln!(out, "{assignment}").unwrap();
+                        }
+                        ObjectPatternElement::AssignmentRestPropertyAccess { access } => {
+                            let assignment = self.emit_assignment_reference(access, "rest_obj", locals, out)?;
+                            out.push_str("let rest_obj = Value::object();\nruntime::copy_data_properties(&rest_obj, &obj_val, &excluded_keys)?;\n");
+                            writeln!(out, "{assignment}").unwrap();
+                        }
+                    }
+                }
+                out.push_str("}\n");
+            }
+            Pattern::Array(arr_pat) => {
+                writeln!(out, "{{\nlet mut iterator = runtime::get_iterator(&({val_expr}))?;\nlet mut destructuring = runtime::DestructuringIterator(&mut iterator);\nlet iter = &mut destructuring.0;").unwrap();
+                let capture_return = self.asynchronous && self.completion_boundary.is_some();
+                if capture_return {
+                    out.push_str("let assignment = async {\n");
+                }
+                for elem in arr_pat.bindings() {
+                    match elem {
+                        ArrayPatternElement::Elision => {
+                            out.push_str("iter.skip()?;\n");
+                        }
+                        ArrayPatternElement::SingleName { ident, default_init } => {
+                            out.push_str("let mut elem_val = iter.step_value()?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                let def = if is_anonymous_function_def(init) {
+                                    format!("({def}).with_function_name({})", self.text(ident.sym()))
+                                } else {
+                                    def
+                                };
+                                writeln!(out, "if matches!(elem_val, Value::Undefined) {{ elem_val = {def}; }}").unwrap();
+                            }
+                            self.emit_bind_identifier(ident.sym(), "elem_val", locals, mode, out)?;
+                        }
+                        ArrayPatternElement::Pattern { pattern, default_init } => {
+                            out.push_str("let mut elem_val = iter.step_value()?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                writeln!(out, "if matches!(elem_val, Value::Undefined) {{ elem_val = {def}; }}").unwrap();
+                            }
+                            self.emit_bind_pattern(pattern, "elem_val", locals, mode, out)?;
+                        }
+                        ArrayPatternElement::PropertyAccess { access, default_init } => {
+                            let assignment = self.emit_assignment_reference(access, "elem_val", locals, out)?;
+                            out.push_str("let mut elem_val = iter.step_value()?;\n");
+                            if let Some(init) = default_init {
+                                let def = self.expression(init, locals)?;
+                                writeln!(out, "if matches!(elem_val, Value::Undefined) {{ elem_val = {def}; }}").unwrap();
+                            }
+                            writeln!(out, "{assignment}").unwrap();
+                        }
+                        ArrayPatternElement::SingleNameRest { ident } => {
+                            out.push_str("let rest_arr = iter.step_rest()?;\n");
+                            self.emit_bind_identifier(ident.sym(), "rest_arr", locals, mode, out)?;
+                        }
+                        ArrayPatternElement::PatternRest { pattern } => {
+                            out.push_str("let rest_arr = iter.step_rest()?;\n");
+                            self.emit_bind_pattern(pattern, "rest_arr", locals, mode, out)?;
+                        }
+                        ArrayPatternElement::PropertyAccessRest { access } => {
+                            let assignment = self.emit_assignment_reference(access, "rest_arr", locals, out)?;
+                            out.push_str("let rest_arr = iter.step_rest()?;\n");
+                            writeln!(out, "{assignment}").unwrap();
+                        }
+                    }
+                }
+                if capture_return {
+                    out.push_str("Ok::<_, runtime::JsError>(runtime::Completion::Normal)\n}.await?;\n");
+                    out.push_str("iter.close()?;\nif let runtime::Completion::Return(value) = assignment { return Ok(runtime::Completion::Return(value)); }\n}\n");
+                } else {
+                    out.push_str("iter.close()?;\n}\n");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn for_in_loop(&mut self, loop_: &boa_ast::statement::iteration::ForInLoop, locals: &Locals, in_function: bool, out: &mut String) -> Result<()> {
+        let target = self.expression(loop_.target(), locals)?;
+        writeln!(out, "{{\nlet keys = runtime::for_in_keys({target})?;").unwrap();
+        let mut scope = locals.clone();
+        let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
+        if let IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) = loop_.initializer() {
+            self.record_with_bindings(bound_names(binding));
+            for sym in bound_names(binding) {
+                if !self.shared_bindings && (self.reserved(sym) || self.functions.contains_key(&sym)) {
+                    return Err("shadowed or reserved binding is outside the native subset".into());
+                }
+                scope.insert(sym, mutable);
+            }
+        }
+        writeln!(out, "'js_target{}: for key_val in keys {{", self.control_targets.len()).unwrap();
+        match loop_.initializer() {
+            IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
+                for sym in bound_names(binding) {
+                    if self.shared_bindings {
+                        writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+                    } else {
+                        writeln!(out, "let mut v{} = Value::Undefined;", sym.get()).unwrap();
+                    }
+                }
+                self.emit_bind(binding, "key_val", &scope, BindMode::Initialize, out)?;
+            }
+            IterableLoopInitializer::Var(var) => {
+                self.emit_bind(var.binding(), "key_val", &scope, BindMode::AssignVar, out)?;
+            }
+            IterableLoopInitializer::Identifier(ident) => {
+                self.emit_bind_identifier(ident.sym(), "key_val", &scope, BindMode::AssignExpr, out)?;
+            }
+            IterableLoopInitializer::Pattern(pattern) => {
+                self.emit_bind_pattern(pattern, "key_val", &scope, BindMode::AssignExpr, out)?;
+            }
+            IterableLoopInitializer::Access(access) => {
+                self.emit_property_access_assign(access, "key_val", &scope, out)?;
+            }
+        }
+        self.loop_body(loop_.body(), &scope, in_function, out)?;
+        out.push_str("}\n}\n");
+        Ok(())
+    }
+
+    fn for_of_loop(&mut self, loop_: &boa_ast::statement::iteration::ForOfLoop, locals: &Locals, in_function: bool, out: &mut String) -> Result<()> {
+        let mut scope = locals.clone();
+        let mutable = !matches!(loop_.initializer(), IterableLoopInitializer::Const(_));
+        let lexical = match loop_.initializer() {
+            IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => bound_names(binding),
+            _ => Vec::new(),
+        };
+        if !self.shared_bindings && !lexical.is_empty() {
+            let mut references = ReferencedNames::default();
+            let _ = loop_.iterable().visit_with(&mut references);
+            if lexical.iter().any(|name| references.bindings.contains(name)) {
+                return Err("for-of iterable references a loop lexical binding".into());
+            }
+        }
+        out.push_str("{\nlet iterable = {\n");
+        for sym in &lexical {
+            if !self.shared_bindings && (self.reserved(*sym) || self.functions.contains_key(sym)) {
+                return Err("shadowed or reserved binding is outside the native subset".into());
+            }
+            scope.insert(*sym, mutable);
+            if self.shared_bindings {
+                writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+            }
+        }
+        self.record_with_bindings(lexical);
+        let iterable = self.expression(loop_.iterable(), if self.shared_bindings { &scope } else { locals })?;
+        writeln!(out, "{iterable} }};").unwrap();
+
+        let (get_iterator, step, close) = if loop_.r#await() {
+            ("get_async_iterator", "step_async().await", "close_async().await")
+        } else {
+            ("get_iterator", "step()", "close()")
+        };
+        let index = self.control_targets.len();
+        writeln!(out, "let mut iter = runtime::{get_iterator}(&iterable)?;").unwrap();
+        writeln!(out, "let completion = loop {{ let Some(elem_val) = iter.{step}? else {{ break Ok(runtime::Completion::Normal); }};").unwrap();
+        if self.asynchronous {
+            out.push_str("let iteration = async {\n");
+        } else {
+            out.push_str("let iteration = (|| -> JsResult<runtime::Completion> {\n");
+        }
+        let boundary = self.completion_boundary.replace(index + 1);
+        let body_result = (|| -> Result<()> {
+            match loop_.initializer() {
+                IterableLoopInitializer::Let(binding) | IterableLoopInitializer::Const(binding) => {
+                    for sym in bound_names(binding) {
+                        if self.shared_bindings {
+                            writeln!(out, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+                        } else {
+                            writeln!(out, "let mut v{} = Value::Undefined;", sym.get()).unwrap();
+                        }
+                    }
+                    self.emit_bind(binding, "elem_val", &scope, BindMode::Initialize, out)?;
+                }
+                IterableLoopInitializer::Var(var) => {
+                    self.emit_bind(var.binding(), "elem_val", &scope, BindMode::AssignVar, out)?;
+                }
+                IterableLoopInitializer::Identifier(ident) => {
+                    self.emit_bind_identifier(ident.sym(), "elem_val", &scope, BindMode::AssignExpr, out)?;
+                }
+                IterableLoopInitializer::Pattern(pattern) => {
+                    self.emit_bind_pattern(pattern, "elem_val", &scope, BindMode::AssignExpr, out)?;
+                }
+                IterableLoopInitializer::Access(access) => {
+                    self.emit_property_access_assign(access, "elem_val", &scope, out)?;
+                }
+            }
+            self.loop_body(loop_.body(), &scope, in_function, out)
+        })();
+        self.completion_boundary = boundary;
+        body_result?;
+        out.push_str("Ok::<_, runtime::JsError>(runtime::Completion::Normal)\n");
+        if self.asynchronous {
+            out.push_str("}.await;\n");
+        } else {
+            out.push_str("})();\n");
+        }
+        writeln!(out, "match iteration {{ Ok(runtime::Completion::Normal) | Ok(runtime::Completion::Continue({index})) => {{}},").unwrap();
+        writeln!(out, "Ok(runtime::Completion::Break({index})) => {{ iter.{close}?; break Ok(runtime::Completion::Normal); }},").unwrap();
+        writeln!(out, "Ok(other) => {{ iter.{close}?; break Ok(other); }},").unwrap();
+        writeln!(out, "Err(error) => {{ let _ = iter.{close}; break Err(error); }} }} }};").unwrap();
+        self.emit_completion_dispatch(in_function, out);
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn class_field_value(&self, initializer: Option<&Expression>, key: &str, private: bool, locals: &Locals) -> Result<String> {
+        let Some(initializer) = initializer else { return Ok("Value::Undefined".into()); };
+        if !is_anonymous_function_def(initializer) {
+            return self.expression(initializer, locals);
+        }
+        let name = if private { key.to_owned() } else { format!("runtime::function_name_for_key(&({key}), None)") };
+        if let Expression::ClassExpression(class) = unwrap_parens_expr(initializer) {
+            return self.compile_class(None, Some(name), class.super_ref(), class.constructor(), class.elements(), locals);
+        }
+        let value = self.expression(initializer, locals)?;
+        Ok(format!("({value}).with_function_name({name})"))
+    }
+
+    fn compile_class(
+        &self,
+        name: Option<Sym>,
+        inferred_name: Option<String>,
+        super_ref: Option<&Expression>,
+        constructor: Option<&FunctionExpression>,
+        elements: &[ClassElement],
+        locals: &Locals,
+    ) -> Result<String> {
+        if !self.shared_bindings {
+            return Err("class elements require shared lexical bindings".into());
+        }
+        let mut class_compiler = self.clone_for_body(self.receiver, self.home_object, self.super_ctor);
+        class_compiler.asynchronous = self.asynchronous;
+        class_compiler.in_async_generator = self.in_async_generator;
+        class_compiler.completion_boundary = self.completion_boundary;
+        let mut code = String::from("{\n");
+        let mut class_scope = locals.clone();
+        if let Some(sym) = name {
+            class_scope.insert(sym, false);
+            class_compiler.record_with_bindings([sym]);
+            writeln!(code, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+        }
+        let locals = &class_scope;
+        let has_super = super_ref.is_some();
+        if let Some(super_expr) = super_ref {
+            let s = class_compiler.expression(super_expr, locals)?;
+            writeln!(code, "let super_ctor = {s};").unwrap();
+            writeln!(code, "let proto_parent = runtime::validate_super_constructor(&super_ctor)?;").unwrap();
+            writeln!(code, "let proto = runtime::object_create(proto_parent)?;").unwrap();
+            writeln!(code, "let ctor_parent = if matches!(super_ctor, Value::Null) {{ None }} else {{ Some(super_ctor.clone()) }};").unwrap();
+        } else {
+            writeln!(code, "let proto = Value::object();").unwrap();
+            writeln!(code, "let ctor_parent: Option<Value> = None;").unwrap();
+        }
+
+        let mut declared_private = BTreeSet::new();
+        for elem in elements {
+            let priv_sym = match elem {
+                ClassElement::PrivateFieldDefinition(f) | ClassElement::PrivateStaticFieldDefinition(f) => Some(f.name().description()),
+                ClassElement::MethodDefinition(m) => match m.name() {
+                    ClassElementName::PrivateName(p) => Some(p.description()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(sym) = priv_sym && declared_private.insert(sym) {
+                let id = class_compiler.next_private_id.get();
+                class_compiler.next_private_id.set(id + 1);
+                class_compiler.private_ids.insert(sym, id);
+                writeln!(code, "let private_id{id} = runtime::new_private_name();").unwrap();
+            }
+        }
+
+        // Resolve keys before running any field initializer or static block.
+        let mut keys = Vec::with_capacity(elements.len());
+        for (index, elem) in elements.iter().enumerate() {
+            let property = match elem {
+                ClassElement::FieldDefinition(f) | ClassElement::StaticFieldDefinition(f) => Some(f.name()),
+                ClassElement::MethodDefinition(m) => match m.name() {
+                    ClassElementName::PropertyName(name) => Some(name),
+                    ClassElementName::PrivateName(_) => None,
+                },
+                _ => None,
+            };
+            let key = match property {
+                Some(PropertyName::Computed(expr)) => {
+                    let value = class_compiler.expression(expr, locals)?;
+                    writeln!(code, "let class_key{index} = runtime::property_key({value})?;").unwrap();
+                    if matches!(elem, ClassElement::StaticFieldDefinition(_))
+                        || matches!(elem, ClassElement::MethodDefinition(method) if method.is_static())
+                    {
+                        writeln!(code, "runtime::check_static_class_key(&class_key{index})?;").unwrap();
+                    }
+                    format!("class_key{index}.clone()")
+                }
+                Some(PropertyName::Literal(name)) => {
+                    format!("runtime::property_key({})?", self.text(name.sym()))
+                }
+                None => String::new(),
+            };
+            keys.push(key);
+        }
+
+        let mut init_body = String::new();
+        let mut init_refs = ReferencedNames::default();
+        for (index, elem) in elements.iter().enumerate() {
+            if let ClassElement::MethodDefinition(m) = elem
+                && !m.is_static()
+                && let ClassElementName::PrivateName(p) = m.name()
+            {
+                let id = class_compiler.private_ids[&p.description()];
+                let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
+                let method = mc.closure_gen(
+                    m.parameters(),
+                    m.body(),
+                    locals,
+                    matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
+                    matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
+                    FunctionKind::Method,
+                    None,
+                )?;
+                self.merge_vm_usage(&mc);
+                let function_name = self.private_method_name(p.description(), m.kind());
+                writeln!(code, "let private_method{index} = {{ let home_object = proto.clone(); ({method}).with_function_name({function_name}) }};").unwrap();
+                match m.kind() {
+                    MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                        let getter = m.kind() == MethodDefinitionKind::Get;
+                        writeln!(init_body, "runtime::define_private_accessor(target, private_id{id}, private_method{index}.clone(), {getter})?;").unwrap();
+                    }
+                    _ => {
+                        writeln!(init_body, "runtime::define_private_method(target, private_id{id}, private_method{index}.clone())?;").unwrap();
+                    }
+                }
+            }
+        }
+        let mut field_compiler = class_compiler.clone_for_body("target.clone()", Some("home_object"), None);
+        field_compiler.new_target = "Value::Undefined";
+        for (elem, key) in elements.iter().zip(&keys) {
+            let (initializer, define, private_name) = match elem {
+                ClassElement::FieldDefinition(f) => (f.initializer(), format!("runtime::define_class_field(target, {key}, "), None),
+                ClassElement::PrivateFieldDefinition(f) => {
+                    let id = class_compiler.private_ids[&f.name().description()];
+                    (f.initializer(), format!("runtime::define_private_field(target, private_id{id}, "),
+                        Some(self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary)))
+                }
+                _ => continue,
+            };
+            if let Some(init) = initializer {
+                let _ = init.visit_with(&mut init_refs);
+            }
+            let value = field_compiler.class_field_value(initializer, private_name.as_deref().unwrap_or(key), private_name.is_some(), locals)?;
+            writeln!(init_body, "{define}{value})?;").unwrap();
+        }
+
+        writeln!(code, "let __init_fields = {{").unwrap();
+        for object in &self.with_scopes {
+            writeln!(code, "let {object} = {object}.clone();").unwrap();
+        }
+        if field_compiler.uses_ferric_vm.get() {
+            init_refs.bindings.extend(locals.keys().copied());
+        }
+        self.merge_vm_usage(&field_compiler);
+        for sym in &init_refs.bindings {
+            if locals.contains_key(sym) {
+                writeln!(code, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+        }
+        writeln!(code, "let home_object = proto.clone();").unwrap();
+        writeln!(code, "std::rc::Rc::new(move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }}) }};").unwrap();
+
+        if let Some(ctor_expr) = constructor {
+            let length = ctor_expr.parameters().as_ref().iter()
+                .take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
+            let mut cc = class_compiler.clone_for_body(
+                if has_super { "derived_this.get()?" } else { "js_constructor_this.clone()" },
+                Some("home_object"),
+                if has_super { Some("derived_this") } else { None },
+            );
+            cc.new_target = "js_new_target.clone()";
+            let mut scope = locals.clone();
+            let mut body_code = String::new();
+            body_code.push_str("if matches!(new_target, Value::Undefined) { return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }\n");
+            if has_super {
+                body_code.push_str("let derived_this = runtime::DerivedThis::new(active_ctor, new_target, __init_fields.clone());\n");
+            } else {
+                body_code.push_str("__init_fields(&js_constructor_this)?;\n");
+            }
+            cc.record_with_bindings(ctor_expr.parameters().as_ref().iter()
+                .flat_map(|parameter| bound_names(parameter.variable().binding())));
+            let mut ctor_refs = ReferencedNames::default();
+            let _ = ctor_expr.parameters().visit_with(&mut ctor_refs);
+            let _ = ctor_expr.body().visit_with(&mut ctor_refs);
+            if let Some(sym) = self.interner.get("arguments")
+                && ctor_refs.bindings.contains(&sym)
+                && !ctor_expr.parameters().as_ref().iter().any(|parameter| bound_names(parameter.variable().binding()).contains(&sym))
+                && !lexically_declared_names(ctor_expr.body()).contains(&sym)
+            {
+                scope.insert(sym, true);
+                cc.record_with_bindings([sym]);
+                writeln!(body_code, "let v{} = runtime::Binding::new(runtime::make_arguments_object(args, true));", sym.get()).unwrap();
+            }
+            for (index, parameter) in ctor_expr.parameters().as_ref().iter().enumerate() {
+                for sym in bound_names(parameter.variable().binding()) {
+                    cc.binding(&mut scope, sym, true)?;
+                    writeln!(body_code, "let v{} = runtime::Binding::uninitialized();", sym.get()).unwrap();
+                }
+                let argument = if parameter.is_rest_param() {
+                    format!("Value::array(args.get({index}..).unwrap_or_default().to_vec())")
+                } else {
+                    format!("args.get({index}).cloned().unwrap_or(Value::Undefined)")
+                };
+                writeln!(body_code, "let arg{index} = {argument};").unwrap();
+            }
+            for (index, parameter) in ctor_expr.parameters().as_ref().iter().enumerate() {
+                let val_expr = if let Some(initializer) = parameter.init() {
+                    let init_code = cc.expression(initializer, &scope)?;
+                    format!("if matches!(arg{index}, Value::Undefined) {{ {init_code} }} else {{ arg{index} }}")
+                } else {
+                    format!("arg{index}")
+                };
+                cc.emit_bind(parameter.variable().binding(), &val_expr, &scope, BindMode::Initialize, &mut body_code)?;
+            }
+            let statements = ctor_expr.body().statement_list().statements();
+            let parameters = ctor_expr.parameters().as_ref().iter()
+                .flat_map(|parameter| bound_names(parameter.variable().binding()))
+                .map(|sym| (sym, true))
+                .collect();
+            cc.declare_var_scope(var_declared_names(ctor_expr.body()), statements, &parameters, &mut scope, &mut body_code)?;
+            cc.declare_shared_scope(statements, &mut scope, &mut body_code)?;
+            if has_super {
+                body_code.push_str("let result = (|| -> JsResult<Value> {\n");
+            }
+            cc.statement_list(statements, &mut scope, true, &mut body_code)?;
+            body_code.push_str("Ok(Value::Undefined)");
+            if has_super {
+                body_code.push_str("\n})(); derived_this.finish(result?)");
+            }
+            if cc.uses_ferric_vm.get() {
+                ctor_refs.bindings.extend(locals.keys().copied());
+            }
+            self.merge_vm_usage(&cc);
+            let mut ctor_clones = String::new();
+            for object in &self.with_scopes {
+                writeln!(ctor_clones, "let {object} = {object}.clone();").unwrap();
+            }
+            for sym in &ctor_refs.bindings {
+                if locals.contains_key(sym) {
+                    writeln!(ctor_clones, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+                }
+            }
+            if has_super {
+                writeln!(code, "let home_object = proto.clone();").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, true, move |active_ctor, _, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+            } else {
+                writeln!(code, "let home_object = proto.clone();").unwrap();
+                writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, false, move |_, js_constructor_this, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
+            }
+        } else if has_super {
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |active_ctor, _, new_target, args| {{").unwrap();
+            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
+            writeln!(code, "let res = runtime::get_prototype_of(active_ctor)?.construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
+        } else {
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |_, receiver, new_target, _| {{").unwrap();
+            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
+            writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
+        }
+
+        if let Some(class_name) = name.map(|sym| self.text(sym)).or(inferred_name) {
+            writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
+        }
+        if let Some(sym) = name {
+            writeln!(code, "v{}.initialize(ctor.clone());", sym.get()).unwrap();
+        }
+
+        let mut static_code = String::new();
+        let mut static_compiler = class_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+        static_compiler.new_target = "Value::Undefined";
+        for (elem, key) in elements.iter().zip(&keys) {
+            match elem {
+                ClassElement::MethodDefinition(m) => {
+                    if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) {
+                        continue;
+                    }
+                    let target = if m.is_static() { "ctor" } else { "proto" };
+                    let home_setup = if m.is_static() { "let home_object = ctor.clone();" } else { "let home_object = proto.clone();" };
+                    let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
+                    let method = mc.closure_gen(
+                        m.parameters(),
+                        m.body(),
+                        locals,
+                        matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
+                        matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
+                        FunctionKind::Method,
+                        None,
+                    )?;
+                    self.merge_vm_usage(&mc);
+                    let accessor = match m.kind() {
+                        MethodDefinitionKind::Get => "Some(true)",
+                        MethodDefinitionKind::Set => "Some(false)",
+                        _ => "None",
+                    };
+                    match m.name() {
+                        ClassElementName::PropertyName(_) => {
+                            writeln!(code, "{{ {home_setup} runtime::define_class_method(&{target}, {key}, {method}, {accessor})?; }}").unwrap();
+                        }
+                        ClassElementName::PrivateName(p) if m.is_static() => {
+                            let id = class_compiler.private_ids[&p.description()];
+                            let function_name = self.private_method_name(p.description(), m.kind());
+                            let method = format!("({method}).with_function_name({function_name})");
+                            match m.kind() {
+                                MethodDefinitionKind::Get => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, true)?; }}").unwrap();
+                                }
+                                MethodDefinitionKind::Set => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, false)?; }}").unwrap();
+                                }
+                                _ => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, private_id{id}, {method})?; }}").unwrap();
+                                }
+                            }
+                        }
+                        ClassElementName::PrivateName(_) => {}
+                    }
+                }
+                ClassElement::StaticFieldDefinition(f) => {
+                    let val = static_compiler.class_field_value(f.initializer(), key, false, locals)?;
+                    writeln!(static_code, "runtime::define_class_field(&ctor, {key}, {val})?;").unwrap();
+                }
+                ClassElement::PrivateStaticFieldDefinition(f) => {
+                    let id = class_compiler.private_ids[&f.name().description()];
+                    let name = self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary);
+                    let val = static_compiler.class_field_value(f.initializer(), &name, true, locals)?;
+                    writeln!(static_code, "runtime::define_private_field(&ctor, private_id{id}, {val})?;").unwrap();
+                }
+                ClassElement::StaticBlock(block) => {
+                    let mut sc = static_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+                    sc.new_target = "Value::Undefined";
+                    let mut scope = locals.clone();
+                    writeln!(static_code, "{{").unwrap();
+                    let statements = block.statements().statement_list().statements();
+                    let vars = var_declared_names(block.statements());
+                    sc.record_with_bindings(vars.iter().copied());
+                    sc.declare_var_scope(vars, statements, &Locals::new(), &mut scope, &mut static_code)?;
+                    sc.declare_shared_scope(statements, &mut scope, &mut static_code)?;
+                    sc.statement_list(statements, &mut scope, false, &mut static_code)?;
+                    writeln!(static_code, "}}").unwrap();
+                    self.merge_vm_usage(&sc);
+                }
+                ClassElement::FieldDefinition(_) | ClassElement::PrivateFieldDefinition(_) => {}
+            }
+        }
+        writeln!(code, "{{ let home_object = ctor.clone(); {static_code} }}").unwrap();
+        self.merge_vm_usage(&static_compiler);
+        self.merge_vm_usage(&class_compiler);
+        code.push_str("ctor }");
+        Ok(code)
+    }
+
+    fn merge_vm_usage(&self, body: &Self) {
+        self.uses_ferric_vm.set(self.uses_ferric_vm.get() || body.uses_ferric_vm.get());
+        self.vm_needs_parser.set(self.vm_needs_parser.get() || body.vm_needs_parser.get());
+    }
+
+    fn clone_for_body(&self, receiver: &'static str, home_object: Option<&'static str>, super_ctor: Option<&'static str>) -> Self {
+        Self {
+            interner: self.interner,
+            intrinsics: self.intrinsics,
+            functions: self.functions.clone(),
+            facts: Facts::default(),
+            signatures: Signatures::default(),
+            borrowed_arrays: Default::default(),
+            unboxed_vec_params: Default::default(),
+            int_overrides: Default::default(),
+            returns_int: false,
+            returns_number: false,
+            returns_number_opt: false,
+            returns_boolean: false,
+            control_targets: Vec::new(),
+            completion_boundary: None,
+            specialize: false,
+            shared_bindings: true,
+            with_scopes: self.with_scopes.clone(),
+            with_binding_depths: self.with_binding_depths.clone(),
+            asynchronous: false,
+            in_async_generator: false,
+            strict: true,
+            receiver,
+            new_target: self.new_target,
+            home_object,
+            super_ctor,
+            pending_label: None,
+            private_ids: self.private_ids.clone(),
+            next_private_id: self.next_private_id.clone(),
+            test_host: self.test_host,
+            module_referrer: self.module_referrer,
+            allow_ferric_vm: self.allow_ferric_vm,
+            force_ferric_vm: self.force_ferric_vm,
+            uses_ferric_vm: std::cell::Cell::new(false),
+            vm_needs_parser: std::cell::Cell::new(false),
+        }
+    }
+
+    fn closure_named(
+        &self,
+        name: Option<Sym>,
+        has_binding_identifier: bool,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        captures: &Locals,
+        asynchronous: bool,
+        generator: bool,
+    ) -> Result<String> {
+        let kind = FunctionKind::Ordinary;
+        let Some(sym) = name else {
+            return self.closure_gen(parameters, body, captures, asynchronous, generator, kind, None);
+        };
+        if !has_binding_identifier {
+            let value = self.closure_gen(parameters, body, captures, asynchronous, generator, kind, None)?;
+            return Ok(format!("({value}).with_function_name({})", self.text(sym)));
+        }
+        let mut inner_captures = captures.clone();
+        inner_captures.insert(sym, false);
+        let fn_expr = self.closure_gen(parameters, body, &inner_captures, asynchronous, generator, kind, Some(sym))?;
+        let text = self.text(sym);
+        Ok(format!(
+            "{{ let v{id} = runtime::Binding::uninitialized(); let fn_val = ({fn_expr}).with_function_name({text}); v{id}.initialize(fn_val.clone()); fn_val }}",
+            id = sym.get()
+        ))
+    }
+
     fn closure(
         &self,
         parameters: &FormalParameterList,
@@ -4262,6 +6060,20 @@ impl<'a> Compiler<'a> {
         asynchronous: bool,
         kind: FunctionKind,
     ) -> Result<String> {
+        self.closure_gen(parameters, body, captures, asynchronous, false, kind, None)
+    }
+
+    fn closure_gen(
+        &self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        captures: &Locals,
+        asynchronous: bool,
+        generator: bool,
+        kind: FunctionKind,
+        name: Option<Sym>,
+    ) -> Result<String> {
+        let async_body = asynchronous || generator;
         let mut compiler = Self {
             interner: self.interner,
             intrinsics: self.intrinsics,
@@ -4279,10 +6091,18 @@ impl<'a> Compiler<'a> {
             completion_boundary: None,
             specialize: false,
             shared_bindings: true,
-            asynchronous,
+            with_scopes: self.with_scopes.clone(),
+            with_binding_depths: self.with_binding_depths.clone(),
+            asynchronous: async_body,
+            in_async_generator: asynchronous && generator,
             strict: self.strict || body.strict(),
             receiver: "js_this.clone()",
             new_target: "js_new_target.clone()",
+            home_object: self.home_object,
+            super_ctor: None,
+            pending_label: None,
+            private_ids: self.private_ids.clone(),
+            next_private_id: self.next_private_id.clone(),
             test_host: self.test_host,
             module_referrer: self.module_referrer,
             allow_ferric_vm: self.allow_ferric_vm,
@@ -4295,27 +6115,71 @@ impl<'a> Compiler<'a> {
         let mut names = ReferencedNames::default();
         let _ = body.visit_with(&mut names);
         for parameter in parameters.as_ref() {
-            if let Some(initializer) = parameter.init() {
-                let _ = names.visit_expression(initializer);
+            let _ = parameter.visit_with(&mut names);
+        }
+        if self.allow_ferric_vm {
+            let mut eval = EvalOrDynamicFinder { eval: self.interner.get("eval") };
+            let uses_eval = body.visit_with(&mut eval).is_break()
+                || parameters.as_ref().iter().any(|parameter| {
+                    parameter.init().is_some_and(|init| init.visit_with(&mut eval).is_break())
+                });
+            if uses_eval {
+                // Runtime source can refer to any visible binding and to this
+                // even when the function's static source does not mention them.
+                names.bindings.extend(captures.keys().copied());
+                names.receiver = true;
             }
         }
+        let arrow = kind == FunctionKind::Arrow;
+        let captures_derived_this = arrow && names.receiver && self.super_ctor.is_some();
+        if captures_derived_this {
+            compiler.receiver = self.receiver;
+            compiler.super_ctor = self.super_ctor;
+        }
+        let arguments_sym = if !arrow { self.interner.get("arguments") } else { None };
+        let var_names = var_declared_names(body);
+        let lex_names = lexically_declared_names(body);
+        let param_bound_names: BTreeSet<Sym> = parameters.as_ref().iter()
+            .flat_map(|p| bound_names(p.variable().binding()))
+            .collect();
+        // Body declarations can shadow arguments after parameter evaluation.
+        let needs_arguments = arguments_sym.is_some_and(|sym| {
+            (names.bindings.contains(&sym) || (self.allow_ferric_vm && captures.contains_key(&sym)))
+                && !param_bound_names.contains(&sym)
+                && (parameters.has_expressions() || (!lex_names.contains(&sym)
+                    && !body.statements().iter().filter_map(general_function)
+                        .any(|(name, _, _, _, _)| name == sym)))
+        });
         let captured = names.bindings.iter()
-            .filter(|symbol| captures.contains_key(symbol))
+            .filter(|symbol| captures.contains_key(symbol) && !(needs_arguments && arguments_sym == Some(**symbol)))
             .map(|symbol| symbol.get())
             .collect::<Vec<_>>();
         for id in &captured {
             writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
         }
-        let arrow = kind == FunctionKind::Arrow;
-        if arrow && names.receiver {
+        for object in &compiler.with_scopes {
+            writeln!(expression, "let {object} = {object}.clone();").unwrap();
+        }
+        if self.home_object == Some("home_object") {
+            writeln!(expression, "let home_object = home_object.clone();").unwrap();
+        }
+        if captures_derived_this {
+            expression.push_str("let derived_this = derived_this.clone();\n");
+        } else if arrow && names.receiver {
             writeln!(expression, "let lexical_this = {};", self.receiver).unwrap();
         }
         if arrow && names.new_target {
             writeln!(expression, "let lexical_new_target = {};", self.new_target).unwrap();
         }
-        let constructable = kind == FunctionKind::Ordinary && !asynchronous;
-        writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
-        if names.receiver {
+        let constructable = kind == FunctionKind::Ordinary && !asynchronous && !generator;
+        let expected_len = parameters.as_ref().iter().take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
+        let mapped_arguments = needs_arguments && !compiler.strict && parameters.is_simple();
+        if mapped_arguments {
+            writeln!(expression, "Value::compiled_function_with_callee({constructable}, {expected_len}, {asynchronous}, {generator}, move |callee, receiver, new_target, args| {{").unwrap();
+        } else {
+            writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
+        }
+        if names.receiver && !captures_derived_this {
             let receiver = if arrow {
                 "lexical_this.clone()"
             } else if compiler.strict {
@@ -4329,54 +6193,108 @@ impl<'a> Compiler<'a> {
             let target = if arrow { "lexical_new_target.clone()" } else { "new_target" };
             writeln!(expression, "let js_new_target = {target};").unwrap();
         }
-        if asynchronous {
+        if async_body {
+            if captures_derived_this {
+                expression.push_str("let derived_this = derived_this.clone();\n");
+            }
+            for object in &compiler.with_scopes {
+                writeln!(expression, "let {object} = {object}.clone();").unwrap();
+            }
             for id in &captured {
                 writeln!(expression, "let v{id} = v{id}.clone();").unwrap();
             }
+            if self.home_object == Some("home_object") {
+                writeln!(expression, "let home_object = home_object.clone();").unwrap();
+            }
+        }
+        compiler.record_with_bindings(param_bound_names.iter().copied().chain(name));
+        if needs_arguments {
+            compiler.record_with_bindings(arguments_sym);
         }
         let mut declared = Locals::new();
         for (index, parameter) in parameters.as_ref().iter().enumerate() {
-            let Binding::Identifier(name) = parameter.variable().binding() else {
-                return Err("destructured closure parameters are outside the native subset".into());
-            };
-            compiler.binding(&mut declared, name.sym(), true)?;
-            scope.insert(name.sym(), true);
+            for sym in bound_names(parameter.variable().binding()) {
+                if declared.contains_key(&sym) {
+                    continue;
+                }
+                compiler.binding(&mut declared, sym, true)?;
+                scope.insert(sym, true);
+                writeln!(
+                    expression,
+                    "let v{} = runtime::Binding::uninitialized();",
+                    sym.get(),
+                )
+                .unwrap();
+            }
             let argument = if parameter.is_rest_param() {
                 format!("Value::array(args.get({index}..).unwrap_or_default().to_vec())")
             } else {
                 format!("args.get({index}).cloned().unwrap_or(Value::Undefined)")
             };
             writeln!(expression, "let arg{index} = {argument};").unwrap();
-            writeln!(
-                expression,
-                "let v{} = runtime::Binding::uninitialized();",
-                name.sym().get(),
-            )
-            .unwrap();
         }
-        if asynchronous {
-            expression.push_str("Ok(runtime::promise::spawn(async move {\n");
-        }
-        let mut has_initializers = false;
-        for (index, parameter) in parameters.as_ref().iter().enumerate() {
-            let Binding::Identifier(name) = parameter.variable().binding() else {
-                unreachable!("non-identifier parameters were rejected before emission");
-            };
-            let id = name.sym().get();
-            if let Some(initializer) = parameter.init() {
-                has_initializers = true;
-                let initializer = compiler.expression(initializer, &scope)?;
-                writeln!(
-                    expression,
-                    "if matches!(arg{index}, Value::Undefined) {{ v{id}.initialize({initializer}); }} else {{ v{id}.initialize(arg{index}); }}",
-                )
-                .unwrap();
+        if needs_arguments {
+            let sym = arguments_sym.unwrap();
+            scope.insert(sym, true);
+            let arguments = if mapped_arguments {
+                let mut seen = BTreeSet::new();
+                let aliases = parameters.as_ref().iter().enumerate().rev().filter_map(|(index, parameter)| {
+                    let Binding::Identifier(id) = parameter.variable().binding() else { unreachable!() };
+                    seen.insert(id.sym()).then(|| format!("({index}, v{}.clone())", id.sym().get()))
+                }).collect::<Vec<_>>().join(", ");
+                format!("runtime::make_mapped_arguments_object(args, callee, &[{aliases}])")
             } else {
-                writeln!(expression, "v{id}.initialize(arg{index});").unwrap();
-            }
+                "runtime::make_arguments_object(args, true)".into()
+            };
+            writeln!(expression, "let v{} = runtime::Binding::new({arguments});", sym.get()).unwrap();
         }
-        let var_names = var_declared_names(body);
-        if has_initializers {
+        let emit_param_binds = |expression: &mut String| -> Result<()> {
+            for (index, parameter) in parameters.as_ref().iter().enumerate() {
+                let val_expr = if let Some(initializer) = parameter.init() {
+                    let initializer = compiler.expression(initializer, &scope)?;
+                    let initializer = if let Binding::Identifier(id) = parameter.variable().binding()
+                        && is_anonymous_function_def(parameter.init().unwrap())
+                    {
+                        format!("({initializer}).with_function_name({})", compiler.text(id.sym()))
+                    } else {
+                        initializer
+                    };
+                    format!("if matches!(arg{index}, Value::Undefined) {{ {initializer} }} else {{ arg{index} }}")
+                } else {
+                    format!("arg{index}")
+                };
+                compiler.emit_bind(parameter.variable().binding(), &val_expr, &scope, BindMode::Initialize, expression)?;
+            }
+            Ok(())
+        };
+        if generator {
+            emit_param_binds(&mut expression)?;
+            expression.push_str("let __gen_ch = std::rc::Rc::new(runtime::generator::GeneratorChannel::default());\n");
+            expression.push_str("let __gen_ch_body = __gen_ch.clone();\n");
+            let spawn_fn = if asynchronous { "spawn_async_generator" } else { "spawn_generator" };
+            writeln!(expression, "Ok(runtime::generator::{spawn_fn}(__gen_ch, async move {{").unwrap();
+            if self.home_object == Some("home_object") {
+                writeln!(expression, "let home_object = home_object.clone();").unwrap();
+            }
+            for sym in declared.keys() {
+                writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+            if needs_arguments && let Some(sym) = arguments_sym {
+                writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+        } else if asynchronous {
+            expression.push_str("Ok(runtime::promise::spawn(async move {\n");
+            if needs_arguments && let Some(sym) = arguments_sym {
+                writeln!(expression, "let v{} = v{}.clone();", sym.get(), sym.get()).unwrap();
+            }
+            emit_param_binds(&mut expression)?;
+        } else {
+            emit_param_binds(&mut expression)?;
+        }
+        if needs_arguments {
+            declared.insert(arguments_sym.unwrap(), true);
+        }
+        if parameters.has_expressions() {
             // Parameter-initializer closures retain the parameter environment, even
             // when the body declares a var with the same name.
             for symbol in &var_names {
@@ -4387,6 +6305,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        compiler.record_with_bindings(var_names.iter().copied().chain(lex_names));
         compiler.declare_var_scope(
             var_names,
             body.statements(),
@@ -4394,12 +6313,19 @@ impl<'a> Compiler<'a> {
             &mut scope,
             &mut expression,
         )?;
-        compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
+        compiler.statement_list_with_parameters(body.statements(), &mut scope, true, &mut expression, &declared)?;
         expression.push_str("Ok(Value::Undefined)\n");
-        if asynchronous {
+        if async_body {
             expression.push_str("}))\n");
         }
-        expression.push_str("})\n}");
+        expression.push_str("})");
+        if !mapped_arguments {
+            write!(expression, ".with_function_length({expected_len})").unwrap();
+            if asynchronous || generator {
+                write!(expression, ".with_function_kind_prototype({asynchronous}, {generator})").unwrap();
+            }
+        }
+        expression.push_str("\n}");
         if compiler.uses_ferric_vm.get() {
             self.uses_ferric_vm.set(true);
         }
@@ -4607,6 +6533,30 @@ impl<'a> VmPrecompiler<'a> {
                 }
             }
             Expression::Parenthesized(p) => self.compile_expr(p.expression())?,
+            Expression::Unary(unary) if unary.op() == UnaryOp::Delete => {
+                match unwrap_parens_expr(unary.target()) {
+                    Expression::PropertyAccess(PropertyAccess::Simple(property)) => {
+                        self.compile_expr(property.target())?;
+                        match property.field() {
+                            PropertyAccessField::Const(name) => {
+                                let units = self.interner.resolve_expect(name.sym()).utf16();
+                                let slot = self.add_const(format!("ferric_vm::ConstVal::Text(vec!{units:?})"));
+                                self.ops.push(format!("ferric_vm::Op::LoadConst({slot})"));
+                            }
+                            PropertyAccessField::Expr(key) => self.compile_expr(key)?,
+                        }
+                        self.ops.push("ferric_vm::Op::DeleteElem".into());
+                    }
+                    Expression::Identifier(_) | Expression::Optional(_) | Expression::PropertyAccess(_) =>
+                        return Err("unsupported delete reference in precompiled FerricVM".into()),
+                    target => {
+                        self.compile_expr(target)?;
+                        self.ops.push("ferric_vm::Op::Pop".into());
+                        let slot = self.add_const("ferric_vm::ConstVal::Bool(true)".into());
+                        self.ops.push(format!("ferric_vm::Op::LoadConst({slot})"));
+                    }
+                }
+            }
             Expression::Binary(b) => {
                 self.compile_expr(b.lhs())?;
                 self.compile_expr(b.rhs())?;
@@ -4621,6 +6571,8 @@ impl<'a> VmPrecompiler<'a> {
                     BinaryOp::Relational(RelationalOp::GreaterThan) => "ferric_vm::Op::Gt",
                     BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => "ferric_vm::Op::Ge",
                     BinaryOp::Relational(RelationalOp::StrictEqual) => "ferric_vm::Op::StrictEq",
+                    BinaryOp::Relational(RelationalOp::Equal) => "ferric_vm::Op::Eq",
+                    BinaryOp::Relational(RelationalOp::NotEqual) => "ferric_vm::Op::Ne",
                     BinaryOp::Relational(RelationalOp::StrictNotEqual) => "ferric_vm::Op::StrictNe",
                     _ => return Err("unsupported binary op in precompiled FerricVM".into()),
                 };
@@ -4679,26 +6631,36 @@ fn at(expr: &Expression, reason: &str) -> String {
     )
 }
 
+fn compound_assignment_code(op: BinaryOp, read: &str, rhs: &str, write: &str) -> Option<String> {
+    if matches!(op, BinaryOp::Logical(_)) {
+        binary_code(op, read, &format!("{{ let _value = {rhs}; {write} }}"))
+    } else {
+        let value = binary_code(op, read, rhs)?;
+        Some(format!("let _value = {value}; {write}"))
+    }
+}
+
 fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
-    let numeric = |op| {
-        format!("{{ let (a, b) = ({left}, {right}); Value::Number(a.number()? {op} b.number()?) }}")
-    };
     let order =
         |predicate| format!("runtime::compare(&({left}), &({right}), |order| order.{predicate}())?");
     Some(match op {
         BinaryOp::Arithmetic(ArithmeticOp::Add) => format!("runtime::add({left}, {right})?"),
-        BinaryOp::Arithmetic(ArithmeticOp::Sub) => numeric("-"),
-        BinaryOp::Arithmetic(ArithmeticOp::Mul) => numeric("*"),
-        BinaryOp::Arithmetic(ArithmeticOp::Div) => numeric("/"),
-        BinaryOp::Arithmetic(ArithmeticOp::Mod) => numeric("%"),
-        BinaryOp::Arithmetic(ArithmeticOp::Exp) => {
-            format!("{{ let (a, b) = ({left}, {right}); Value::Number(a.number()?.powf(b.number()?)) }}")
-        }
+        BinaryOp::Arithmetic(ArithmeticOp::Sub) => format!("runtime::sub({left}, {right})?"),
+        BinaryOp::Arithmetic(ArithmeticOp::Mul) => format!("runtime::mul({left}, {right})?"),
+        BinaryOp::Arithmetic(ArithmeticOp::Div) => format!("runtime::div({left}, {right})?"),
+        BinaryOp::Arithmetic(ArithmeticOp::Mod) => format!("runtime::rem({left}, {right})?"),
+        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("runtime::exp({left}, {right})?"),
         BinaryOp::Bitwise(bit_op) => {
-            let helper = bitwise_helper(bit_op);
-            format!(
-                "{{ let (a, b) = ({left}, {right}); Value::Number(runtime::{helper}(a.number()?, b.number()?)) }}"
-            )
+            use boa_ast::expression::operator::binary::BitwiseOp;
+            let op_id = match bit_op {
+                BitwiseOp::And => 0,
+                BitwiseOp::Or => 1,
+                BitwiseOp::Xor => 2,
+                BitwiseOp::Shl => 3,
+                BitwiseOp::Shr => 4,
+                BitwiseOp::UShr => 5,
+            };
+            format!("runtime::bit_op({op_id}, {left}, {right})?")
         }
         BinaryOp::Relational(RelationalOp::LessThan) => order("is_lt"),
         BinaryOp::Relational(RelationalOp::LessThanOrEqual) => order("is_le"),
@@ -4706,6 +6668,12 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => order("is_ge"),
         BinaryOp::Relational(RelationalOp::StrictEqual) => {
             format!("Value::Bool(({left}).equals(&({right})))")
+        }
+        BinaryOp::Relational(RelationalOp::Equal) => {
+            format!("Value::Bool(runtime::loose_equal(&({left}), &({right}))?)")
+        }
+        BinaryOp::Relational(RelationalOp::NotEqual) => {
+            format!("Value::Bool(!runtime::loose_equal(&({left}), &({right}))?)")
         }
         BinaryOp::Relational(RelationalOp::StrictNotEqual) => {
             format!("Value::Bool(!({left}).equals(&({right})))")
@@ -4721,6 +6689,9 @@ fn binary_code(op: BinaryOp, left: &str, right: &str) -> Option<String> {
         }
         BinaryOp::Logical(LogicalOp::Or) => {
             format!("{{ let left = {left}; if left.truthy() {{ left }} else {{ {right} }} }}")
+        }
+        BinaryOp::Logical(LogicalOp::Coalesce) => {
+            format!("{{ let left = {left}; if matches!(left, Value::Undefined | Value::Null) {{ {right} }} else {{ left }} }}")
         }
         _ => return None,
     })
@@ -4747,6 +6718,18 @@ fn numeric_comparison(op: RelationalOp) -> Option<&'static str> {
         RelationalOp::GreaterThanOrEqual => ">=",
         _ => return None,
     })
+}
+
+fn is_anonymous_function_def(expr: &Expression) -> bool {
+    match unwrap_parens_expr(expr) {
+        Expression::ArrowFunction(_) | Expression::AsyncArrowFunction(_) => true,
+        Expression::FunctionExpression(f) => f.name().is_none(),
+        Expression::AsyncFunctionExpression(f) => f.name().is_none(),
+        Expression::GeneratorExpression(f) => f.name().is_none(),
+        Expression::AsyncGeneratorExpression(f) => f.name().is_none(),
+        Expression::ClassExpression(c) => c.name().is_none(),
+        _ => false,
+    }
 }
 
 fn unwrap_parens_expr(mut expr: &Expression) -> &Expression {
@@ -4844,6 +6827,9 @@ fn compound_to_binary(op: AssignOp) -> Option<BinaryOp> {
         AssignOp::Shl => BinaryOp::Bitwise(BitwiseOp::Shl),
         AssignOp::Shr => BinaryOp::Bitwise(BitwiseOp::Shr),
         AssignOp::Ushr => BinaryOp::Bitwise(BitwiseOp::UShr),
+        AssignOp::BoolAnd => BinaryOp::Logical(LogicalOp::And),
+        AssignOp::BoolOr => BinaryOp::Logical(LogicalOp::Or),
+        AssignOp::Coalesce => BinaryOp::Logical(LogicalOp::Coalesce),
         _ => return None,
     })
 }
@@ -4855,7 +6841,7 @@ fn int_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
         BinaryOp::Arithmetic(ArithmeticOp::Sub) => format!("{lhs}.wrapping_sub({rhs})"),
         BinaryOp::Arithmetic(ArithmeticOp::Mul) => format!("{lhs}.wrapping_mul({rhs})"),
         BinaryOp::Arithmetic(ArithmeticOp::Mod) => {
-            format!("(if {rhs} == 0 {{ 0 }} else {{ {lhs} % {rhs} }})")
+            format!("{{ let _lhs = {lhs}; let _rhs = {rhs}; if _rhs == 0 {{ 0 }} else {{ _lhs % _rhs }} }}")
         }
         BinaryOp::Bitwise(BitwiseOp::And) => format!("((({lhs} as i32) & ({rhs} as i32)) as i64)"),
         BinaryOp::Bitwise(BitwiseOp::Or) => format!("((({lhs} as i32) | ({rhs} as i32)) as i64)"),
@@ -4875,7 +6861,7 @@ fn int_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
 
 fn numeric_compound_code(op: BinaryOp, lhs: &str, rhs: &str) -> Option<String> {
     Some(match op {
-        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("({lhs}).powf({rhs})"),
+        BinaryOp::Arithmetic(ArithmeticOp::Exp) => format!("runtime::number_pow({lhs}, {rhs})"),
         BinaryOp::Arithmetic(a) => format!("({lhs} {} {rhs})", arithmetic(a)?),
         BinaryOp::Bitwise(b) => format!("runtime::{}({lhs}, {rhs})", bitwise_helper(b)),
         _ => return None,
@@ -4913,40 +6899,11 @@ fn math_call(method: &str, args: &[String]) -> Option<String> {
         ("floor", [a]) => format!("Value::Number(({a}).number()?.floor())"),
         ("ceil", [a]) => format!("Value::Number(({a}).number()?.ceil())"),
         ("trunc", [a]) => format!("Value::Number(({a}).number()?.trunc())"),
-        ("round", [a]) => {
-            format!("Value::Number({{ let x = ({a}).number()?; if x.is_nan() {{ f64::NAN }} else {{ (x + 0.5).floor() }} }})")
-        }
+        ("round", [a]) => format!("Value::Number(runtime::number_round(({a}).number()?))"),
         ("sqrt", [a]) => format!("Value::Number(({a}).number()?.sqrt())"),
-        ("pow", [a, b]) => format!("Value::Number(({a}).number()?.powf(({b}).number()?))"),
         ("imul", [a, b]) => format!(
             "Value::Number(f64::from(runtime::to_i32(({a}).number()?).wrapping_mul(runtime::to_i32(({b}).number()?))))"
         ),
-        ("min", []) => "Value::Number(f64::INFINITY)".into(),
-        ("max", []) => "Value::Number(f64::NEG_INFINITY)".into(),
-        ("min", [a, b]) => format!(
-            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.min(y) }} }})"
-        ),
-        ("max", [a, b]) => format!(
-            "Value::Number({{ let x = ({a}).number()?; let y = ({b}).number()?; if x.is_nan() || y.is_nan() {{ f64::NAN }} else {{ x.max(y) }} }})"
-        ),
-        ("min", many) => {
-            let mut s = String::from("{ let mut _m = f64::INFINITY;");
-            for a in many {
-                use std::fmt::Write;
-                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v < _m {{ _m = _v; }}").unwrap();
-            }
-            s.push_str(" Value::Number(_m) }");
-            s
-        }
-        ("max", many) => {
-            let mut s = String::from("{ let mut _m = f64::NEG_INFINITY;");
-            for a in many {
-                use std::fmt::Write;
-                write!(s, " let _v = ({a}).number()?; if _v.is_nan() {{ _m = f64::NAN; }} else if _v > _m {{ _m = _v; }}").unwrap();
-            }
-            s.push_str(" Value::Number(_m) }");
-            s
-        }
         _ => return None,
     })
 }

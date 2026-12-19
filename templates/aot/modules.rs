@@ -13,6 +13,8 @@ type AsyncBody = fn(Bindings, Bindings) -> Value;
 pub enum Body {
     Sync(SyncBody),
     Async(AsyncBody),
+    Error(&'static str),
+    Script,
 }
 
 pub struct Module {
@@ -26,6 +28,7 @@ pub struct Module {
 #[derive(Default)]
 struct Record {
     discovery: Option<usize>,
+    meta: Option<Value>,
     ancestor: usize,
     cycle_root: Option<usize>,
     async_order: Option<usize>,
@@ -75,7 +78,8 @@ impl State {
             promise.finish(
                 result
                     .clone()
-                    .and_then(|()| self.bindings[self.modules[target].namespace].get()),
+                    .and_then(|()| self.bindings[self.modules[target].namespace].get())
+                    .map_err(import_error),
             );
         }
     }
@@ -96,6 +100,9 @@ impl State {
         outcome: JsResult<()>,
         ready: &mut BTreeSet<(usize, usize)>,
     ) {
+        if self.records[index].result.is_some() {
+            return;
+        }
         if let Err(error) = outcome {
             self.reject(index, error);
             return;
@@ -124,6 +131,8 @@ fn start(state: &Rc<RefCell<State>>, index: usize) -> Option<JsResult<()>> {
         )
     };
     match body {
+        Body::Script => Some(Ok(())),
+        Body::Error(reason) => Some(Err(JsError::Thrown(Value::error("SyntaxError", reason)))),
         Body::Sync(run) => Some(run(&bindings, &globals)),
         Body::Async(run) => {
             let Value::Promise(pending) = run(bindings, globals) else {
@@ -217,7 +226,26 @@ fn visit(state: &Rc<RefCell<State>>, index: usize, walk: &mut Traversal) -> JsRe
     Ok(())
 }
 
+fn validate_graph(modules: &[Module], index: usize, seen: &mut BTreeSet<usize>) -> JsResult<()> {
+    if seen.insert(index) {
+        let module = &modules[index];
+        if let Body::Error(reason) = module.body {
+            return Err(JsError::Thrown(Value::error("SyntaxError", reason)));
+        }
+        for &dependency in module.dependencies {
+            validate_graph(modules, dependency, seen)?;
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_root(state: &Rc<RefCell<State>>, entry: usize) -> JsResult<()> {
+    {
+        let state = state.borrow();
+        if state.records[entry].discovery.is_none() {
+            validate_graph(state.modules, entry, &mut BTreeSet::new())?;
+        }
+    }
     let mut walk = Traversal {
         stack: Vec::new(),
         next_index: 0,
@@ -235,12 +263,13 @@ fn evaluate_root(state: &Rc<RefCell<State>>, entry: usize) -> JsResult<()> {
 
 pub fn evaluate(
     modules: &'static [Module],
-    entry: usize,
+    entry: Option<usize>,
     bindings: Bindings,
     globals: Bindings,
 ) -> JsResult<()> {
     let state = Rc::new(RefCell::new(State::new(modules, bindings, globals)));
     GRAPH.with(|graph| *graph.borrow_mut() = Some(state.clone()));
+    let Some(entry) = entry else { return Ok(()) };
     let traversal = evaluate_root(&state, entry);
     promise::drain_jobs();
     traversal?;
@@ -275,11 +304,18 @@ fn import_target(modules: &[Module], referrer: usize, request: &str) -> Option<u
     }
     modules
         .iter()
-        .position(|module| Path::new(module.path) == path)
+        .position(|module| !matches!(module.body, Body::Script) && Path::new(module.path) == path)
+}
+
+fn import_error(error: JsError) -> JsError {
+    match error {
+        JsError::Runtime(message) => JsError::Thrown(Value::error("Error", message)),
+        error => error,
+    }
 }
 
 fn import_request(value: Value, options: Value) -> JsResult<String> {
-    let text = value.primitive_text()?;
+    let text = super::to_primitive(value, Some("string"))?.primitive_text()?;
     let text = String::from_utf16(&text)
         .map_err(|_| JsError::Thrown(Value::error("TypeError", "invalid module specifier")))?;
     if !matches!(options, Value::Undefined) {
@@ -304,28 +340,57 @@ fn import_request(value: Value, options: Value) -> JsResult<String> {
     Ok(text)
 }
 
-pub fn import(referrer: usize, specifier: Value, options: Value) -> Value {
+pub fn import_meta(referrer: usize) -> JsResult<Value> {
+    let state = GRAPH.with(|graph| graph.borrow().clone())
+        .ok_or("import.meta is unavailable before module evaluation")?;
+    let mut state = state.borrow_mut();
+    if let Some(meta) = &state.records[referrer].meta {
+        return Ok(meta.clone());
+    }
+    let path = state.modules[referrer].path;
+    let mut url = String::from("file://");
+    if !path.starts_with('/') {
+        url.push('/');
+    }
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(url, "%{byte:02X}").unwrap();
+        }
+    }
+    let meta = super::object_create(Value::Null)?;
+    super::set_property(
+        &meta,
+        &Value::static_text(&[117, 114, 108]),
+        Value::text_vec(url.encode_utf16().collect()),
+        true,
+    )?;
+    state.records[referrer].meta = Some(meta.clone());
+    Ok(meta)
+}
+
+pub fn import(referrer: Option<usize>, operands: JsResult<(Value, Value)>) -> Value {
     let result = promise::PromiseHandle::default();
     let value = Value::Promise(result.clone());
-    let request = match import_request(specifier, options) {
+    let request = match operands.and_then(|(specifier, options)| import_request(specifier, options)) {
         Ok(request) => request,
         Err(error) => {
-            result.finish(Err(error));
+            result.finish(Err(import_error(error)));
             return value;
         }
     };
     promise::enqueue(move || {
         let state = GRAPH.with(|graph| graph.borrow().clone());
-        let target = state
-            .as_ref()
-            .and_then(|state| import_target(state.borrow().modules, referrer, &request));
-        let Some(state) = state else {
+        let Some((state, referrer)) = state.zip(referrer) else {
             result.finish(Err(JsError::Thrown(Value::error(
                 "TypeError",
                 format!("module {request:?} is unavailable in the compiled graph"),
             ))));
             return;
         };
+        let target = import_target(state.borrow().modules, referrer, &request);
         let Some(target) = target else {
             let referrer_path = state.borrow().modules[referrer].path;
             if let Some(loader) = RUNTIME_LOADER.with(|cell| *cell.borrow()) {
@@ -344,14 +409,15 @@ pub fn import(referrer: usize, specifier: Value, options: Value) -> Value {
             return;
         };
         if let Err(error) = evaluate_root(&state, target) {
-            result.finish(Err(error));
+            result.finish(Err(import_error(error)));
             return;
         }
         let mut state = state.borrow_mut();
         let root = state.records[target].cycle_root.unwrap_or(target);
         if let Some(outcome) = state.records[root].result.clone() {
             result.finish(
-                outcome.and_then(|()| state.bindings[state.modules[target].namespace].get()),
+                outcome.and_then(|()| state.bindings[state.modules[target].namespace].get())
+                    .map_err(import_error),
             );
         } else {
             state.records[root].waiters.push((target, result));
