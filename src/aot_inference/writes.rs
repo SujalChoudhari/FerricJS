@@ -91,52 +91,7 @@ impl<'a> Visitor<'a> for Writes<'a> {
 
     fn visit_expression(&mut self, expression: &'a Expression) -> ControlFlow<Self::BreakTy> {
         if let Expression::Call(call) = expression {
-            for arg in call.args() {
-                if let Expression::Identifier(a) = unwrap_parens(arg) {
-                    self.undef_sensitive.insert(a.sym());
-                }
-            }
-            if let Expression::Identifier(name) = call.function() {
-                self.calls.push((name.sym(), call.args()));
-            } else if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
-                && let PropertyAccessField::Const(method_id) = prop.field()
-            {
-                let target = unwrap_parens(prop.target());
-                if let Expression::Identifier(id) = target {
-                    self.mutated_arrays.insert(id.sym());
-                    self.array_method_calls
-                        .entry(id.sym())
-                        .or_default()
-                        .push(method_id.sym());
-                    for arg in call.args() {
-                        self.element_writes.entry(id.sym()).or_default().push(arg);
-                        if let Expression::Identifier(a) = unwrap_parens(arg) {
-                            self.escaped_arrays.insert(a.sym());
-                        }
-                    }
-                } else {
-                    for arg in call.args() {
-                        if let Expression::Identifier(a) = unwrap_parens(arg) {
-                            self.escaped_arrays.insert(a.sym());
-                            self.non_numeric_value_uses.insert(a.sym());
-                        }
-                    }
-                    if let Expression::PropertyAccess(PropertyAccess::Simple(inner)) = target
-                        && let Expression::Identifier(id) = unwrap_parens(inner.target())
-                    {
-                        for arg in call.args() {
-                            self.matrix_writes.entry(id.sym()).or_default().push(arg);
-                        }
-                    }
-                }
-            } else {
-                for arg in call.args() {
-                    if let Expression::Identifier(a) = unwrap_parens(arg) {
-                        self.escaped_arrays.insert(a.sym());
-                        self.non_numeric_value_uses.insert(a.sym());
-                    }
-                }
-            }
+            self.visit_call_expression(call);
         } else if let Expression::ArrayLiteral(arr) = expression {
             for el in arr.as_ref().iter().flatten() {
                 if let Expression::Identifier(id) = unwrap_parens(el) {
@@ -483,4 +438,55 @@ pub(super) fn is_mod_bounded_i64_write(expr: &Expression, arr: Sym, writes: &Wri
         }
     }
     false
+}
+
+impl<'a> Writes<'a> {
+    fn visit_call_expression(&mut self, call: &'a boa_ast::expression::Call) {
+        for arg in call.args() {
+            if let Expression::Identifier(a) = unwrap_parens(arg) {
+                self.undef_sensitive.insert(a.sym());
+            }
+        }
+        if let Expression::Identifier(name) = call.function() {
+            self.calls.push((name.sym(), call.args()));
+        } else if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+            && let PropertyAccessField::Const(method_id) = prop.field()
+        {
+            let target = unwrap_parens(prop.target());
+            if let Expression::Identifier(id) = target {
+                self.mutated_arrays.insert(id.sym());
+                self.array_method_calls
+                .entry(id.sym())
+                .or_default()
+                .push(method_id.sym());
+                for arg in call.args() {
+                self.element_writes.entry(id.sym()).or_default().push(arg);
+                if let Expression::Identifier(a) = unwrap_parens(arg) {
+                    self.escaped_arrays.insert(a.sym());
+                }
+                }
+            } else {
+                for arg in call.args() {
+                if let Expression::Identifier(a) = unwrap_parens(arg) {
+                    self.escaped_arrays.insert(a.sym());
+                    self.non_numeric_value_uses.insert(a.sym());
+                }
+                }
+                if let Expression::PropertyAccess(PropertyAccess::Simple(inner)) = target
+                && let Expression::Identifier(id) = unwrap_parens(inner.target())
+                {
+                for arg in call.args() {
+                    self.matrix_writes.entry(id.sym()).or_default().push(arg);
+                }
+                }
+            }
+        } else {
+            for arg in call.args() {
+                if let Expression::Identifier(a) = unwrap_parens(arg) {
+                self.escaped_arrays.insert(a.sym());
+                self.non_numeric_value_uses.insert(a.sym());
+                }
+            }
+        }
+    }
 }

@@ -8,9 +8,28 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub(super) fn emit_bind_pattern(&self, pattern: &Pattern, val_expr: &str, locals: &Locals, mode: BindMode, out: &mut String) -> Result<()> {
+    pub(super) fn emit_bind_pattern(
+        &self,
+        pattern: &Pattern,
+        val_expr: &str,
+        locals: &Locals,
+        mode: BindMode,
+        out: &mut String,
+    ) -> Result<()> {
         match pattern {
-            Pattern::Object(obj_pat) => {
+            Pattern::Object(obj_pat) => self.emit_bind_object_pattern(obj_pat, val_expr, locals, mode, out),
+            Pattern::Array(arr_pat) => self.emit_bind_array_pattern(arr_pat, val_expr, locals, mode, out),
+        }
+    }
+
+    fn emit_bind_object_pattern(
+        &self,
+        obj_pat: &boa_ast::pattern::ObjectPattern,
+        val_expr: &str,
+        locals: &Locals,
+        mode: BindMode,
+        out: &mut String,
+    ) -> Result<()> {
                 let has_rest = obj_pat.bindings().iter().any(|b| matches!(b, ObjectPatternElement::RestProperty { .. } | ObjectPatternElement::AssignmentRestPropertyAccess { .. }));
                 writeln!(out, "{{\nlet obj_val = {val_expr};\nruntime::require_object_coercible(obj_val.clone())?;").unwrap();
                 if has_rest {
@@ -75,8 +94,17 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 out.push_str("}\n");
-            }
-            Pattern::Array(arr_pat) => {
+        Ok(())
+    }
+
+    fn emit_bind_array_pattern(
+        &self,
+        arr_pat: &boa_ast::pattern::ArrayPattern,
+        val_expr: &str,
+        locals: &Locals,
+        mode: BindMode,
+        out: &mut String,
+    ) -> Result<()> {
                 writeln!(out, "{{\nlet mut iterator = runtime::get_iterator(&({val_expr}))?;\nlet mut destructuring = runtime::DestructuringIterator(&mut iterator);\nlet iter = &mut destructuring.0;").unwrap();
                 let capture_return = self.asynchronous && self.completion_boundary.is_some();
                 if capture_return {
@@ -138,9 +166,6 @@ impl<'a> Compiler<'a> {
                 } else {
                     out.push_str("iter.close()?;\n}\n");
                 }
-            }
-        }
         Ok(())
     }
-
 }

@@ -50,6 +50,29 @@ impl<'a> Compiler<'a> {
             writeln!(code, "let ctor_parent: Option<Value> = None;").unwrap();
         }
 
+        let keys = self.compile_class_keys(&mut class_compiler, elements, locals, &mut code)?;
+        self.compile_class_instance_init(&class_compiler, elements, &keys, locals, &mut code)?;
+        self.compile_class_constructor(&class_compiler, constructor, has_super, locals, &mut code)?;
+        if let Some(class_name) = name.map(|sym| self.text(sym)).or(inferred_name) {
+            writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
+        }
+        if let Some(sym) = name {
+            writeln!(code, "v{}.initialize(ctor.clone());", sym.get()).unwrap();
+        }
+
+        self.compile_class_statics(&class_compiler, elements, &keys, locals, &mut code)?;
+        self.merge_vm_usage(&class_compiler);
+        code.push_str("ctor }");
+        Ok(code)
+    }
+
+    fn compile_class_keys(
+        &self,
+        class_compiler: &mut Compiler<'a>,
+        elements: &[ClassElement],
+        locals: &Locals,
+        code: &mut String,
+    ) -> Result<Vec<String>> {
         let mut declared_private = BTreeSet::new();
         for elem in elements {
             let priv_sym = match elem {
@@ -98,6 +121,17 @@ impl<'a> Compiler<'a> {
             keys.push(key);
         }
 
+        Ok(keys)
+    }
+
+    fn compile_class_instance_init(
+        &self,
+        class_compiler: &Compiler<'a>,
+        elements: &[ClassElement],
+        keys: &[String],
+        locals: &Locals,
+        code: &mut String,
+    ) -> Result<()> {
         let mut init_body = String::new();
         let mut init_refs = ReferencedNames::default();
         for (index, elem) in elements.iter().enumerate() {
@@ -132,7 +166,7 @@ impl<'a> Compiler<'a> {
         }
         let mut field_compiler = class_compiler.clone_for_body("target.clone()", Some("home_object"), None);
         field_compiler.new_target = "Value::Undefined";
-        for (elem, key) in elements.iter().zip(&keys) {
+        for (elem, key) in elements.iter().zip(keys) {
             let (initializer, define, private_name) = match elem {
                 ClassElement::FieldDefinition(f) => (f.initializer(), format!("runtime::define_class_field(target, {key}, "), None),
                 ClassElement::PrivateFieldDefinition(f) => {
@@ -164,8 +198,129 @@ impl<'a> Compiler<'a> {
         }
         writeln!(code, "let home_object = proto.clone();").unwrap();
         writeln!(code, "std::rc::Rc::new(move |target: &Value| -> JsResult<()> {{ {init_body} Ok(()) }}) }};").unwrap();
+        Ok(())
+    }
 
+    fn compile_class_constructor(
+        &self,
+        class_compiler: &Compiler<'a>,
+        constructor: Option<&boa_ast::function::FunctionExpression>,
+        has_super: bool,
+        locals: &Locals,
+        code: &mut String,
+    ) -> Result<()> {
         if let Some(ctor_expr) = constructor {
+            self.compile_explicit_constructor(class_compiler, ctor_expr, has_super, locals, code)?;
+        } else if has_super {
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |active_ctor, _, new_target, args| {{").unwrap();
+            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
+            writeln!(code, "let res = runtime::get_prototype_of(active_ctor)?.construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
+        } else {
+            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |_, receiver, new_target, _| {{").unwrap();
+            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
+            writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
+        }
+        Ok(())
+    }
+
+    fn compile_class_statics(
+        &self,
+        class_compiler: &Compiler<'a>,
+        elements: &[ClassElement],
+        keys: &[String],
+        locals: &Locals,
+        code: &mut String,
+    ) -> Result<()> {
+        let mut static_code = String::new();
+        let mut static_compiler = class_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+        static_compiler.new_target = "Value::Undefined";
+        for (elem, key) in elements.iter().zip(keys) {
+            match elem {
+                ClassElement::MethodDefinition(m) => {
+                    if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) {
+                        continue;
+                    }
+                    let target = if m.is_static() { "ctor" } else { "proto" };
+                    let home_setup = if m.is_static() { "let home_object = ctor.clone();" } else { "let home_object = proto.clone();" };
+                    let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
+                    let method = mc.closure_gen(
+                        m.parameters(),
+                        m.body(),
+                        locals,
+                        matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
+                        matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
+                        FunctionKind::Method,
+                        None,
+                    )?;
+                    self.merge_vm_usage(&mc);
+                    let accessor = match m.kind() {
+                        MethodDefinitionKind::Get => "Some(true)",
+                        MethodDefinitionKind::Set => "Some(false)",
+                        _ => "None",
+                    };
+                    match m.name() {
+                        ClassElementName::PropertyName(_) => {
+                            writeln!(code, "{{ {home_setup} runtime::define_class_method(&{target}, {key}, {method}, {accessor})?; }}").unwrap();
+                        }
+                        ClassElementName::PrivateName(p) if m.is_static() => {
+                            let id = class_compiler.private_ids[&p.description()];
+                            let function_name = self.private_method_name(p.description(), m.kind());
+                            let method = format!("({method}).with_function_name({function_name})");
+                            match m.kind() {
+                                MethodDefinitionKind::Get => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, true)?; }}").unwrap();
+                                }
+                                MethodDefinitionKind::Set => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, false)?; }}").unwrap();
+                                }
+                                _ => {
+                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, private_id{id}, {method})?; }}").unwrap();
+                                }
+                            }
+                        }
+                        ClassElementName::PrivateName(_) => {}
+                    }
+                }
+                ClassElement::StaticFieldDefinition(f) => {
+                    let val = static_compiler.class_field_value(f.initializer(), key, false, locals)?;
+                    writeln!(static_code, "runtime::define_class_field(&ctor, {key}, {val})?;").unwrap();
+                }
+                ClassElement::PrivateStaticFieldDefinition(f) => {
+                    let id = class_compiler.private_ids[&f.name().description()];
+                    let name = self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary);
+                    let val = static_compiler.class_field_value(f.initializer(), &name, true, locals)?;
+                    writeln!(static_code, "runtime::define_private_field(&ctor, private_id{id}, {val})?;").unwrap();
+                }
+                ClassElement::StaticBlock(block) => {
+                    let mut sc = static_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
+                    sc.new_target = "Value::Undefined";
+                    let mut scope = locals.clone();
+                    writeln!(static_code, "{{").unwrap();
+                    let statements = block.statements().statement_list().statements();
+                    let vars = var_declared_names(block.statements());
+                    sc.record_with_bindings(vars.iter().copied());
+                    sc.declare_var_scope(vars, statements, &Locals::new(), &mut scope, &mut static_code)?;
+                    sc.declare_shared_scope(statements, &mut scope, &mut static_code)?;
+                    sc.statement_list(statements, &mut scope, false, &mut static_code)?;
+                    writeln!(static_code, "}}").unwrap();
+                    self.merge_vm_usage(&sc);
+                }
+                ClassElement::FieldDefinition(_) | ClassElement::PrivateFieldDefinition(_) => {}
+            }
+        }
+        writeln!(code, "{{ let home_object = ctor.clone(); {static_code} }}").unwrap();
+        self.merge_vm_usage(&static_compiler);
+        Ok(())
+    }
+
+    fn compile_explicit_constructor(
+        &self,
+        class_compiler: &Compiler<'a>,
+        ctor_expr: &boa_ast::function::FunctionExpression,
+        has_super: bool,
+        locals: &Locals,
+        code: &mut String,
+    ) -> Result<()> {
             let length = ctor_expr.parameters().as_ref().iter()
                 .take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
             let mut cc = class_compiler.clone_for_body(
@@ -252,105 +407,6 @@ impl<'a> Compiler<'a> {
                 writeln!(code, "let home_object = proto.clone();").unwrap();
                 writeln!(code, "let ctor = {{ {ctor_clones} runtime::class_constructor(ctor_parent, proto.clone(), {length}, false, move |_, js_constructor_this, new_target, args| {{ let js_new_target = new_target.clone(); {body_code} }}) }};").unwrap();
             }
-        } else if has_super {
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, true, move |active_ctor, _, new_target, args| {{").unwrap();
-            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
-            writeln!(code, "let res = runtime::get_prototype_of(active_ctor)?.construct_with_target(&new_target, args)?; __init_fields(&res)?; Ok(res) }});").unwrap();
-        } else {
-            writeln!(code, "let ctor = runtime::class_constructor(ctor_parent, proto.clone(), 0, false, move |_, receiver, new_target, _| {{").unwrap();
-            writeln!(code, "if matches!(new_target, Value::Undefined) {{ return Err(runtime::JsError::Thrown(Value::error(\"TypeError\", \"Class constructor cannot be invoked without 'new'\"))); }}").unwrap();
-            writeln!(code, "__init_fields(&receiver)?; Ok(receiver) }});").unwrap();
-        }
-
-        if let Some(class_name) = name.map(|sym| self.text(sym)).or(inferred_name) {
-            writeln!(code, "let ctor = ctor.with_function_name({class_name});").unwrap();
-        }
-        if let Some(sym) = name {
-            writeln!(code, "v{}.initialize(ctor.clone());", sym.get()).unwrap();
-        }
-
-        let mut static_code = String::new();
-        let mut static_compiler = class_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
-        static_compiler.new_target = "Value::Undefined";
-        for (elem, key) in elements.iter().zip(&keys) {
-            match elem {
-                ClassElement::MethodDefinition(m) => {
-                    if !m.is_static() && matches!(m.name(), ClassElementName::PrivateName(_)) {
-                        continue;
-                    }
-                    let target = if m.is_static() { "ctor" } else { "proto" };
-                    let home_setup = if m.is_static() { "let home_object = ctor.clone();" } else { "let home_object = proto.clone();" };
-                    let mc = class_compiler.clone_for_body("js_this.clone()", Some("home_object"), None);
-                    let method = mc.closure_gen(
-                        m.parameters(),
-                        m.body(),
-                        locals,
-                        matches!(m.kind(), MethodDefinitionKind::Async | MethodDefinitionKind::AsyncGenerator),
-                        matches!(m.kind(), MethodDefinitionKind::Generator | MethodDefinitionKind::AsyncGenerator),
-                        FunctionKind::Method,
-                        None,
-                    )?;
-                    self.merge_vm_usage(&mc);
-                    let accessor = match m.kind() {
-                        MethodDefinitionKind::Get => "Some(true)",
-                        MethodDefinitionKind::Set => "Some(false)",
-                        _ => "None",
-                    };
-                    match m.name() {
-                        ClassElementName::PropertyName(_) => {
-                            writeln!(code, "{{ {home_setup} runtime::define_class_method(&{target}, {key}, {method}, {accessor})?; }}").unwrap();
-                        }
-                        ClassElementName::PrivateName(p) if m.is_static() => {
-                            let id = class_compiler.private_ids[&p.description()];
-                            let function_name = self.private_method_name(p.description(), m.kind());
-                            let method = format!("({method}).with_function_name({function_name})");
-                            match m.kind() {
-                                MethodDefinitionKind::Get => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, true)?; }}").unwrap();
-                                }
-                                MethodDefinitionKind::Set => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_accessor(&ctor, private_id{id}, {method}, false)?; }}").unwrap();
-                                }
-                                _ => {
-                                    writeln!(code, "{{ {home_setup} runtime::define_private_method(&ctor, private_id{id}, {method})?; }}").unwrap();
-                                }
-                            }
-                        }
-                        ClassElementName::PrivateName(_) => {}
-                    }
-                }
-                ClassElement::StaticFieldDefinition(f) => {
-                    let val = static_compiler.class_field_value(f.initializer(), key, false, locals)?;
-                    writeln!(static_code, "runtime::define_class_field(&ctor, {key}, {val})?;").unwrap();
-                }
-                ClassElement::PrivateStaticFieldDefinition(f) => {
-                    let id = class_compiler.private_ids[&f.name().description()];
-                    let name = self.private_method_name(f.name().description(), MethodDefinitionKind::Ordinary);
-                    let val = static_compiler.class_field_value(f.initializer(), &name, true, locals)?;
-                    writeln!(static_code, "runtime::define_private_field(&ctor, private_id{id}, {val})?;").unwrap();
-                }
-                ClassElement::StaticBlock(block) => {
-                    let mut sc = static_compiler.clone_for_body("ctor.clone()", Some("home_object"), None);
-                    sc.new_target = "Value::Undefined";
-                    let mut scope = locals.clone();
-                    writeln!(static_code, "{{").unwrap();
-                    let statements = block.statements().statement_list().statements();
-                    let vars = var_declared_names(block.statements());
-                    sc.record_with_bindings(vars.iter().copied());
-                    sc.declare_var_scope(vars, statements, &Locals::new(), &mut scope, &mut static_code)?;
-                    sc.declare_shared_scope(statements, &mut scope, &mut static_code)?;
-                    sc.statement_list(statements, &mut scope, false, &mut static_code)?;
-                    writeln!(static_code, "}}").unwrap();
-                    self.merge_vm_usage(&sc);
-                }
-                ClassElement::FieldDefinition(_) | ClassElement::PrivateFieldDefinition(_) => {}
-            }
-        }
-        writeln!(code, "{{ let home_object = ctor.clone(); {static_code} }}").unwrap();
-        self.merge_vm_usage(&static_compiler);
-        self.merge_vm_usage(&class_compiler);
-        code.push_str("ctor }");
-        Ok(code)
+        Ok(())
     }
-
 }

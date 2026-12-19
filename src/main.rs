@@ -4,13 +4,13 @@ mod dynamic_aot;
 mod module_aot;
 mod native_config;
 mod packaging;
+mod project_writer;
 
 use std::{
-    env,
     error::Error,
     fs,
     path::{Path, PathBuf},
-    process::{Command as Process, ExitCode, Stdio},
+    process::ExitCode,
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -124,7 +124,7 @@ fn run(command: Command) -> Result<()> {
                 let modules = collect_modules(&input, &entry, &source, &config, false)?;
                 if !config.is_empty() {
                     let workspace = tempfile::tempdir()?;
-                    write_project(
+                    project_writer::write_project(
                         workspace.path(),
                         &Program {
                             entry,
@@ -136,7 +136,7 @@ fn run(command: Command) -> Result<()> {
                             vm_needs_parser: false,
                         },
                     )?;
-                    cargo_command()
+                    project_writer::cargo_command()
                         .args(["check", "--locked", "--no-default-features"])
                         .current_dir(workspace.path())
                         .status()
@@ -164,7 +164,7 @@ fn run(command: Command) -> Result<()> {
             let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
-            write_project(&project, &program)?;
+            project_writer::write_project(&project, &program)?;
             fs::create_dir(&output).map_err(|error| format!("{}: {error}", output.display()))?;
             if let Err(error) = fs::rename(&project, &output) {
                 let _ = fs::remove_dir(&output);
@@ -196,8 +196,8 @@ fn run(command: Command) -> Result<()> {
                 validate_executable_destination(&module.path, &output)?;
             }
             let workspace = tempfile::tempdir()?;
-            write_project(workspace.path(), &program)?;
-            let executable = compile(workspace.path(), release, program.vm_needs_parser)?;
+            project_writer::write_project(workspace.path(), &program)?;
+            let executable = project_writer::compile(workspace.path(), release, program.vm_needs_parser)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let staged_executable = staging.path().join("program");
             fs::copy(executable, &staged_executable)?;
@@ -210,14 +210,14 @@ fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
-struct Program {
-    entry: PathBuf,
-    source: String,
-    modules: Vec<packaging::ModuleSource>,
-    direct_rust: Option<String>,
-    uses_ferric_vm: bool,
-    vm_needs_parser: bool,
-    config: native_config::Config,
+pub(crate) struct Program {
+    pub(crate) entry: PathBuf,
+    pub(crate) source: String,
+    pub(crate) modules: Vec<packaging::ModuleSource>,
+    pub(crate) direct_rust: Option<String>,
+    pub(crate) uses_ferric_vm: bool,
+    pub(crate) vm_needs_parser: bool,
+    pub(crate) config: native_config::Config,
 }
 
 impl Program {
@@ -280,12 +280,94 @@ fn read_program(
     if entry.to_str().is_none() || modules.iter().any(|module| module.path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
     }
+    let (direct_rust, uses_ferric_vm, vm_needs_parser) = if embedded {
+        (None, false, false)
+    } else {
+        lower_direct_program(input, source_type, &source, &preludes, &entry, &modules, script_has_import, &script_requests, aot_only, vm, specialize)?
+    };
+    Ok(Program {
+        entry,
+        source,
+        modules,
+        direct_rust,
+        uses_ferric_vm,
+        vm_needs_parser,
+        config,
+    })
+}
+
+fn collect_modules(
+    input: &Path,
+    entry: &Path,
+    source: &str,
+    config: &native_config::Config,
+    include_dynamic: bool,
+) -> Result<Vec<packaging::ModuleSource>> {
+    packaging::collect(entry, source.to_owned(), config, include_dynamic, None)
+        .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
+}
+
+fn read_and_check(input: &Path, source_type: SourceType) -> Result<String> {
+    let source =
+        fs::read_to_string(input).map_err(|error| format!("{}: {error}", input.display()))?;
+    ferricjs::check(&source, input, source_type)
+        .map_err(|error| format!("{}: Boa parse error: {error}", input.display()))?;
+    Ok(source)
+}
+
+fn output_parent(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn default_executable_path(input: &Path) -> Result<PathBuf> {
+    let name = input
+        .file_stem()
+        .ok_or("the input must have a filename; use --output to specify the executable path")?;
+    let output = PathBuf::from(name);
+    if input.extension().is_none() {
+        Ok(output.with_extension("out"))
+    } else {
+        Ok(output)
+    }
+}
+
+fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {
+    match fs::symlink_metadata(output) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(format!("{}: expected a regular file", output.display()).into());
+            }
+            if fs::canonicalize(input)? == fs::canonicalize(output)? {
+                return Err(format!("{}: would overwrite the input", output.display()).into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", output.display()).into()),
+    }
+
+    Ok(())
+}
+
+
+fn lower_direct_program(
+    input: &Path,
+    source_type: SourceType,
+    source: &str,
+    preludes: &[String],
+    entry: &Path,
+    modules: &[packaging::ModuleSource],
+    script_has_import: bool,
+    script_requests: &[String],
+    aot_only: bool,
+    vm: bool,
+    specialize: bool,
+) -> Result<(Option<String>, bool, bool)> {
     let mut uses_ferric_vm = false;
     let mut vm_needs_parser = false;
-    let direct_rust = if embedded {
-        None
-    } else {
-        let script_referrer = script_has_import.then_some(modules.len());
+    let script_referrer = script_has_import.then_some(modules.len());
         let mut rust = match source_type {
             SourceType::Script if !preludes.is_empty() => dynamic_aot::lower_test_scripts(&preludes, &source, script_referrer),
             SourceType::Script => {
@@ -355,308 +437,5 @@ fn read_program(
                 );
             }
         }
-        Some(rust)
-    };
-    Ok(Program {
-        entry,
-        source,
-        modules,
-        direct_rust,
-        uses_ferric_vm,
-        vm_needs_parser,
-        config,
-    })
-}
-
-fn collect_modules(
-    input: &Path,
-    entry: &Path,
-    source: &str,
-    config: &native_config::Config,
-    include_dynamic: bool,
-) -> Result<Vec<packaging::ModuleSource>> {
-    packaging::collect(entry, source.to_owned(), config, include_dynamic, None)
-        .map_err(|error| format!("{}: Boa module loading error: {error}", input.display()).into())
-}
-
-fn read_and_check(input: &Path, source_type: SourceType) -> Result<String> {
-    let source =
-        fs::read_to_string(input).map_err(|error| format!("{}: {error}", input.display()))?;
-    ferricjs::check(&source, input, source_type)
-        .map_err(|error| format!("{}: Boa parse error: {error}", input.display()))?;
-    Ok(source)
-}
-
-fn output_parent(output: &Path) -> &Path {
-    output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn default_executable_path(input: &Path) -> Result<PathBuf> {
-    let name = input
-        .file_stem()
-        .ok_or("the input must have a filename; use --output to specify the executable path")?;
-    let output = PathBuf::from(name);
-    if input.extension().is_none() {
-        Ok(output.with_extension("out"))
-    } else {
-        Ok(output)
-    }
-}
-
-fn validate_executable_destination(input: &Path, output: &Path) -> Result<()> {
-    match fs::symlink_metadata(output) {
-        Ok(metadata) => {
-            if !metadata.is_file() {
-                return Err(format!("{}: expected a regular file", output.display()).into());
-            }
-            if fs::canonicalize(input)? == fs::canonicalize(output)? {
-                return Err(format!("{}: would overwrite the input", output.display()).into());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", output.display()).into()),
-    }
-
-    Ok(())
-}
-
-fn write_project(directory: &Path, program: &Program) -> Result<()> {
-    let src = directory.join("src");
-    fs::create_dir_all(&src)?;
-    if let Some(rust) = &program.direct_rust {
-        if program.vm_needs_parser {
-            fs::write(
-                directory.join("Cargo.toml"),
-                include_str!("../templates/aot/Cargo.vm.toml"),
-            )?;
-            fs::write(
-                directory.join("Cargo.lock"),
-                include_str!("../templates/aot/Cargo.vm.lock"),
-            )?;
-        } else {
-            fs::write(
-                directory.join("Cargo.toml"),
-                include_str!("../templates/aot/Cargo.toml"),
-            )?;
-            fs::write(
-                directory.join("Cargo.lock"),
-                include_str!("../templates/aot/Cargo.lock"),
-            )?;
-        }
-        fs::write(
-            directory.join("README.md"),
-            include_str!("../templates/aot/README.md"),
-        )?;
-        fs::write(src.join("main.rs"), rust)?;
-        let runtime_dir = src.join("runtime");
-        fs::create_dir_all(&runtime_dir)?;
-        for (name, contents) in [
-            ("mod.rs", include_str!("../templates/aot/runtime/mod.rs")),
-            ("array.rs", include_str!("../templates/aot/runtime/array.rs")),
-            ("bigint.rs", include_str!("../templates/aot/runtime/bigint.rs")),
-            ("classes.rs", include_str!("../templates/aot/runtime/classes.rs")),
-            ("error.rs", include_str!("../templates/aot/runtime/error.rs")),
-            ("function.rs", include_str!("../templates/aot/runtime/function.rs")),
-            ("globals.rs", include_str!("../templates/aot/runtime/globals.rs")),
-            ("iterator.rs", include_str!("../templates/aot/runtime/iterator.rs")),
-            ("json.rs", include_str!("../templates/aot/runtime/json.rs")),
-            ("math.rs", include_str!("../templates/aot/runtime/math.rs")),
-            ("number_ops.rs", include_str!("../templates/aot/runtime/number_ops.rs")),
-            ("object.rs", include_str!("../templates/aot/runtime/object.rs")),
-            ("primitives.rs", include_str!("../templates/aot/runtime/primitives.rs")),
-            ("property_ops.rs", include_str!("../templates/aot/runtime/property_ops.rs")),
-            ("proxy_reflect.rs", include_str!("../templates/aot/runtime/proxy_reflect.rs")),
-            ("string.rs", include_str!("../templates/aot/runtime/string.rs")),
-            ("symbol.rs", include_str!("../templates/aot/runtime/symbol.rs")),
-            ("uri.rs", include_str!("../templates/aot/runtime/uri.rs")),
-            ("value.rs", include_str!("../templates/aot/runtime/value.rs")),
-        ] {
-            fs::write(runtime_dir.join(name), contents)?;
-        }
-        fs::write(
-            src.join("promise.rs"),
-            include_str!("../templates/aot/promise.rs"),
-        )?;
-        fs::write(
-            src.join("modules.rs"),
-            include_str!("../templates/aot/modules.rs"),
-        )?;
-        let write_template_dir = |subdir: &str, files: &[(&str, &str)]| -> Result<()> {
-            let dir = src.join(subdir);
-            fs::create_dir_all(&dir)?;
-            for (name, contents) in files {
-                fs::write(dir.join(name), contents)?;
-            }
-            Ok(())
-        };
-        write_template_dir(
-            "typed_array",
-            &[
-                ("mod.rs", include_str!("../templates/aot/typed_array/mod.rs")),
-                ("array_buffer.rs", include_str!("../templates/aot/typed_array/array_buffer.rs")),
-                ("atomics.rs", include_str!("../templates/aot/typed_array/atomics.rs")),
-                ("data_view.rs", include_str!("../templates/aot/typed_array/data_view.rs")),
-                ("typed_array_ops.rs", include_str!("../templates/aot/typed_array/typed_array_ops.rs")),
-            ],
-        )?;
-        fs::write(
-            src.join("gc.rs"),
-            include_str!("../templates/aot/gc.rs"),
-        )?;
-        write_template_dir(
-            "collections",
-            &[
-                ("mod.rs", include_str!("../templates/aot/collections/mod.rs")),
-                ("map.rs", include_str!("../templates/aot/collections/map.rs")),
-                ("set.rs", include_str!("../templates/aot/collections/set.rs")),
-                ("weak.rs", include_str!("../templates/aot/collections/weak.rs")),
-            ],
-        )?;
-        fs::write(
-            src.join("regexp.rs"),
-            include_str!("../templates/aot/regexp.rs"),
-        )?;
-        fs::write(
-            src.join("date.rs"),
-            include_str!("../templates/aot/date.rs"),
-        )?;
-        fs::write(
-            src.join("generator.rs"),
-            include_str!("../templates/aot/generator.rs"),
-        )?;
-        write_template_dir(
-            "extras",
-            &[
-                ("mod.rs", include_str!("../templates/aot/extras/mod.rs")),
-                ("disposable.rs", include_str!("../templates/aot/extras/disposable.rs")),
-                ("iterator_helpers.rs", include_str!("../templates/aot/extras/iterator_helpers.rs")),
-            ],
-        )?;
-        write_template_dir(
-            "temporal",
-            &[
-                ("mod.rs", include_str!("../templates/aot/temporal/mod.rs")),
-                ("duration.rs", include_str!("../templates/aot/temporal/duration.rs")),
-                ("instant.rs", include_str!("../templates/aot/temporal/instant.rs")),
-                ("options.rs", include_str!("../templates/aot/temporal/options.rs")),
-                ("plain_date_time.rs", include_str!("../templates/aot/temporal/plain_date_time.rs")),
-                ("zoned_date_time.rs", include_str!("../templates/aot/temporal/zoned_date_time.rs")),
-            ],
-        )?;
-        if program.uses_ferric_vm {
-            write_template_dir(
-                "ferric_vm",
-                &[
-                    ("mod.rs", include_str!("../templates/aot/ferric_vm/mod.rs")),
-                    ("compiler.rs", include_str!("../templates/aot/ferric_vm/compiler.rs")),
-                    ("exec.rs", include_str!("../templates/aot/ferric_vm/exec.rs")),
-                    ("frame.rs", include_str!("../templates/aot/ferric_vm/frame.rs")),
-                ],
-            )?;
-        }
-        return Ok(());
-    }
-
-    let mut manifest = include_str!("../Cargo.toml").replace(
-        "name = \"shipment\"",
-        &format!("name = \"{GENERATED_BIN}\""),
-    );
-    program.config.add_dependencies(&mut manifest)?;
-    fs::write(directory.join("Cargo.toml"), manifest)?;
-    fs::write(directory.join("Cargo.lock"), include_str!("../Cargo.lock"))?;
-    fs::write(src.join("lib.rs"), include_str!("lib.rs"))?;
-    fs::write(src.join("early_errors.rs"), include_str!("early_errors.rs"))?;
-    fs::write(src.join("host.rs"), include_str!("host.rs"))?;
-    fs::write(
-        src.join("main.rs"),
-        include_str!("../templates/launcher.rs"),
-    )?;
-    fs::write(src.join("program.js"), &program.source)?;
-    fs::write(
-        src.join("source-name.txt"),
-        program.entry.to_string_lossy().as_bytes(),
-    )?;
-    let mut embedded = String::from("&[\n");
-    for module in &program.modules {
-        use std::fmt::Write;
-        let source = module.source.as_ref().map_err(String::as_str)?;
-        writeln!(
-            embedded,
-            "    ({:?}, {:?}),",
-            module.path.to_string_lossy(),
-            source
-        )?;
-    }
-    embedded.push_str("]\n");
-    fs::write(src.join("modules.rs"), embedded)?;
-    let (registration, declarations) = program.config.generate();
-    fs::write(src.join("native_modules.rs"), registration)?;
-    if !program.config.is_empty() {
-        fs::write(directory.join("ferric-native.d.ts"), declarations)?;
-        let status = cargo_command()
-            .arg("generate-lockfile")
-            .current_dir(directory)
-            .status()
-            .map_err(|error| format!("could not start Cargo for native dependencies: {error}"))?;
-        if !status.success() {
-            return Err(format!("Cargo could not lock native dependencies ({status})").into());
-        }
-    }
-    fs::write(
-        directory.join("README.md"),
-        include_str!("../templates/README.md"),
-    )?;
-    Ok(())
-}
-
-fn cargo_command() -> Process {
-    Process::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-}
-
-fn compile(directory: &Path, release: bool, vm_parser: bool) -> Result<PathBuf> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Process::new(&cargo);
-    command.args([
-        "build",
-        "--locked",
-        "--no-default-features",
-        "--message-format=json-render-diagnostics",
-    ]);
-    if vm_parser {
-        command.args(["--features", "parser"]);
-    }
-    if release {
-        command.arg("--release");
-    }
-    let output = command
-        .current_dir(directory)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| {
-            format!(
-                "could not start Cargo ({}): {error}",
-                Path::new(&cargo).display()
-            )
-        })?;
-
-    if !output.status.success() {
-        return Err(format!("Cargo build failed ({})", output.status).into());
-    }
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == GENERATED_BIN
-            && let Some(path) = message["executable"].as_str()
-        {
-            return Ok(PathBuf::from(path));
-        }
-    }
-
-    Err("Cargo finished without reporting the executable path".into())
+    Ok((Some(rust), uses_ferric_vm, vm_needs_parser))
 }

@@ -36,200 +36,215 @@ impl Facts {
     }
 
     pub(super) fn compute_unboxed_vecs(&mut self, writes: &Writes<'_>, signatures: &Signatures) {
-        let keys: Vec<Sym> = writes.bindings.keys().copied().collect();
-        for sym in keys {
-            if !self.binding(sym).is_number_array()
-                || writes.reassigned.contains(&sym)
-                || writes.escaped_arrays.contains(&sym)
-                || writes.matrix_writes.contains_key(&sym)
-                || !self.can_unbox_methods(sym, writes)
-            {
-                continue;
+        for sym in writes.bindings.keys().copied() {
+            self.compute_unboxed_binding(sym, writes, signatures);
+        }
+        self.invalidate_cond_aliases(writes);
+    }
+
+    fn compute_unboxed_binding(&mut self, sym: Sym, writes: &Writes<'_>, signatures: &Signatures) {
+        if !self.binding(sym).is_number_array()
+            || writes.reassigned.contains(&sym)
+            || writes.escaped_arrays.contains(&sym)
+            || writes.matrix_writes.contains_key(&sym)
+            || !self.can_unbox_methods(sym, writes)
+        {
+            return;
+        }
+        let Some(inits) = writes.bindings.get(&sym) else {
+            return;
+        };
+        let ok_inits = inits.iter().all(|opt| {
+            let Some(expr) = opt else { return false; };
+            let u = unwrap_parens(expr);
+            match u {
+                Expression::ArrayLiteral(arr) => arr.as_ref().iter().all(|el| {
+                el.as_ref().is_some_and(|e| self.expression(e).is_number())
+                }),
+                Expression::Call(call) => {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
+                    && let PropertyAccessField::Const(method) = prop.field()
+                    && Some(method.sym()) == self.intrinsics.fill
+                    && let [arg] = call.args()
+                    && self.expression(arg).is_number()
+                {
+                    matches!(
+                        unwrap_parens(prop.target()),
+                        Expression::New(_) | Expression::Call(_)
+                    )
+                } else {
+                    false
+                }
+                }
+                _ => false,
             }
-            let Some(inits) = writes.bindings.get(&sym) else {
-                continue;
+        });
+        if !ok_inits {
+            return;
+        }
+        let allow_undef = !self.has_undef_element_check(sym, writes);
+        let ok_writes = writes.element_writes.get(&sym).is_none_or(|list| {
+            list.iter().all(|e| {
+                let f = self.expression(e);
+                f.is_number() || (allow_undef && f == Fact::NumberOrUndefined)
+            })
+        });
+        if !ok_writes {
+            return;
+        }
+        // Must not be passed to any callee parameter with VecMode::None, nor aliased with MutRef
+        if self.can_unbox_calls(sym, writes, signatures) {
+            self.insert_unboxed_binding(sym, inits, writes, signatures);
+        }
+    }
+
+    fn can_unbox_calls(&self, sym: Sym, writes: &Writes<'_>, signatures: &Signatures) -> bool {
+        let mut ok_calls = true;
+        for (target, args) in &writes.calls {
+            let Some(sig) = signatures.get(target) else {
+                if args.iter().any(|a| matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)) {
+                ok_calls = false;
+                break;
+                }
+                return false;
             };
-            let ok_inits = inits.iter().all(|opt| {
-                let Some(expr) = opt else { return false; };
-                let u = unwrap_parens(expr);
-                match u {
-                    Expression::ArrayLiteral(arr) => arr.as_ref().iter().all(|el| {
-                        el.as_ref().is_some_and(|e| self.expression(e).is_number())
-                    }),
-                    Expression::Call(call) => {
-                        if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = call.function()
-                            && let PropertyAccessField::Const(method) = prop.field()
-                            && Some(method.sym()) == self.intrinsics.fill
-                            && let [arg] = call.args()
-                            && self.expression(arg).is_number()
-                        {
-                            matches!(
-                                unwrap_parens(prop.target()),
-                                Expression::New(_) | Expression::Call(_)
-                            )
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                }
-            });
-            if !ok_inits {
-                continue;
-            }
-            let allow_undef = !self.has_undef_element_check(sym, writes);
-            let ok_writes = writes.element_writes.get(&sym).is_none_or(|list| {
-                list.iter().all(|e| {
-                    let f = self.expression(e);
-                    f.is_number() || (allow_undef && f == Fact::NumberOrUndefined)
-                })
-            });
-            if !ok_writes {
-                continue;
-            }
-            // Must not be passed to any callee parameter with VecMode::None, nor aliased with MutRef
-            let mut ok_calls = true;
-            for (target, args) in &writes.calls {
-                let Some(sig) = signatures.get(target) else {
-                    if args.iter().any(|a| matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)) {
-                        ok_calls = false;
-                        break;
-                    }
-                    continue;
-                };
-                for (idx, arg) in args.iter().enumerate() {
-                    if let Expression::Identifier(id) = unwrap_parens(arg)
-                        && id.sym() == sym
-                    {
-                        let mode = sig.param_vec_mode.get(idx).copied().unwrap_or(VecMode::None);
-                        if mode == VecMode::None {
-                            ok_calls = false;
-                            break;
-                        }
-                        let aliased = args.iter().enumerate().any(|(j, other)| {
-                            j != idx
-                                && matches!(unwrap_parens(other), Expression::Identifier(oid) if oid.sym() == sym)
-                                && (mode == VecMode::MutRef
-                                    || sig.param_vec_mode.get(j) == Some(&VecMode::MutRef))
-                        });
-                        if aliased {
-                            ok_calls = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok_calls {
+            for (idx, arg) in args.iter().enumerate() {
+                if let Expression::Identifier(id) = unwrap_parens(arg)
+                && id.sym() == sym
+                {
+                let mode = sig.param_vec_mode.get(idx).copied().unwrap_or(VecMode::None);
+                if mode == VecMode::None {
+                    ok_calls = false;
                     break;
                 }
-            }
-            if ok_calls {
-                self.unboxed_vecs.insert(sym);
-                let ok_i32_inits = inits.iter().all(|opt| {
-                    let Some(expr) = opt else { return false; };
-                    match unwrap_parens(expr) {
-                        Expression::ArrayLiteral(arr) => arr
-                            .as_ref()
-                            .iter()
-                            .all(|el| el.as_ref().is_some_and(is_i32_expr_ast)),
-                        Expression::Call(call) => {
-                            if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
-                                call.function()
-                                && let PropertyAccessField::Const(method) = prop.field()
-                                && Some(method.sym()) == self.intrinsics.fill
-                                && let [arg] = call.args()
-                            {
-                                is_i32_expr_ast(arg)
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    }
+                let aliased = args.iter().enumerate().any(|(j, other)| {
+                    j != idx
+                        && matches!(unwrap_parens(other), Expression::Identifier(oid) if oid.sym() == sym)
+                        && (mode == VecMode::MutRef
+                        || sig.param_vec_mode.get(j) == Some(&VecMode::MutRef))
                 });
-                let ok_i32_calls = writes.calls.iter().all(|(target, args)| {
-                    let Some(sig) = signatures.get(target) else {
-                        return true;
-                    };
-                    args.iter().enumerate().all(|(idx, arg)| {
-                        if matches!(unwrap_parens(arg), Expression::Identifier(id) if id.sym() == sym)
-                        {
-                            sig.param_vec_mode.get(idx).copied() == Some(VecMode::I32MutRef)
-                        } else {
-                            true
-                        }
-                    })
-                });
-                let in_cond_alias = writes
-                    .cond_array_aliases
-                    .values()
-                    .any(|&(a, b)| a == sym || b == sym);
-                let ok_u8_inits = inits.iter().all(|opt| {
-                    let Some(expr) = opt else { return false };
-                    match unwrap_parens(expr) {
-                        Expression::ArrayLiteral(arr) => arr
-                            .as_ref()
-                            .iter()
-                            .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
-                        Expression::Call(call) => {
-                            if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
-                                call.function()
-                                && let PropertyAccessField::Const(method) = prop.field()
-                                && Some(method.sym()) == self.intrinsics.fill
-                                && let [arg] = call.args()
-                            {
-                                self.is_u8_expr(arg)
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    }
-                });
-                let no_calls_with_sym = !writes.calls.iter().any(|(_, args)| {
-                    args.iter().any(|a| {
-                        matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)
-                    })
-                });
-                let no_methods = writes
-                    .array_method_calls
-                    .get(&sym)
-                    .is_none_or(|m| m.is_empty());
-                if ok_u8_inits
-                    && no_methods
-                    && no_calls_with_sym
-                    && writes
-                        .element_writes
-                        .get(&sym)
-                        .is_none_or(|list| list.iter().all(|e| self.is_u8_expr(e)))
-                {
-                    self.unboxed_u8_vecs.insert(sym);
-                } else if !in_cond_alias
-                    && ok_i32_inits
-                    && !writes.non_i32_array_writes.contains(&sym)
-                    && no_methods
-                    && ok_i32_calls
-                {
-                    self.unboxed_i32_vecs.insert(sym);
-                } else if !in_cond_alias
-                    && ok_i32_inits
-                    && !writes.non_i64_array_writes.contains(&sym)
-                    && no_methods
-                    && no_calls_with_sym
-                    && writes.element_writes.get(&sym).is_none_or(|list| {
-                        list.iter()
-                            .all(|e| is_mod_bounded_i64_write(e, sym, writes))
-                    })
-                {
-                    self.unboxed_i64_vecs.insert(sym);
-                    if let Some(m) =
-                        compute_i64_vec_mod_bound(sym, inits, writes, self.intrinsics.fill)
-                    {
-                        self.i64_vec_mod_bounds.insert(sym, m);
-                    }
+                if aliased {
+                    ok_calls = false;
+                    break;
+                }
                 }
             }
+            if !ok_calls {
+                break;
+            }
         }
-        // Validate conditional array aliases (e.g. double-buffering: cur = c ? a : b; nxt = c ? b : a)
+        ok_calls
+    }
+
+    fn insert_unboxed_binding(&mut self, sym: Sym, inits: &[Option<&'_ Expression>], writes: &Writes<'_>, signatures: &Signatures) {
+            self.unboxed_vecs.insert(sym);
+            let ok_i32_inits = inits.iter().all(|opt| {
+                let Some(expr) = opt else { return false; };
+                match unwrap_parens(expr) {
+                Expression::ArrayLiteral(arr) => arr
+                    .as_ref()
+                    .iter()
+                    .all(|el| el.as_ref().is_some_and(is_i32_expr_ast)),
+                Expression::Call(call) => {
+                    if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
+                        call.function()
+                        && let PropertyAccessField::Const(method) = prop.field()
+                        && Some(method.sym()) == self.intrinsics.fill
+                        && let [arg] = call.args()
+                    {
+                        is_i32_expr_ast(arg)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+                }
+            });
+            let ok_i32_calls = writes.calls.iter().all(|(target, args)| {
+                let Some(sig) = signatures.get(target) else {
+                return true;
+                };
+                args.iter().enumerate().all(|(idx, arg)| {
+                if matches!(unwrap_parens(arg), Expression::Identifier(id) if id.sym() == sym)
+                {
+                    sig.param_vec_mode.get(idx).copied() == Some(VecMode::I32MutRef)
+                } else {
+                    true
+                }
+                })
+            });
+            let in_cond_alias = writes
+                .cond_array_aliases
+                .values()
+                .any(|&(a, b)| a == sym || b == sym);
+            let ok_u8_inits = inits.iter().all(|opt| {
+                let Some(expr) = opt else { return false };
+                match unwrap_parens(expr) {
+                Expression::ArrayLiteral(arr) => arr
+                    .as_ref()
+                    .iter()
+                    .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
+                Expression::Call(call) => {
+                    if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
+                        call.function()
+                        && let PropertyAccessField::Const(method) = prop.field()
+                        && Some(method.sym()) == self.intrinsics.fill
+                        && let [arg] = call.args()
+                    {
+                        self.is_u8_expr(arg)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+                }
+            });
+            let no_calls_with_sym = !writes.calls.iter().any(|(_, args)| {
+                args.iter().any(|a| {
+                matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)
+                })
+            });
+            let no_methods = writes
+                .array_method_calls
+                .get(&sym)
+                .is_none_or(|m| m.is_empty());
+            if ok_u8_inits
+                && no_methods
+                && no_calls_with_sym
+                && writes
+                .element_writes
+                .get(&sym)
+                .is_none_or(|list| list.iter().all(|e| self.is_u8_expr(e)))
+            {
+                self.unboxed_u8_vecs.insert(sym);
+            } else if !in_cond_alias
+                && ok_i32_inits
+                && !writes.non_i32_array_writes.contains(&sym)
+                && no_methods
+                && ok_i32_calls
+            {
+                self.unboxed_i32_vecs.insert(sym);
+            } else if !in_cond_alias
+                && ok_i32_inits
+                && !writes.non_i64_array_writes.contains(&sym)
+                && no_methods
+                && no_calls_with_sym
+                && writes.element_writes.get(&sym).is_none_or(|list| {
+                list.iter()
+                    .all(|e| is_mod_bounded_i64_write(e, sym, writes))
+                })
+            {
+                self.unboxed_i64_vecs.insert(sym);
+                if let Some(m) =
+                compute_i64_vec_mod_bound(sym, inits, writes, self.intrinsics.fill)
+                {
+                self.i64_vec_mod_bounds.insert(sym, m);
+                }
+            }
+    }
+
+
+    fn invalidate_cond_aliases(&mut self, writes: &Writes<'_>) {
         let mut invalidated = Vec::new();
         for (&x, &(a, b)) in &writes.cond_array_aliases {
             let valid_x = self.binding(x).is_number_array()

@@ -426,24 +426,38 @@ fn general_function(item: &StatementListItem) -> Option<(Sym, &FormalParameterLi
 }
 
 
+mod assign_targets;
 mod assignments;
 mod calls;
 mod classes;
+mod closures;
+mod completion;
+mod control_flow;
 mod compiler;
 mod destructuring;
 mod expressions;
+mod typed_expressions;
+mod vec_expressions;
 mod functions;
 mod helpers;
+mod literal_expressions;
+mod loop_fast_paths;
 mod loops;
+mod named_calls;
+mod number_expressions;
+mod op_expressions;
 mod statements;
 mod visitors;
 mod vm_precompile;
 
-use calls::array_ctor_single_arg;
+use assignments::{
+    compound_assignment_code, compound_to_binary, int_compound_code, numeric_compound_code,
+};
 use compiler::{BindMode, Compiler, ControlTarget, FunctionKind, Transfer};
 use helpers::{
     arithmetic, at, binary_code, bitwise_helper, dynamic_function_kind,
     is_anonymous_function_def, number, numeric_comparison, unwrap_parens_expr,
 };
 use loops::contains_assign_to;
+use named_calls::{array_ctor_single_arg, math_call};
 use visitors::{ClosureFinder, EvalOrDynamicFinder, ReferencedNames, SharedScopeFinder};

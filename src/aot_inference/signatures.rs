@@ -81,9 +81,59 @@ pub fn signatures(
         })
         .collect();
 
+    infer_return_facts(&bodies, intrinsics, &mut signatures);
+    for body in &bodies {
+        if let Some(name) = body.name {
+            let mut sensitive = body.writes.non_numeric_value_uses.clone();
+            for (target, args) in &body.writes.calls {
+                let sig_target = signatures.get(target);
+                for (idx, arg) in args.iter().enumerate() {
+                    if let Expression::Identifier(id) = unwrap_parens(arg) {
+                        let numeric_param = sig_target
+                            .and_then(|s| s.parameters.get(idx))
+                            .is_some_and(|f| matches!(f, Fact::Int | Fact::Number));
+                        if !numeric_param {
+                            sensitive.insert(id.sym());
+                        }
+                    }
+                }
+            }
+            for _ in 0..8 {
+                let mut changed = false;
+                for &(dst, src) in &body.writes.value_alias_edges {
+                    if sensitive.contains(&dst) && sensitive.insert(src) {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let sig = signatures.get_mut(&name).unwrap();
+            for (i, param_sym) in body.parameters.iter().enumerate() {
+                if let Some(sym) = param_sym
+                    && sig.parameters[i] == Fact::NumberOrUndefined
+                    && !sensitive.contains(sym)
+                {
+                    sig.parameters[i] = Fact::Number;
+                }
+            }
+        }
+    }
+
+    // Converge param_vec_mode downward from Ref/MutRef to None.
+    infer_param_vec_modes(&bodies, intrinsics, &mut signatures);
+    signatures
+}
+
+fn infer_return_facts(
+    bodies: &[Body<'_>],
+    intrinsics: Intrinsics,
+    signatures: &mut Signatures,
+) {
     loop {
         let previous = signatures.clone();
-        for body in &bodies {
+        for body in bodies {
             let parameters = body.name.into_iter().flat_map(|name| {
                 body.parameters
                     .iter()
@@ -173,53 +223,16 @@ pub fn signatures(
                 }
             }
         }
-        if signatures == previous {
+        if *signatures == previous {
             break;
         }
     }
 
     // Narrow NumberOrUndefined parameters to Number when they are only used numerically.
-    for body in &bodies {
-        if let Some(name) = body.name {
-            let mut sensitive = body.writes.non_numeric_value_uses.clone();
-            for (target, args) in &body.writes.calls {
-                let sig_target = signatures.get(target);
-                for (idx, arg) in args.iter().enumerate() {
-                    if let Expression::Identifier(id) = unwrap_parens(arg) {
-                        let numeric_param = sig_target
-                            .and_then(|s| s.parameters.get(idx))
-                            .is_some_and(|f| matches!(f, Fact::Int | Fact::Number));
-                        if !numeric_param {
-                            sensitive.insert(id.sym());
-                        }
-                    }
-                }
-            }
-            for _ in 0..8 {
-                let mut changed = false;
-                for &(dst, src) in &body.writes.value_alias_edges {
-                    if sensitive.contains(&dst) && sensitive.insert(src) {
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let sig = signatures.get_mut(&name).unwrap();
-            for (i, param_sym) in body.parameters.iter().enumerate() {
-                if let Some(sym) = param_sym
-                    && sig.parameters[i] == Fact::NumberOrUndefined
-                    && !sensitive.contains(sym)
-                {
-                    sig.parameters[i] = Fact::Number;
-                }
-            }
-        }
-    }
+}
 
-    // Converge param_vec_mode downward from Ref/MutRef to None.
-    for body in &bodies {
+fn infer_param_vec_modes(bodies: &[Body<'_>], intrinsics: Intrinsics, signatures: &mut Signatures) {
+    for body in bodies {
         if let Some(name) = body.name {
             let parameters = body.parameters.iter().zip(&signatures[&name].parameters).filter_map(|(s, f)| s.map(|sym| (sym, *f)));
             let param_tuples = body.parameters.iter().zip(&signatures[&name].parameter_tuples).filter_map(|(s, t)| s.and_then(|sym| t.as_ref().map(|tup| (sym, tup.clone()))));
@@ -253,7 +266,7 @@ pub fn signatures(
 
     loop {
         let prev_modes: Vec<_> = signatures.values().map(|s| s.param_vec_mode.clone()).collect();
-        for body in &bodies {
+        for body in bodies {
             let parameters = body.name.into_iter().flat_map(|name| {
                 body.parameters
                     .iter()
@@ -318,8 +331,7 @@ pub fn signatures(
         }
         let cur_modes: Vec<_> = signatures.values().map(|s| s.param_vec_mode.clone()).collect();
         if cur_modes == prev_modes {
-            return signatures;
+            break;
         }
     }
 }
-

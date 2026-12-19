@@ -71,6 +71,20 @@ impl Facts {
                 })
             })
         });
+        self.promote_refined_array_fact(base, inits, elem_writes, mat_writes, all_init_empty_or_u8, all_elem_u8, no_non_u8_callee)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_refined_array_fact(
+        &self,
+        base: Fact,
+        inits: &[Option<&Expression>],
+        elem_writes: Option<&Vec<&Expression>>,
+        mat_writes: Option<&Vec<&Expression>>,
+        all_init_empty_or_u8: bool,
+        all_elem_u8: bool,
+        no_non_u8_callee: bool,
+    ) -> Fact {
         if all_init_empty_or_u8 && all_elem_u8 && mat_writes.is_none() && no_non_u8_callee {
             return Fact::U8Array;
         }
@@ -135,6 +149,7 @@ impl Facts {
         base
     }
 
+
     pub(super) fn for_writes_with_tuples(
         writes: &Writes<'_>,
         parameters: impl Iterator<Item = (Sym, Fact)>,
@@ -175,62 +190,11 @@ impl Facts {
         // A fact widens from Pending through a known type or Mixed to Generic. This
         // worklist-free iteration is deterministic and bounded by lattice height.
         for _ in 0..16 {
-            let mut changed = false;
-            let keys: Vec<Sym> = facts.bindings.keys().copied().collect();
-            for name in keys {
-                let old = facts.binding(name);
-                let mut next = old;
-                if let Some(assignments) = writes.bindings.get(&name) {
-                    next = assignments.iter().fold(next, |result, expression| {
-                        result.join(expression.map_or(Fact::Generic, |expr| facts.expression(expr)))
-                    });
-                    if !writes.reassigned.contains(&name)
-                        && !writes.aliased_bindings.contains(&name)
-                        && let [Some(init)] = assignments.as_slice()
-                        && let Some(tup) = facts.expr_tuple(init)
-                    {
-                        if facts.tuples.get(&name) != Some(&tup) {
-                            facts.tuples.insert(name, tup);
-                            changed = true;
-                        }
-                    }
-                }
-                if let Some(adds) = writes.add_writes.get(&name) {
-                    for rhs in adds {
-                        let rf = facts.expression(rhs);
-                        if next == Fact::String || rf == Fact::String {
-                            next = next.join(Fact::String);
-                        } else if rf == Fact::Pending {
-                            next = next.join(Fact::Pending);
-                        } else if next == Fact::Int && rf == Fact::Int {
-                            next = Fact::Int;
-                        } else if rf.is_numeric_or_undef()
-                            && (next.is_numeric_or_undef() || next == Fact::Pending)
-                        {
-                            next = next.join(Fact::Number);
-                        } else {
-                            next = next.join(Fact::Generic);
-                        }
-                    }
-                }
-                if writes.int_writes.contains(&name) {
-                    next = next.join(Fact::Int);
-                }
-                if writes.numeric_writes.contains(&name) {
-                    next = next.join(Fact::Number);
-                }
-                next = facts.refine_array_fact(name, next, writes, signatures);
-                if next != old {
-                    facts.bindings.insert(name, next);
-                    changed = true;
-                }
-            }
-            if !changed {
+            if !facts.propagate_inference_pass(&writes, signatures) {
                 break;
             }
         }
-        facts.compute_unboxed_vecs(writes, signatures);
-        // Narrow local NumberOrUndefined bindings to Number (NaN) when undefined is never observed.
+        facts.compute_unboxed_vecs(&writes, signatures);
         let keys: Vec<Sym> = facts.bindings.keys().copied().collect();
         for sym in keys {
             if !param_set.contains(&sym)
@@ -248,4 +212,61 @@ impl Facts {
         facts
     }
 
+    fn propagate_inference_pass(
+        &mut self,
+        writes: &Writes<'_>,
+        signatures: &Signatures,
+    ) -> bool {
+        let mut changed = false;
+        let keys: Vec<Sym> = self.bindings.keys().copied().collect();
+        for name in keys {
+            let old = self.binding(name);
+            let mut next = old;
+            if let Some(assignments) = writes.bindings.get(&name) {
+                next = assignments.iter().fold(next, |result, expression| {
+                    result.join(expression.map_or(Fact::Generic, |expr| self.expression(expr)))
+                });
+                if !writes.reassigned.contains(&name)
+                    && !writes.aliased_bindings.contains(&name)
+                    && let [Some(init)] = assignments.as_slice()
+                    && let Some(tup) = self.expr_tuple(init)
+                {
+                    if self.tuples.get(&name) != Some(&tup) {
+                        self.tuples.insert(name, tup);
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(adds) = writes.add_writes.get(&name) {
+                for rhs in adds {
+                    let rf = self.expression(rhs);
+                    if next == Fact::String || rf == Fact::String {
+                        next = next.join(Fact::String);
+                    } else if rf == Fact::Pending {
+                        next = next.join(Fact::Pending);
+                    } else if next == Fact::Int && rf == Fact::Int {
+                        next = Fact::Int;
+                    } else if rf.is_numeric_or_undef()
+                        && (next.is_numeric_or_undef() || next == Fact::Pending)
+                    {
+                        next = next.join(Fact::Number);
+                    } else {
+                        next = next.join(Fact::Generic);
+                    }
+                }
+            }
+            if writes.int_writes.contains(&name) {
+                next = next.join(Fact::Int);
+            }
+            if writes.numeric_writes.contains(&name) {
+                next = next.join(Fact::Number);
+            }
+            next = self.refine_array_fact(name, next, writes, signatures);
+            if next != old {
+                self.bindings.insert(name, next);
+                changed = true;
+            }
+        }
+        changed
+    }
 }

@@ -223,27 +223,7 @@ impl<'a> VmPrecompiler<'a> {
                     }
                 }
             }
-            Expression::Binary(b) => {
-                self.compile_expr(b.lhs())?;
-                self.compile_expr(b.rhs())?;
-                let op = match b.op() {
-                    BinaryOp::Arithmetic(ArithmeticOp::Add) => "ferric_vm::Op::Add",
-                    BinaryOp::Arithmetic(ArithmeticOp::Sub) => "ferric_vm::Op::Sub",
-                    BinaryOp::Arithmetic(ArithmeticOp::Mul) => "ferric_vm::Op::Mul",
-                    BinaryOp::Arithmetic(ArithmeticOp::Div) => "ferric_vm::Op::Div",
-                    BinaryOp::Arithmetic(ArithmeticOp::Mod) => "ferric_vm::Op::Mod",
-                    BinaryOp::Relational(RelationalOp::LessThan) => "ferric_vm::Op::Lt",
-                    BinaryOp::Relational(RelationalOp::LessThanOrEqual) => "ferric_vm::Op::Le",
-                    BinaryOp::Relational(RelationalOp::GreaterThan) => "ferric_vm::Op::Gt",
-                    BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => "ferric_vm::Op::Ge",
-                    BinaryOp::Relational(RelationalOp::StrictEqual) => "ferric_vm::Op::StrictEq",
-                    BinaryOp::Relational(RelationalOp::Equal) => "ferric_vm::Op::Eq",
-                    BinaryOp::Relational(RelationalOp::NotEqual) => "ferric_vm::Op::Ne",
-                    BinaryOp::Relational(RelationalOp::StrictNotEqual) => "ferric_vm::Op::StrictNe",
-                    _ => return Err("unsupported binary op in precompiled FerricVM".into()),
-                };
-                self.ops.push(op.into());
-            }
+            Expression::Binary(b) => self.compile_binary_expr(b)?,
             Expression::Assign(a) => {
                 let AssignTarget::Identifier(id) = a.lhs() else {
                     return Err("unsupported assign in precompiled FerricVM".into());
@@ -272,5 +252,27 @@ impl<'a> VmPrecompiler<'a> {
         }
         Ok(())
     }
-}
 
+    fn compile_binary_expr(&mut self, b: &boa_ast::expression::operator::Binary) -> Result<()> {
+        self.compile_expr(b.lhs())?;
+        self.compile_expr(b.rhs())?;
+        let op = match b.op() {
+            BinaryOp::Arithmetic(ArithmeticOp::Add) => "ferric_vm::Op::Add",
+            BinaryOp::Arithmetic(ArithmeticOp::Sub) => "ferric_vm::Op::Sub",
+            BinaryOp::Arithmetic(ArithmeticOp::Mul) => "ferric_vm::Op::Mul",
+            BinaryOp::Arithmetic(ArithmeticOp::Div) => "ferric_vm::Op::Div",
+            BinaryOp::Arithmetic(ArithmeticOp::Mod) => "ferric_vm::Op::Mod",
+            BinaryOp::Relational(RelationalOp::LessThan) => "ferric_vm::Op::Lt",
+            BinaryOp::Relational(RelationalOp::LessThanOrEqual) => "ferric_vm::Op::Le",
+            BinaryOp::Relational(RelationalOp::GreaterThan) => "ferric_vm::Op::Gt",
+            BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => "ferric_vm::Op::Ge",
+            BinaryOp::Relational(RelationalOp::StrictEqual) => "ferric_vm::Op::StrictEq",
+            BinaryOp::Relational(RelationalOp::Equal) => "ferric_vm::Op::Eq",
+            BinaryOp::Relational(RelationalOp::NotEqual) => "ferric_vm::Op::Ne",
+            BinaryOp::Relational(RelationalOp::StrictNotEqual) => "ferric_vm::Op::StrictNe",
+            _ => return Err("unsupported binary op in precompiled FerricVM".into()),
+        };
+        self.ops.push(op.into());
+        Ok(())
+    }
+}
