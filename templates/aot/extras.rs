@@ -67,6 +67,7 @@ pub(super) fn sort_array_items(items: &mut [Value], comparator: &Value) -> JsRes
 pub(super) struct IteratorHelper {
     next: RefCell<Box<dyn FnMut() -> JsResult<Value>>>,
     close: RefCell<Box<dyn FnMut() -> JsResult<Value>>>,
+    started: Cell<bool>,
     running: Cell<bool>,
     finished: Cell<bool>,
 }
@@ -80,6 +81,7 @@ fn make_iterator_helper(
         storage.borrow_mut().iterator_helper = Some(Rc::new(IteratorHelper {
             next: RefCell::new(next),
             close: RefCell::new(close),
+            started: Cell::new(false),
             running: Cell::new(false),
             finished: Cell::new(false),
         }));
@@ -105,8 +107,16 @@ fn make_iterator_helper_prototype() -> Value {
                     Ok(super::iter_result(Value::Undefined, true))
                 } else if close {
                     state.finished.set(true);
-                    (state.close.borrow_mut())()
+                    if state.started.get() {
+                        state.running.set(true);
+                        let res = (state.close.borrow_mut())();
+                        state.running.set(false);
+                        res
+                    } else {
+                        (state.close.borrow_mut())()
+                    }
                 } else {
+                    state.started.set(true);
                     state.running.set(true);
                     let res = (state.next.borrow_mut())();
                     if res.is_err() {
