@@ -194,6 +194,7 @@ const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
 const MESSAGE_KEY: &[u16] = &[109, 101, 115, 115, 97, 103, 101];
 const CAUSE_KEY: &[u16] = &[99, 97, 117, 115, 101];
 const TOSTRING_KEY: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
+const VALUE_KEY: &[u16] = &[118, 97, 108, 117, 101];
 const VALUE_OF_KEY: &[u16] = &[118, 97, 108, 117, 101, 79, 102];
 const JOIN_KEY: &[u16] = &[106, 111, 105, 110];
 const NAME_KEY: &[u16] = &[110, 97, 109, 101];
@@ -326,6 +327,19 @@ fn this_symbol_value(value: &Value) -> JsResult<u64> {
 }
 
 impl Callable {
+    fn set_function_kind_prototype(&mut self, asynchronous: bool, generator: bool) {
+        *self.parent.get_mut() = Some(generator::function_kind_prototype(asynchronous, generator));
+        if generator {
+            self.generator_kind = Some(asynchronous);
+            let prototype = generator::generator_prototype(asynchronous);
+            self.properties.get_mut().define_data(
+                JsText::Static(PROTOTYPE_KEY),
+                object_create(prototype).unwrap_or_else(|_| unreachable!()),
+                PropertyAttributes { writable: true, enumerable: false, configurable: false },
+            );
+        }
+    }
+
     fn ensure_prototype(self: &Rc<Self>) {
         if self.constructable && !self.no_prototype && self.properties.borrow().get(PROTOTYPE_KEY).is_none() {
             let prototype = Value::object();
@@ -449,6 +463,7 @@ pub struct ObjectStorage {
     generator_step: Option<(bool, generator::GeneratorStep)>,
     non_extensible: bool,
     is_arguments: bool,
+    mapped_arguments: Option<Box<HashMap<JsText, Binding, FxBuildHasher>>>,
 }
 
 type ObjectHandle = Rc<RefCell<ObjectStorage>>;
@@ -918,6 +933,9 @@ impl ObjectStorage {
             return false;
         }
         if self.values.remove(key).is_some() {
+            if let Some(mapped) = &mut self.mapped_arguments {
+                mapped.remove(key);
+            }
             if let Some(accessors) = &mut self.accessors {
                 accessors.remove(key);
             }
@@ -1025,6 +1043,7 @@ impl ObjectStorage {
         self.private_fields = None;
         self.private_accessors = None;
         self.global_bindings.clear();
+        self.mapped_arguments = None;
         self.prototype = None;
         self.boxed_primitive = None;
         self.wrapped_iterator = None;
@@ -1241,8 +1260,32 @@ impl Value {
         constructable: bool,
         body: impl Fn(Value, Value, &[Value]) -> JsResult<Value> + 'static,
     ) -> Self {
-        Self::Function(Rc::new(Callable {
-            body: Box::new(body),
+        Self::Function(Rc::new(Self::compiled_callable(constructable, Box::new(body))))
+    }
+
+    pub fn compiled_function_with_callee(
+        constructable: bool,
+        length: usize,
+        asynchronous: bool,
+        generator: bool,
+        body: impl Fn(Value, Value, Value, &[Value]) -> JsResult<Value> + 'static,
+    ) -> Self {
+        Self::Function(Rc::new_cyclic(|callee: &std::rc::Weak<Callable>| {
+            let callee = callee.clone();
+            let mut callable = Self::compiled_callable(constructable, Box::new(move |receiver, new_target, args| {
+                body(Self::Function(callee.upgrade().expect("active function")), receiver, new_target, args)
+            }));
+            callable.properties.get_mut().insert_read_only(JsText::Static(LENGTH_KEY), Self::Number(length as f64));
+            if asynchronous || generator {
+                callable.set_function_kind_prototype(asynchronous, generator);
+            }
+            callable
+        }))
+    }
+
+    fn compiled_callable(constructable: bool, body: Box<FunctionBody>) -> Callable {
+        Callable {
+            body,
             properties: RefCell::default(),
             constructable,
             parent: RefCell::new(None),
@@ -1252,22 +1295,13 @@ impl Value {
             generator_kind: None,
             bound_target: None,
             error_realm: None,
-        }))
+        }
     }
 
     pub fn with_function_kind_prototype(self, asynchronous: bool, generator: bool) -> Self {
         let Self::Function(mut function) = self else { unreachable!() };
         let callable = Rc::get_mut(&mut function).unwrap();
-        *callable.parent.get_mut() = Some(generator::function_kind_prototype(asynchronous, generator));
-        if generator {
-            callable.generator_kind = Some(asynchronous);
-            let prototype = generator::generator_prototype(asynchronous);
-            callable.properties.get_mut().define_data(
-                JsText::Static(PROTOTYPE_KEY),
-                object_create(prototype).unwrap_or_else(|_| unreachable!()),
-                PropertyAttributes { writable: true, enumerable: false, configurable: false },
-            );
-        }
+        callable.set_function_kind_prototype(asynchronous, generator);
         Self::Function(function)
     }
 
@@ -2550,6 +2584,7 @@ pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
     if let (Value::Object(object) | Value::Error(object), Value::Text(key)) = (target, key) {
         let storage = object.borrow();
         if storage.accessor(key).is_none() && !storage.global_bindings.contains_key(key.as_ref())
+            && !storage.mapped_arguments.as_ref().is_some_and(|mapped| mapped.contains_key(key.as_ref()))
             && let Some(value) = storage.get(key)
         {
             return Ok(value.clone());
@@ -3909,7 +3944,10 @@ fn stored_property(storage: &ObjectStorage, key: &[u16]) -> JsResult<Option<OwnP
     let binding = storage.global_bindings.get(key);
     let value = match binding {
         Some(binding) => Some(binding.get()?),
-        None => storage.get(key).cloned(),
+        None => match storage.mapped_arguments.as_ref().and_then(|mapped| mapped.get(key)) {
+            Some(binding) => Some(binding.get()?),
+            None => storage.get(key).cloned(),
+        },
     };
     if let Some(value) = value {
         return Ok(Some(OwnProperty::new(
@@ -4412,10 +4450,24 @@ fn try_apply_property_update(target: &Value, key: OwnedPropKey, update: Property
                         binding.set(next.value.clone(), true)?;
                     }
                 }
+                let mut value = next.value;
+                if let Some(mapped) = &mut storage.mapped_arguments {
+                    if next.accessor.is_none()
+                        && let Some(binding) = mapped.get(key.as_ref())
+                    {
+                        binding.set(value.clone(), true)?;
+                        if next.writable {
+                            value = Value::Undefined;
+                        }
+                    }
+                    if next.accessor.is_some() || !next.writable {
+                        mapped.remove(key.as_ref());
+                    }
+                }
                 if let Some(accessor) = next.accessor {
                     storage.define_accessor(key, accessor, attributes);
                 } else {
-                    storage.define_data(key, next.value, attributes);
+                    storage.define_data(key, value, attributes);
                 }
             }
         }
@@ -4873,7 +4925,9 @@ pub fn set_property_key_with_receiver(target: &Value, key: OwnedPropKey, value: 
         }
         (Value::Object(object) | Value::Error(object), OwnedPropKey::Text(key)) => {
             let mut storage = object.borrow_mut();
-            if let Some(binding) = storage.global_bindings.get(key.as_ref()) {
+            if let Some(binding) = storage.global_bindings.get(key.as_ref())
+                .or_else(|| storage.mapped_arguments.as_ref()?.get(key.as_ref()))
+            {
                 binding.set(value.clone(), true)?;
             } else {
                 storage.insert(key, value.clone());
@@ -6957,10 +7011,7 @@ impl IteratorRecord {
         let ret_key = Value::text(&[114, 101, 116, 117, 114, 110]); // "return"
         let ret = get(&self.iterator, &ret_key)?;
         if !matches!(ret, Value::Undefined | Value::Null) {
-            let mut res = ret.call_with_receiver(self.iterator.clone(), &[])?;
-            if matches!(res, Value::Promise(_)) {
-                res = promise::await_value(res).await?;
-            }
+            let res = promise::await_value(ret.call_with_receiver(self.iterator.clone(), &[])?).await?;
             if !res.is_object() {
                 return Err(JsError::Thrown(Value::error("TypeError", "Iterator return() did not return an object")));
             }
@@ -6972,10 +7023,9 @@ impl IteratorRecord {
         if self.done {
             return Ok(None);
         }
-        let mut result = self.next_method.clone().call_with_receiver(self.iterator.clone(), &[])?;
-        if matches!(result, Value::Promise(_)) {
-            result = promise::await_value(result).await?;
-        }
+        let result = promise::await_value(
+            self.next_method.clone().call_with_receiver(self.iterator.clone(), &[])?,
+        ).await?;
         if !result.is_object() {
             return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
         }
@@ -6984,11 +7034,7 @@ impl IteratorRecord {
             self.done = true;
             return Ok(None);
         }
-        let mut value = get(&result, &Value::text(&[118, 97, 108, 117, 101]))?;
-        if matches!(value, Value::Promise(_)) {
-            value = promise::await_value(value).await?;
-        }
-        Ok(Some(value))
+        Ok(Some(get(&result, &Value::static_text(VALUE_KEY))?))
     }
 }
 
@@ -7012,7 +7058,7 @@ fn get_iterator_from_method(target: &Value, method: Value) -> JsResult<IteratorR
 pub fn get_async_iterator(target: &Value) -> JsResult<IteratorRecord> {
     let method = get(target, &Value::Symbol(SYM_ASYNC_ITERATOR))?;
     if matches!(method, Value::Undefined | Value::Null) {
-        return get_iterator(target);
+        return Ok(async_from_sync_iterator(get_iterator(target)?));
     }
     if !method.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "value is not async iterable")));
@@ -7023,6 +7069,63 @@ pub fn get_async_iterator(target: &Value) -> JsResult<IteratorRecord> {
     }
     let next_method = get(&iterator, &Value::text(&[110, 101, 120, 116]))?;
     Ok(IteratorRecord { iterator, next_method, done: false })
+}
+
+fn async_from_sync_iterator(sync: IteratorRecord) -> IteratorRecord {
+    let sync = Rc::new(sync);
+    let next_sync = sync.clone();
+    let next = Value::compiled_function(false, move |_, _, _| {
+        let result = next_sync.next_method.clone().call_with_receiver(next_sync.iterator.clone(), &[]);
+        Ok(async_from_sync_result(result, Some(next_sync.iterator.clone())))
+    });
+    let return_method = Value::compiled_function(false, move |_, _, _| {
+        let result = (|| {
+            let method = get(&sync.iterator, &Value::static_text(&[114, 101, 116, 117, 114, 110]))?;
+            if matches!(method, Value::Undefined | Value::Null) {
+                return Ok(None);
+            }
+            method.call_with_receiver(sync.iterator.clone(), &[]).map(Some)
+        })();
+        Ok(match result {
+            Ok(None) => promise::resolved(iter_result(Value::Undefined, true)),
+            Ok(Some(result)) => async_from_sync_result(Ok(result), None),
+            Err(error) => async_from_sync_result(Err(error), None),
+        })
+    });
+    let iterator = Value::object();
+    if let Value::Object(storage) = &iterator {
+        storage.borrow_mut().insert_hidden(JsText::Static(&[114, 101, 116, 117, 114, 110]), return_method);
+    }
+    IteratorRecord::from_parts(iterator, next)
+}
+
+fn async_from_sync_result(result: JsResult<Value>, close_on_rejection: Option<Value>) -> Value {
+    let output = promise::PromiseHandle::default();
+    let continuation = result.and_then(|result| {
+        if !result.is_object() {
+            return Err(JsError::Thrown(Value::error("TypeError", "Iterator result is not an object")));
+        }
+        let done = get(&result, &Value::static_text(&[100, 111, 110, 101]))?.truthy();
+        let value = get(&result, &Value::static_text(VALUE_KEY))?;
+        Ok((done, promise::intrinsic_resolve(value)))
+    });
+    let finish = {
+        let output = output.clone();
+        move |done: bool, outcome: JsResult<Value>| {
+            if !done && outcome.is_err() && let Some(iterator) = close_on_rejection {
+                let mut record = IteratorRecord::from_parts(iterator, Value::Undefined);
+                let _ = record.close();
+            }
+            output.finish(outcome.map(|value| iter_result(value, done)));
+        }
+    };
+    // Unwrap the value in its own reaction, before Await resumes the loop.
+    match continuation {
+        Ok((done, Ok(value))) => value.observe(move |outcome| finish(done, outcome)),
+        Ok((done, Err(error))) => finish(done, Err(error)),
+        Err(error) => output.finish(Err(error)),
+    }
+    Value::Promise(output)
 }
 
 pub fn copy_data_properties(target: &Value, source: &Value, excluded: &[Value]) -> JsResult<()> {
@@ -7041,6 +7144,24 @@ pub fn copy_data_properties(target: &Value, source: &Value, excluded: &[Value]) 
         }
     }
     Ok(())
+}
+
+pub fn make_mapped_arguments_object(args: &[Value], callee: Value, parameters: &[(usize, Binding)]) -> Value {
+    let object = make_arguments_object(args, false);
+    if let Value::Object(storage) = &object {
+        let mut storage = storage.borrow_mut();
+        storage.insert_hidden(JsText::Static(&[99, 97, 108, 108, 101, 101]), callee);
+        if !parameters.is_empty() {
+            let mut mapped = HashMap::default();
+            for (index, binding) in parameters.iter().filter(|(index, _)| *index < args.len()) {
+                let key = JsText::Owned(Rc::new(index.to_string().encode_utf16().collect()));
+                storage.insert(key.clone(), Value::Undefined);
+                mapped.insert(key, binding.clone());
+            }
+            storage.mapped_arguments = Some(Box::new(mapped));
+        }
+    }
+    object
 }
 
 pub fn make_arguments_object(args: &[Value], strict: bool) -> Value {

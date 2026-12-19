@@ -290,14 +290,22 @@ impl Future for AwaitValue {
     }
 }
 
-pub fn await_value(value: Value) -> impl Future<Output = JsResult<Value>> {
-    let Value::Promise(promise) = resolved(value) else {
-        unreachable!();
-    };
-    AwaitValue {
-        promise,
-        waiting: false,
+pub(super) fn intrinsic_resolve(value: Value) -> JsResult<PromiseHandle> {
+    if let Value::Promise(promise) = &value
+        && get(&value, &Value::static_text(super::CONSTRUCTOR_KEY))?.equals(&promise_function())
+    {
+        return Ok(promise.clone());
     }
+    let promise = PromiseHandle::default();
+    promise.resolve(value);
+    Ok(promise)
+}
+
+pub async fn await_value(value: Value) -> JsResult<Value> {
+    AwaitValue {
+        promise: intrinsic_resolve(value)?,
+        waiting: false,
+    }.await
 }
 
 thread_local! {

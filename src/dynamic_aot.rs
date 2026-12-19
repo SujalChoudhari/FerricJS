@@ -904,7 +904,18 @@ impl<'a> Compiler<'a> {
         in_function: bool,
         out: &mut String,
     ) -> Result<()> {
-        self.declare_shared_scope(items, locals, out)?;
+        self.statement_list_with_parameters(items, locals, in_function, out, &Locals::new())
+    }
+
+    fn statement_list_with_parameters(
+        &mut self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        in_function: bool,
+        out: &mut String,
+        parameters: &Locals,
+    ) -> Result<()> {
+        self.declare_shared_scope_with_parameters(items, locals, out, parameters)?;
         let has_using = items.iter().any(|item| {
             matches!(
                 item,
@@ -997,15 +1008,27 @@ impl<'a> Compiler<'a> {
         locals: &mut Locals,
         out: &mut String,
     ) -> Result<()> {
+        self.declare_shared_scope_with_parameters(items, locals, out, &Locals::new())
+    }
+
+    fn declare_shared_scope_with_parameters(
+        &mut self,
+        items: &[StatementListItem],
+        locals: &mut Locals,
+        out: &mut String,
+        parameters: &Locals,
+    ) -> Result<()> {
         if !self.shared_bindings {
             return Ok(());
         }
         let mut declarations = Locals::new();
         for item in items {
             if let Some((symbol, _, _, _, _)) = general_function(item) {
-                self.binding(&mut declarations, symbol, true)?;
-                writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
-                    .unwrap();
+                if !parameters.contains_key(&symbol) && !declarations.contains_key(&symbol) {
+                    self.binding(&mut declarations, symbol, true)?;
+                    writeln!(out, "let v{} = runtime::Binding::uninitialized();", symbol.get())
+                        .unwrap();
+                }
                 continue;
             }
             let StatementListItem::Declaration(declaration) = item else {
@@ -6149,7 +6172,13 @@ impl<'a> Compiler<'a> {
             writeln!(expression, "let lexical_new_target = {};", self.new_target).unwrap();
         }
         let constructable = kind == FunctionKind::Ordinary && !asynchronous && !generator;
-        writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
+        let expected_len = parameters.as_ref().iter().take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
+        let mapped_arguments = needs_arguments && !compiler.strict && parameters.is_simple();
+        if mapped_arguments {
+            writeln!(expression, "Value::compiled_function_with_callee({constructable}, {expected_len}, {asynchronous}, {generator}, move |callee, receiver, new_target, args| {{").unwrap();
+        } else {
+            writeln!(expression, "Value::compiled_function({constructable}, move |receiver, new_target, args| {{").unwrap();
+        }
         if names.receiver && !captures_derived_this {
             let receiver = if arrow {
                 "lexical_this.clone()"
@@ -6185,6 +6214,9 @@ impl<'a> Compiler<'a> {
         let mut declared = Locals::new();
         for (index, parameter) in parameters.as_ref().iter().enumerate() {
             for sym in bound_names(parameter.variable().binding()) {
+                if declared.contains_key(&sym) {
+                    continue;
+                }
                 compiler.binding(&mut declared, sym, true)?;
                 scope.insert(sym, true);
                 writeln!(
@@ -6204,13 +6236,17 @@ impl<'a> Compiler<'a> {
         if needs_arguments {
             let sym = arguments_sym.unwrap();
             scope.insert(sym, true);
-            writeln!(
-                expression,
-                "let v{} = runtime::Binding::new(runtime::make_arguments_object(args, {}));",
-                sym.get(),
-                compiler.strict,
-            )
-            .unwrap();
+            let arguments = if mapped_arguments {
+                let mut seen = BTreeSet::new();
+                let aliases = parameters.as_ref().iter().enumerate().rev().filter_map(|(index, parameter)| {
+                    let Binding::Identifier(id) = parameter.variable().binding() else { unreachable!() };
+                    seen.insert(id.sym()).then(|| format!("({index}, v{}.clone())", id.sym().get()))
+                }).collect::<Vec<_>>().join(", ");
+                format!("runtime::make_mapped_arguments_object(args, callee, &[{aliases}])")
+            } else {
+                "runtime::make_arguments_object(args, true)".into()
+            };
+            writeln!(expression, "let v{} = runtime::Binding::new({arguments});", sym.get()).unwrap();
         }
         let emit_param_binds = |expression: &mut String| -> Result<()> {
             for (index, parameter) in parameters.as_ref().iter().enumerate() {
@@ -6277,15 +6313,17 @@ impl<'a> Compiler<'a> {
             &mut scope,
             &mut expression,
         )?;
-        compiler.statement_list(body.statements(), &mut scope, true, &mut expression)?;
+        compiler.statement_list_with_parameters(body.statements(), &mut scope, true, &mut expression, &declared)?;
         expression.push_str("Ok(Value::Undefined)\n");
         if async_body {
             expression.push_str("}))\n");
         }
-        let expected_len = parameters.as_ref().iter().take_while(|p| !p.is_rest_param() && p.init().is_none()).count();
-        write!(expression, "}}).with_function_length({expected_len})").unwrap();
-        if asynchronous || generator {
-            write!(expression, ".with_function_kind_prototype({asynchronous}, {generator})").unwrap();
+        expression.push_str("})");
+        if !mapped_arguments {
+            write!(expression, ".with_function_length({expected_len})").unwrap();
+            if asynchronous || generator {
+                write!(expression, ".with_function_kind_prototype({asynchronous}, {generator})").unwrap();
+            }
         }
         expression.push_str("\n}");
         if compiler.uses_ferric_vm.get() {
