@@ -393,8 +393,13 @@ def prepare_runtime_cache(snapshot_dir, env):
         "pub mod runtime;\n",
         encoding="utf-8",
     )
-    for name in ("runtime.rs", "promise.rs", "modules.rs", "typed_array.rs", "gc.rs", "collections.rs", "regexp.rs", "date.rs", "generator.rs", "extras.rs", "temporal.rs"):
-        (src_dir / name).write_text((templates / name).read_text(encoding="utf-8"), encoding="utf-8")
+    for template_file in sorted(templates.rglob("*.rs")):
+        rel = template_file.relative_to(templates)
+        if rel.parts[0] in ("ferric_vm.rs", "ferric_vm"):
+            continue
+        dest = src_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(template_file.read_text(encoding="utf-8"), encoding="utf-8")
     build_env = dict(env)
     build_env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     build_env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "2")

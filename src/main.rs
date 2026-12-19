@@ -451,10 +451,31 @@ fn write_project(directory: &Path, program: &Program) -> Result<()> {
             include_str!("../templates/aot/README.md"),
         )?;
         fs::write(src.join("main.rs"), rust)?;
-        fs::write(
-            src.join("runtime.rs"),
-            include_str!("../templates/aot/runtime.rs"),
-        )?;
+        let runtime_dir = src.join("runtime");
+        fs::create_dir_all(&runtime_dir)?;
+        for (name, contents) in [
+            ("mod.rs", include_str!("../templates/aot/runtime/mod.rs")),
+            ("array.rs", include_str!("../templates/aot/runtime/array.rs")),
+            ("bigint.rs", include_str!("../templates/aot/runtime/bigint.rs")),
+            ("classes.rs", include_str!("../templates/aot/runtime/classes.rs")),
+            ("error.rs", include_str!("../templates/aot/runtime/error.rs")),
+            ("function.rs", include_str!("../templates/aot/runtime/function.rs")),
+            ("globals.rs", include_str!("../templates/aot/runtime/globals.rs")),
+            ("iterator.rs", include_str!("../templates/aot/runtime/iterator.rs")),
+            ("json.rs", include_str!("../templates/aot/runtime/json.rs")),
+            ("math.rs", include_str!("../templates/aot/runtime/math.rs")),
+            ("number_ops.rs", include_str!("../templates/aot/runtime/number_ops.rs")),
+            ("object.rs", include_str!("../templates/aot/runtime/object.rs")),
+            ("primitives.rs", include_str!("../templates/aot/runtime/primitives.rs")),
+            ("property_ops.rs", include_str!("../templates/aot/runtime/property_ops.rs")),
+            ("proxy_reflect.rs", include_str!("../templates/aot/runtime/proxy_reflect.rs")),
+            ("string.rs", include_str!("../templates/aot/runtime/string.rs")),
+            ("symbol.rs", include_str!("../templates/aot/runtime/symbol.rs")),
+            ("uri.rs", include_str!("../templates/aot/runtime/uri.rs")),
+            ("value.rs", include_str!("../templates/aot/runtime/value.rs")),
+        ] {
+            fs::write(runtime_dir.join(name), contents)?;
+        }
         fs::write(
             src.join("promise.rs"),
             include_str!("../templates/aot/promise.rs"),
