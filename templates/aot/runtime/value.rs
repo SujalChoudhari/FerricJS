@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone, Eq)]
 pub enum JsText {
     Static(&'static [u16]),
     Owned(Rc<Vec<u16>>),
@@ -88,22 +89,22 @@ pub enum Value {
 }
 
 pub struct ProxyData {
-    target: RefCell<Option<Value>>,
-    handler: RefCell<Option<Value>>,
-    private_elements: RefCell<ObjectStorage>,
+    pub(super) target: RefCell<Option<Value>>,
+    pub(super) handler: RefCell<Option<Value>>,
+    pub(super) private_elements: RefCell<ObjectStorage>,
     pub callable: bool,
     pub constructable: bool,
 }
 
 impl ProxyData {
-    fn parts(&self) -> JsResult<(Value, Value)> {
+    pub(super) fn parts(&self) -> JsResult<(Value, Value)> {
         match (self.target.borrow().as_ref(), self.handler.borrow().as_ref()) {
             (Some(t), Some(h)) => Ok((t.clone(), h.clone())),
             _ => Err(JsError::Thrown(Value::error("TypeError", "Cannot perform operation on a revoked Proxy"))),
         }
     }
 
-    fn trap(&self, name: &str) -> JsResult<(Value, Value, Option<Value>)> {
+    pub(super) fn trap(&self, name: &str) -> JsResult<(Value, Value, Option<Value>)> {
         let (target, handler) = self.parts()?;
         let trap_val = get(&handler, &Value::text_vec(name.encode_utf16().collect()))?;
         if matches!(trap_val, Value::Undefined | Value::Null) {
@@ -171,7 +172,7 @@ impl Value {
         }))
     }
 
-    fn compiled_callable(constructable: bool, body: Box<FunctionBody>) -> Callable {
+    pub(super) fn compiled_callable(constructable: bool, body: Box<FunctionBody>) -> Callable {
         Callable {
             body,
             properties: RefCell::default(),
@@ -193,13 +194,13 @@ impl Value {
         Self::Function(function)
     }
 
-    fn with_self_allocating_constructor(self) -> Self {
+    pub(super) fn with_self_allocating_constructor(self) -> Self {
         let Self::Function(mut function) = self else { unreachable!() };
         Rc::get_mut(&mut function).unwrap().allocates_receiver = true;
         Self::Function(function)
     }
 
-    fn with_builtin_signature(self, name: &str, length: u8) -> Self {
+    pub(super) fn with_builtin_signature(self, name: &str, length: u8) -> Self {
         if let Self::Function(function) = &self {
             let mut properties = function.properties.borrow_mut();
             properties.insert_read_only(JsText::Static(LENGTH_KEY), Self::Number(f64::from(length)));
@@ -312,7 +313,7 @@ impl Value {
         Ok(if result.is_object() { result } else { receiver })
     }
 
-    fn is_object(&self) -> bool {
+    pub(super) fn is_object(&self) -> bool {
         matches!(self, Self::Array(_) | Self::Object(_) | Self::Function(_) |
             Self::Error(_) | Self::Namespace(_) | Self::Promise(_) |
             Self::ArrayBuffer(_) | Self::TypedArray(_) | Self::DataView(_) | Self::Proxy(_) |
@@ -381,7 +382,7 @@ impl Value {
         }
     }
 
-    fn primitive_text_into(&self, out: &mut Vec<u16>) -> JsResult<()> {
+    pub(super) fn primitive_text_into(&self, out: &mut Vec<u16>) -> JsResult<()> {
         match self {
             Self::Undefined | Self::Hole => out.extend("undefined".encode_utf16()),
             Self::Null => out.extend("null".encode_utf16()),
@@ -414,7 +415,7 @@ impl Value {
         Ok(())
     }
 
-    fn primitive_text(&self) -> JsResult<Vec<u16>> {
+    pub(super) fn primitive_text(&self) -> JsResult<Vec<u16>> {
         if let Self::Text(value) = self {
             return Ok(value.to_vec());
         }
@@ -423,7 +424,7 @@ impl Value {
         Ok(out)
     }
 
-    fn key_rc(self) -> JsResult<JsText> {
+    pub(super) fn key_rc(self) -> JsResult<JsText> {
         if let Self::Text(value) = self {
             return Ok(value);
         }
@@ -476,7 +477,7 @@ impl Value {
         }
     }
 
-    fn materialize(self) -> Self {
+    pub(super) fn materialize(self) -> Self {
         if matches!(self, Self::Hole) {
             Self::Undefined
         } else {
@@ -669,5 +670,3 @@ pub fn to_string(value: Value) -> JsResult<Value> {
     }
     Ok(Value::text_vec(value.primitive_text()?))
 }
-
-#[inline(always)]

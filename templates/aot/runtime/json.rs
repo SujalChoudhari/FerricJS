@@ -69,8 +69,8 @@ pub(super) fn json_raw(args: &[Value]) -> JsResult<Value> {
 pub(super) type JsonChildren = HashMap<JsText, JsonSource, FxBuildHasher>;
 
 pub(super) struct JsonSource {
-    original: Value,
-    kind: JsonSourceKind,
+    pub(super) original: Value,
+    pub(super) kind: JsonSourceKind,
 }
 
 pub(super) enum JsonSourceKind {
@@ -79,8 +79,8 @@ pub(super) enum JsonSourceKind {
 }
 
 pub(super) struct JsonNode {
-    value: Value,
-    source: Option<JsonSource>,
+    pub(super) value: Value,
+    pub(super) source: Option<JsonSource>,
 }
 
 pub(super) fn json_revive(
@@ -143,22 +143,22 @@ pub(super) fn json_replace_property(holder: &Value, key: JsText, value: Value) -
 
 
 pub(super) struct JsonParser<'a> {
-    text: &'a [u16],
-    position: usize,
-    track_sources: bool,
+    pub(super) text: &'a [u16],
+    pub(super) position: usize,
+    pub(super) track_sources: bool,
 }
 
 impl JsonParser<'_> {
-    fn node(&self, value: Value, kind: impl FnOnce() -> JsonSourceKind) -> JsonNode {
+    pub(super) fn node(&self, value: Value, kind: impl FnOnce() -> JsonSourceKind) -> JsonNode {
         let source = self.track_sources.then(|| JsonSource { original: value.clone(), kind: kind() });
         JsonNode { value, source }
     }
 
-    fn peek(&self) -> Option<u16> {
+    pub(super) fn peek(&self) -> Option<u16> {
         self.text.get(self.position).copied()
     }
 
-    fn take(&mut self, unit: u16) -> bool {
+    pub(super) fn take(&mut self, unit: u16) -> bool {
         if self.peek() == Some(unit) {
             self.position += 1;
             true
@@ -167,17 +167,17 @@ impl JsonParser<'_> {
         }
     }
 
-    fn skip_space(&mut self) {
+    pub(super) fn skip_space(&mut self) {
         while matches!(self.peek(), Some(9 | 10 | 13 | 32)) {
             self.position += 1;
         }
     }
 
-    fn syntax_error(&self) -> JsError {
+    pub(super) fn syntax_error(&self) -> JsError {
         JsError::Thrown(Value::error("SyntaxError", format!("invalid JSON at UTF-16 offset {}", self.position)))
     }
 
-    fn value(&mut self, depth: usize) -> JsResult<JsonNode> {
+    pub(super) fn value(&mut self, depth: usize) -> JsResult<JsonNode> {
         self.skip_space();
         let start = self.position;
         let value = match self.peek() {
@@ -195,7 +195,7 @@ impl JsonParser<'_> {
         Ok(self.node(value, || JsonSourceKind::Primitive(start..self.position)))
     }
 
-    fn literal(&mut self, word: &[u8], value: Value) -> JsResult<Value> {
+    pub(super) fn literal(&mut self, word: &[u8], value: Value) -> JsResult<Value> {
         for &byte in word {
             if !self.take(u16::from(byte)) {
                 return Err(self.syntax_error());
@@ -204,7 +204,7 @@ impl JsonParser<'_> {
         Ok(value)
     }
 
-    fn string(&mut self) -> JsResult<Vec<u16>> {
+    pub(super) fn string(&mut self) -> JsResult<Vec<u16>> {
         if !self.take(34) {
             return Err(self.syntax_error());
         }
@@ -234,7 +234,7 @@ impl JsonParser<'_> {
         Err(self.syntax_error())
     }
 
-    fn hex_unit(&mut self) -> JsResult<u16> {
+    pub(super) fn hex_unit(&mut self) -> JsResult<u16> {
         let mut result = 0;
         for _ in 0..4 {
             let digit = match self.peek() {
@@ -249,7 +249,7 @@ impl JsonParser<'_> {
         Ok(result)
     }
 
-    fn digits(&mut self) -> bool {
+    pub(super) fn digits(&mut self) -> bool {
         let start = self.position;
         while matches!(self.peek(), Some(48..=57)) {
             self.position += 1;
@@ -257,7 +257,7 @@ impl JsonParser<'_> {
         self.position != start
     }
 
-    fn number(&mut self) -> JsResult<f64> {
+    pub(super) fn number(&mut self) -> JsResult<f64> {
         let start = self.position;
         self.take(45);
         if !self.take(48) && !self.digits() {
@@ -282,7 +282,7 @@ impl JsonParser<'_> {
         token.parse().map_err(|_| self.syntax_error())
     }
 
-    fn array(&mut self, depth: usize) -> JsResult<JsonNode> {
+    pub(super) fn array(&mut self, depth: usize) -> JsResult<JsonNode> {
         self.position += 1;
         self.skip_space();
         let mut values = Vec::new();
@@ -307,7 +307,7 @@ impl JsonParser<'_> {
         Ok(self.node(Value::array(values), || JsonSourceKind::Children(children)))
     }
 
-    fn object(&mut self, depth: usize) -> JsResult<JsonNode> {
+    pub(super) fn object(&mut self, depth: usize) -> JsResult<JsonNode> {
         self.position += 1;
         self.skip_space();
         let object = Value::object();
@@ -403,15 +403,15 @@ pub(super) fn json_gap(value: Value) -> JsResult<Vec<u16>> {
 }
 
 pub(super) struct JsonWriter {
-    replacer: Option<Value>,
-    keys: Option<Vec<Value>>,
-    gap: Vec<u16>,
-    output: Vec<u16>,
-    ancestors: Vec<Value>,
+    pub(super) replacer: Option<Value>,
+    pub(super) keys: Option<Vec<Value>>,
+    pub(super) gap: Vec<u16>,
+    pub(super) output: Vec<u16>,
+    pub(super) ancestors: Vec<Value>,
 }
 
 impl JsonWriter {
-    fn indent(&mut self, depth: usize) {
+    pub(super) fn indent(&mut self, depth: usize) {
         if !self.gap.is_empty() {
             self.output.push(10);
             for _ in 0..depth {
@@ -420,7 +420,7 @@ impl JsonWriter {
         }
     }
 
-    fn write(&mut self, holder: &Value, key: &Value) -> JsResult<bool> {
+    pub(super) fn write(&mut self, holder: &Value, key: &Value) -> JsResult<bool> {
         let mut value = get(holder, key)?;
         if value.is_object() || matches!(value, Value::BigInt(_)) {
             let method = get(&value, &Value::static_text(&[116, 111, 74, 83, 79, 78]))?;
@@ -455,7 +455,7 @@ impl JsonWriter {
         Ok(true)
     }
 
-    fn container(&mut self, value: Value) -> JsResult<()> {
+    pub(super) fn container(&mut self, value: Value) -> JsResult<()> {
         if self.ancestors.iter().any(|ancestor| ancestor.equals(&value)) {
             return Err(JsError::Thrown(Value::error("TypeError", "cyclic JSON value")));
         }

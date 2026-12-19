@@ -38,8 +38,6 @@ pub(super) fn length_key(key: &[u16]) -> bool {
     key == LENGTH_KEY
 }
 
-#[derive(Clone)]
-
 pub fn get(target: &Value, key: &Value) -> JsResult<Value> {
     if let Value::Number(number) = key {
         if let Value::TypedArray(array) = target {
@@ -148,25 +146,26 @@ pub(super) fn lookup_prototype(target: &Value) -> JsResult<Value> {
 }
 
 
+#[derive(Clone)]
 pub(super) struct Accessor {
-    getter: Value,
-    setter: Value,
+    pub(super) getter: Value,
+    pub(super) setter: Value,
 }
 
 pub(super) struct OwnProperty {
-    value: Value,
-    accessor: Option<Accessor>,
-    writable: bool,
-    enumerable: bool,
-    configurable: bool,
+    pub(super) value: Value,
+    pub(super) accessor: Option<Accessor>,
+    pub(super) writable: bool,
+    pub(super) enumerable: bool,
+    pub(super) configurable: bool,
 }
 
 impl OwnProperty {
-    fn new(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Self {
+    pub(super) fn new(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Self {
         Self { value, accessor: None, writable, enumerable, configurable }
     }
 
-    fn into_object(self) -> Value {
+    pub(super) fn into_object(self) -> Value {
         let object = Value::object();
         if let Value::Object(storage) = &object {
             let mut storage = storage.borrow_mut();
@@ -395,16 +394,16 @@ pub(super) fn proxy_descriptor_compatible(
 
 #[derive(Default)]
 pub(super) struct PropertyUpdate {
-    value: Option<Value>,
-    getter: Option<Value>,
-    setter: Option<Value>,
-    writable: Option<bool>,
-    enumerable: Option<bool>,
-    configurable: Option<bool>,
+    pub(super) value: Option<Value>,
+    pub(super) getter: Option<Value>,
+    pub(super) setter: Option<Value>,
+    pub(super) writable: Option<bool>,
+    pub(super) enumerable: Option<bool>,
+    pub(super) configurable: Option<bool>,
 }
 
 impl PropertyUpdate {
-    fn read(descriptor: Value) -> JsResult<Self> {
+    pub(super) fn read(descriptor: Value) -> JsResult<Self> {
         if !descriptor.is_object() {
             return Err(JsError::Thrown(Value::error("TypeError", "property descriptor must be an object")));
         }
@@ -434,7 +433,7 @@ impl PropertyUpdate {
         Ok(Self { value, getter, setter, writable, enumerable, configurable })
     }
 
-    fn to_object(&self) -> Value {
+    pub(super) fn to_object(&self) -> Value {
         let object = Value::object();
         if let Value::Object(storage) = &object {
             let mut storage = storage.borrow_mut();
@@ -454,7 +453,7 @@ impl PropertyUpdate {
         object
     }
 
-    fn complete(self, current: Option<&OwnProperty>) -> OwnProperty {
+    pub(super) fn complete(self, current: Option<&OwnProperty>) -> OwnProperty {
         let existing_accessor = current.and_then(|property| property.accessor.as_ref());
         let accessor = self.getter.is_some() || self.setter.is_some()
             || (self.value.is_none() && self.writable.is_none() && existing_accessor.is_some());

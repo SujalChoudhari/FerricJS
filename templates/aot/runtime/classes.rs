@@ -246,10 +246,10 @@ pub fn validate_super_constructor(super_ctor: &Value) -> JsResult<Value> {
 }
 
 pub struct DerivedThis {
-    constructor: Value,
-    new_target: Value,
-    receiver: RefCell<Option<Value>>,
-    init_fields: Rc<dyn Fn(&Value) -> JsResult<()>>,
+    pub(super) constructor: Value,
+    pub(super) new_target: Value,
+    pub(super) receiver: RefCell<Option<Value>>,
+    pub(super) init_fields: Rc<dyn Fn(&Value) -> JsResult<()>>,
 }
 
 impl DerivedThis {

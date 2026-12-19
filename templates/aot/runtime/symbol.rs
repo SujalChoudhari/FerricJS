@@ -152,7 +152,7 @@ pub enum OwnedPropKey {
 }
 
 impl OwnedPropKey {
-    fn as_ref(&self) -> PropKey<'_> {
+    pub(super) fn as_ref(&self) -> PropKey<'_> {
         match self {
             Self::Text(text) => PropKey::Text(text.as_ref()),
             Self::Symbol(id) => PropKey::Symbol(*id),
@@ -172,10 +172,10 @@ pub(super) fn is_registered_symbol(id: u64) -> bool {
 }
 
 pub(super) struct SymbolRegistry {
-    descriptions: HashMap<u64, JsText, FxBuildHasher>,
-    global_for: HashMap<JsText, u64, FxBuildHasher>,
-    global_key: HashMap<u64, JsText, FxBuildHasher>,
-    next_id: u64,
+    pub(super) descriptions: HashMap<u64, JsText, FxBuildHasher>,
+    pub(super) global_for: HashMap<JsText, u64, FxBuildHasher>,
+    pub(super) global_key: HashMap<u64, JsText, FxBuildHasher>,
+    pub(super) next_id: u64,
 }
 
 impl Default for SymbolRegistry {

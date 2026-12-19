@@ -20,7 +20,6 @@ thread_local! {
         global
     };
 }
-}
 
 pub fn global_this() -> Value {
     let global = GLOBAL_THIS.with(Clone::clone);

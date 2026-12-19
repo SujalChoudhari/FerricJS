@@ -7,21 +7,21 @@ thread_local! {
 pub(super) type FunctionBody = dyn Fn(Value, Value, &[Value]) -> JsResult<Value>;
 
 pub struct Callable {
-    body: Box<FunctionBody>,
-    properties: RefCell<ObjectStorage>,
-    constructable: bool,
-    parent: RefCell<Option<Value>>,
-    fixed_prototype: bool,
-    no_prototype: bool,
-    allocates_receiver: bool,
-    generator_kind: Option<bool>,
-    bound_target: Option<Value>,
-    error_realm: Option<ErrorRealm>,
+    pub(super) body: Box<FunctionBody>,
+    pub(super) properties: RefCell<ObjectStorage>,
+    pub(super) constructable: bool,
+    pub(super) parent: RefCell<Option<Value>>,
+    pub(super) fixed_prototype: bool,
+    pub(super) no_prototype: bool,
+    pub(super) allocates_receiver: bool,
+    pub(super) generator_kind: Option<bool>,
+    pub(super) bound_target: Option<Value>,
+    pub(super) error_realm: Option<ErrorRealm>,
 }
 
 
 impl Callable {
-    fn set_function_kind_prototype(&mut self, asynchronous: bool, generator: bool) {
+    pub(super) fn set_function_kind_prototype(&mut self, asynchronous: bool, generator: bool) {
         *self.parent.get_mut() = Some(generator::function_kind_prototype(asynchronous, generator));
         if generator {
             self.generator_kind = Some(asynchronous);
@@ -34,7 +34,7 @@ impl Callable {
         }
     }
 
-    fn ensure_prototype(self: &Rc<Self>) {
+    pub(super) fn ensure_prototype(self: &Rc<Self>) {
         if self.constructable && !self.no_prototype && self.properties.borrow().get(PROTOTYPE_KEY).is_none() {
             let prototype = Value::object();
             if let Value::Object(storage) = &prototype {
@@ -46,8 +46,6 @@ impl Callable {
         }
     }
 }
-
-#[derive(Clone, Default)]
 
 pub fn function_constructor() -> Value {
     FUNCTION_INTRINSICS.with(|intrinsics| intrinsics.0.clone())

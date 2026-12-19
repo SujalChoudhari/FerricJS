@@ -17,8 +17,6 @@ pub(super) fn iter_result(value: Value, done: bool) -> Value {
     obj
 }
 
-#[derive(Clone, Copy)]
-
 pub(super) fn make_string_iterator(string_val: Value) -> Value {
     let pos = Rc::new(std::cell::Cell::new(0usize));
     let iter = Value::object();
@@ -56,8 +54,8 @@ pub(super) fn make_string_iterator(string_val: Value) -> Value {
 }
 
 pub struct IteratorRecord {
-    iterator: Value,
-    next_method: Value,
+    pub(super) iterator: Value,
+    pub(super) next_method: Value,
     pub done: bool,
 }
 
@@ -90,7 +88,7 @@ impl IteratorRecord {
         result.map(|_| ())
     }
 
-    fn step_inner(&mut self, read_value: bool) -> JsResult<Option<Value>> {
+    pub(super) fn step_inner(&mut self, read_value: bool) -> JsResult<Option<Value>> {
         if self.done {
             return Ok(None);
         }

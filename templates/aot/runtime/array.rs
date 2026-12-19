@@ -93,29 +93,30 @@ impl ArrayData {
 }
 
 
-pub struct ArrayHandle(Rc<ArrayData>);
+#[derive(Clone)]
+pub struct ArrayHandle(pub(super) Rc<ArrayData>);
 
 pub struct ArrayData {
-    elements: RefCell<ArrayStorage>,
+    pub(super) elements: RefCell<ArrayStorage>,
     // None uses the intrinsic Array prototype. An explicit null is stored as a value.
-    prototype: RefCell<Option<Value>>,
-    named: RefCell<Option<Box<ObjectStorage>>>,
-    indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
-    length_read_only: Cell<bool>,
-    non_extensible: Cell<bool>,
-    sparse: RefCell<Option<Box<SparseElements>>>,
+    pub(super) prototype: RefCell<Option<Value>>,
+    pub(super) named: RefCell<Option<Box<ObjectStorage>>>,
+    pub(super) indexed: RefCell<Option<Box<BTreeMap<usize, ElementMetadata>>>>,
+    pub(super) length_read_only: Cell<bool>,
+    pub(super) non_extensible: Cell<bool>,
+    pub(super) sparse: RefCell<Option<Box<SparseElements>>>,
 }
 
 pub(super) struct SparseElements {
-    length: usize,
-    values: BTreeMap<usize, Value>,
+    pub(super) length: usize,
+    pub(super) values: BTreeMap<usize, Value>,
 }
 
 pub(super) const MAX_DENSE_ARRAY_GAP: usize = 1024;
 
 pub(super) struct ElementMetadata {
-    attributes: PropertyAttributes,
-    accessor: Option<Accessor>,
+    pub(super) attributes: PropertyAttributes,
+    pub(super) accessor: Option<Accessor>,
 }
 
 impl ArrayHandle {
@@ -130,14 +131,14 @@ pub(super) enum ArrayStorage {
 }
 
 impl ArrayStorage {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Self::Packed(values) => values.len(),
             Self::General(values) => values.len(),
         }
     }
 
-    fn generalize(&mut self) -> &mut Vec<Value> {
+    pub(super) fn generalize(&mut self) -> &mut Vec<Value> {
         if let Self::Packed(values) = self {
             let elements = std::mem::take(values)
                 .into_iter()
@@ -172,7 +173,7 @@ pub(super) fn array_length_number(value: &Value) -> JsResult<usize> {
 }
 
 impl ArrayHandle {
-    fn new(storage: ArrayStorage) -> Self {
+    pub(super) fn new(storage: ArrayStorage) -> Self {
         let arr = Rc::new(ArrayData {
             elements: RefCell::new(storage),
             prototype: RefCell::new(None),
@@ -186,27 +187,27 @@ impl ArrayHandle {
         Self(arr)
     }
 
-    fn named(&self, key: &[u16]) -> Option<Value> {
+    pub(super) fn named(&self, key: &[u16]) -> Option<Value> {
         self.0.named.borrow().as_ref()?.get(key).cloned()
     }
 
-    fn has_indexed_metadata(&self) -> bool {
+    pub(super) fn has_indexed_metadata(&self) -> bool {
         self.0.indexed.borrow().is_some()
     }
 
-    fn is_sparse(&self) -> bool {
+    pub(super) fn is_sparse(&self) -> bool {
         self.0.sparse.borrow().is_some()
     }
 
-    fn set_named(&self, key: JsText, value: Value) {
+    pub(super) fn set_named(&self, key: JsText, value: Value) {
         self.0.named.borrow_mut().get_or_insert_with(Default::default).insert(key, value);
     }
 
-    fn set_length(&self, value: &Value) -> JsResult<bool> {
+    pub(super) fn set_length(&self, value: &Value) -> JsResult<bool> {
         self.resize(array_length_number(value)?)
     }
 
-    fn resize(&self, requested: usize) -> JsResult<bool> {
+    pub(super) fn resize(&self, requested: usize) -> JsResult<bool> {
         let mut indexed = self.0.indexed.borrow_mut();
         let length = indexed.as_ref().and_then(|metadata| {
             metadata.range(requested..).rev()
@@ -243,7 +244,7 @@ impl ArrayHandle {
         Ok(length == requested)
     }
 
-    fn define_index(&self, index: usize, next: OwnProperty, attributes: PropertyAttributes) -> JsResult<()> {
+    pub(super) fn define_index(&self, index: usize, next: OwnProperty, attributes: PropertyAttributes) -> JsResult<()> {
         if !self.can_write_index(index) {
             return Err(JsError::Thrown(Value::error("TypeError", "array length is read-only")));
         }
@@ -264,11 +265,11 @@ impl ArrayHandle {
         Ok(())
     }
 
-    fn can_write_index(&self, index: usize) -> bool {
+    pub(super) fn can_write_index(&self, index: usize) -> bool {
         !self.0.length_read_only.get() || index < self.len_int() as usize
     }
 
-    fn define_length(&self, update: PropertyUpdate) -> JsResult<bool> {
+    pub(super) fn define_length(&self, update: PropertyUpdate) -> JsResult<bool> {
         let length = update.value.as_ref().map(array_length_number).transpose()?;
         let read_only = self.0.length_read_only.get();
         if update.configurable == Some(true) || update.enumerable == Some(true)
@@ -288,7 +289,7 @@ impl ArrayHandle {
         Ok(resized)
     }
 
-    fn delete_index(&self, index: usize) -> bool {
+    pub(super) fn delete_index(&self, index: usize) -> bool {
         let mut indexed = self.0.indexed.borrow_mut();
         if let Some(metadata) = indexed.as_mut() {
             if metadata.get(&index).is_some_and(|element| !element.attributes.configurable) {
@@ -308,7 +309,7 @@ impl ArrayHandle {
         true
     }
 
-    fn named_method(&self, name: &str) -> Option<Value> {
+    pub(super) fn named_method(&self, name: &str) -> Option<Value> {
         let named = self.0.named.borrow();
         let named = named.as_ref()?;
         let key: Vec<_> = name.encode_utf16().collect();
@@ -421,7 +422,7 @@ impl ArrayHandle {
         inner.set_number_opt(col, value, strict)
     }
 
-    fn number_element(value: Value) -> JsResult<Option<f64>> {
+    pub(super) fn number_element(value: Value) -> JsResult<Option<f64>> {
         match value {
             Value::Undefined => Ok(None),
             Value::Number(number) => Ok(Some(number)),
@@ -429,7 +430,7 @@ impl ArrayHandle {
         }
     }
 
-    fn own_element(&self, index: usize) -> Option<Value> {
+    pub(super) fn own_element(&self, index: usize) -> Option<Value> {
         let storage = self.0.elements.borrow();
         if index >= storage.len() {
             drop(storage);
@@ -470,7 +471,7 @@ impl ArrayHandle {
         set_property(&Value::Array(self.clone()), &Value::Number(key), value, strict)
     }
 
-    fn set(&self, index: usize, value: Value) -> JsResult<Value> {
+    pub(super) fn set(&self, index: usize, value: Value) -> JsResult<Value> {
         let mut storage = self.0.elements.borrow_mut();
         let dense_length = storage.len();
         if index >= dense_length {
@@ -514,7 +515,7 @@ impl ArrayHandle {
         callee.call_with_receiver(receiver, &[Value::Number(number)])
     }
 
-    fn push(&self, args: &[Value]) -> Value {
+    pub(super) fn push(&self, args: &[Value]) -> Value {
         let mut storage = self.0.elements.borrow_mut();
         if let ArrayStorage::Packed(values) = &mut *storage
             && args.iter().all(|arg| matches!(arg, Value::Number(_)))
@@ -534,7 +535,7 @@ impl ArrayHandle {
         Ok(Self::packed(vec![value; count]))
     }
 
-    fn pop(&self) -> Value {
+    pub(super) fn pop(&self) -> Value {
         match &mut *self.0.elements.borrow_mut() {
             ArrayStorage::Packed(values) => values.pop().map(Value::Number),
             ArrayStorage::General(values) => values.pop(),
@@ -1127,6 +1128,7 @@ pub fn array_new(args: Vec<Value>) -> JsResult<Value> {
 }
 
 
+#[derive(Clone, Copy)]
 pub(super) enum ArrayIterationKind {
     Value,
     Key,

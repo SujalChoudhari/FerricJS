@@ -99,6 +99,7 @@ pub(super) const LENGTH_KEY: &[u16] = &[108, 101, 110, 103, 116, 104];
 pub(super) const CONSTRUCTOR_KEY: &[u16] = &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114];
 
 
+#[derive(Clone, Default)]
 pub struct FxBuildHasher;
 
 impl BuildHasher for FxBuildHasher {
@@ -111,9 +112,9 @@ impl BuildHasher for FxBuildHasher {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PropertyAttributes {
-    writable: bool,
-    enumerable: bool,
-    configurable: bool,
+    pub(super) writable: bool,
+    pub(super) enumerable: bool,
+    pub(super) configurable: bool,
 }
 
 impl Default for PropertyAttributes {
@@ -124,18 +125,18 @@ impl Default for PropertyAttributes {
 
 #[derive(Default)]
 pub(super) struct SymbolStorage {
-    values: HashMap<u64, Value, FxBuildHasher>,
-    insertion_order: Vec<u64>,
-    attributes: HashMap<u64, PropertyAttributes, FxBuildHasher>,
-    accessors: HashMap<u64, Accessor, FxBuildHasher>,
+    pub(super) values: HashMap<u64, Value, FxBuildHasher>,
+    pub(super) insertion_order: Vec<u64>,
+    pub(super) attributes: HashMap<u64, PropertyAttributes, FxBuildHasher>,
+    pub(super) accessors: HashMap<u64, Accessor, FxBuildHasher>,
 }
 
 impl SymbolStorage {
-    fn get(&self, key: u64) -> Option<&Value> {
+    pub(super) fn get(&self, key: u64) -> Option<&Value> {
         self.values.get(&key)
     }
 
-    fn insert(&mut self, key: u64, value: Value) {
+    pub(super) fn insert(&mut self, key: u64, value: Value) {
         match self.values.entry(key) {
             Entry::Occupied(mut slot) => {
                 slot.insert(value);
@@ -147,11 +148,11 @@ impl SymbolStorage {
         }
     }
 
-    fn attributes(&self, key: u64) -> PropertyAttributes {
+    pub(super) fn attributes(&self, key: u64) -> PropertyAttributes {
         self.attributes.get(&key).copied().unwrap_or_default()
     }
 
-    fn set_attributes(&mut self, key: u64, attributes: PropertyAttributes) {
+    pub(super) fn set_attributes(&mut self, key: u64, attributes: PropertyAttributes) {
         if attributes == PropertyAttributes::default() {
             self.attributes.remove(&key);
         } else {
@@ -159,23 +160,23 @@ impl SymbolStorage {
         }
     }
 
-    fn define_data(&mut self, key: u64, value: Value, attributes: PropertyAttributes) {
+    pub(super) fn define_data(&mut self, key: u64, value: Value, attributes: PropertyAttributes) {
         self.accessors.remove(&key);
         self.set_attributes(key, attributes);
         self.insert(key, value);
     }
 
-    fn define_accessor(&mut self, key: u64, accessor: Accessor, attributes: PropertyAttributes) {
+    pub(super) fn define_accessor(&mut self, key: u64, accessor: Accessor, attributes: PropertyAttributes) {
         self.accessors.insert(key, accessor);
         self.set_attributes(key, attributes);
         self.insert(key, Value::Undefined);
     }
 
-    fn accessor(&self, key: u64) -> Option<&Accessor> {
+    pub(super) fn accessor(&self, key: u64) -> Option<&Accessor> {
         self.accessors.get(&key)
     }
 
-    fn delete(&mut self, key: u64) -> bool {
+    pub(super) fn delete(&mut self, key: u64) -> bool {
         if !self.attributes(key).configurable {
             return false;
         }
@@ -190,32 +191,32 @@ impl SymbolStorage {
 
 #[derive(Default)]
 pub struct ObjectStorage {
-    values: HashMap<JsText, Value, FxBuildHasher>,
-    insertion_order: Vec<JsText>,
-    attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
-    accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
-    symbols: Option<Box<SymbolStorage>>,
-    private_fields: Option<Box<HashMap<u64, (Value, bool), FxBuildHasher>>>,
-    private_accessors: Option<Box<HashMap<u64, (Option<Value>, Option<Value>), FxBuildHasher>>>,
-    global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
-    prototype: Option<Value>,
-    boxed_primitive: Option<Value>,
-    error_stack: Option<JsText>,
-    raw_json: Option<Box<JsText>>,
-    wrapped_iterator: Option<Box<IteratorRecord>>,
-    iterator_helper: Option<Rc<extras::IteratorHelper>>,
-    disposable_stack: Option<Box<extras::DisposableStackState>>,
-    generator_step: Option<(bool, generator::GeneratorStep)>,
-    non_extensible: bool,
-    is_arguments: bool,
-    mapped_arguments: Option<Box<HashMap<JsText, Binding, FxBuildHasher>>>,
+    pub(super) values: HashMap<JsText, Value, FxBuildHasher>,
+    pub(super) insertion_order: Vec<JsText>,
+    pub(super) attributes: Option<Box<HashMap<JsText, PropertyAttributes, FxBuildHasher>>>,
+    pub(super) accessors: Option<Box<HashMap<JsText, Accessor, FxBuildHasher>>>,
+    pub(super) symbols: Option<Box<SymbolStorage>>,
+    pub(super) private_fields: Option<Box<HashMap<u64, (Value, bool), FxBuildHasher>>>,
+    pub(super) private_accessors: Option<Box<HashMap<u64, (Option<Value>, Option<Value>), FxBuildHasher>>>,
+    pub(super) global_bindings: HashMap<JsText, Binding, FxBuildHasher>,
+    pub(super) prototype: Option<Value>,
+    pub(super) boxed_primitive: Option<Value>,
+    pub(super) error_stack: Option<JsText>,
+    pub(super) raw_json: Option<Box<JsText>>,
+    pub(super) wrapped_iterator: Option<Box<IteratorRecord>>,
+    pub(super) iterator_helper: Option<Rc<extras::IteratorHelper>>,
+    pub(super) disposable_stack: Option<Box<extras::DisposableStackState>>,
+    pub(super) generator_step: Option<(bool, generator::GeneratorStep)>,
+    pub(super) non_extensible: bool,
+    pub(super) is_arguments: bool,
+    pub(super) mapped_arguments: Option<Box<HashMap<JsText, Binding, FxBuildHasher>>>,
 }
 
 pub(super) type ObjectHandle = Rc<RefCell<ObjectStorage>>;
 
 
 impl ObjectStorage {
-    fn set_to_string_tag(&mut self, tag: &str) {
+    pub(super) fn set_to_string_tag(&mut self, tag: &str) {
         self.symbols.get_or_insert_with(Default::default).define_data(
             SYM_TO_STRING_TAG,
             Value::text_vec(tag.encode_utf16().collect()),
@@ -223,11 +224,11 @@ impl ObjectStorage {
         );
     }
 
-    fn get(&self, key: &[u16]) -> Option<&Value> {
+    pub(super) fn get(&self, key: &[u16]) -> Option<&Value> {
         self.values.get(key)
     }
 
-    fn insert(&mut self, key: JsText, value: Value) {
+    pub(super) fn insert(&mut self, key: JsText, value: Value) {
         match self.values.entry(key) {
             Entry::Occupied(mut slot) => {
                 slot.insert(value);
@@ -239,11 +240,11 @@ impl ObjectStorage {
         }
     }
 
-    fn attributes(&self, key: &[u16]) -> PropertyAttributes {
+    pub(super) fn attributes(&self, key: &[u16]) -> PropertyAttributes {
         self.attributes.as_ref().and_then(|attributes| attributes.get(key)).copied().unwrap_or_default()
     }
 
-    fn set_attributes(&mut self, key: JsText, attributes: PropertyAttributes) {
+    pub(super) fn set_attributes(&mut self, key: JsText, attributes: PropertyAttributes) {
         if attributes == PropertyAttributes::default() {
             if let Some(existing) = &mut self.attributes {
                 existing.remove(key.as_ref());
@@ -253,7 +254,7 @@ impl ObjectStorage {
         }
     }
 
-    fn define_data(&mut self, key: JsText, value: Value, attributes: PropertyAttributes) {
+    pub(super) fn define_data(&mut self, key: JsText, value: Value, attributes: PropertyAttributes) {
         if let Some(accessors) = &mut self.accessors {
             accessors.remove(key.as_ref());
         }
@@ -261,31 +262,31 @@ impl ObjectStorage {
         self.insert(key, value);
     }
 
-    fn define_accessor(&mut self, key: JsText, accessor: Accessor, attributes: PropertyAttributes) {
+    pub(super) fn define_accessor(&mut self, key: JsText, accessor: Accessor, attributes: PropertyAttributes) {
         self.accessors.get_or_insert_with(Default::default).insert(key.clone(), accessor);
         self.set_attributes(key.clone(), attributes);
         self.insert(key, Value::Undefined);
     }
 
-    fn accessor(&self, key: &[u16]) -> Option<&Accessor> {
+    pub(super) fn accessor(&self, key: &[u16]) -> Option<&Accessor> {
         self.accessors.as_ref()?.get(key)
     }
 
-    fn insert_hidden(&mut self, key: JsText, value: Value) {
+    pub(super) fn insert_hidden(&mut self, key: JsText, value: Value) {
         self.define_data(key, value, PropertyAttributes { enumerable: false, ..PropertyAttributes::default() });
     }
 
-    fn insert_read_only(&mut self, key: JsText, value: Value) {
+    pub(super) fn insert_read_only(&mut self, key: JsText, value: Value) {
         self.define_data(key, value, PropertyAttributes {
             writable: false, enumerable: false, configurable: true,
         });
     }
 
-    fn is_read_only(&self, key: &[u16]) -> bool {
+    pub(super) fn is_read_only(&self, key: &[u16]) -> bool {
         !self.attributes(key).writable
     }
 
-    fn delete(&mut self, key: &[u16]) -> bool {
+    pub(super) fn delete(&mut self, key: &[u16]) -> bool {
         if self.global_bindings.contains_key(key) || !self.attributes(key).configurable || self.boxed_string_key(key) {
             return false;
         }
@@ -304,14 +305,14 @@ impl ObjectStorage {
         true
     }
 
-    fn boxed_string_key(&self, key: &[u16]) -> bool {
+    pub(super) fn boxed_string_key(&self, key: &[u16]) -> bool {
         match &self.boxed_primitive {
             Some(Value::Text(text)) => length_key(key) || index(key).is_some_and(|index| index < text.len()),
             _ => false,
         }
     }
 
-    fn keys(&self, include_hidden: bool) -> Vec<Value> {
+    pub(super) fn keys(&self, include_hidden: bool) -> Vec<Value> {
         let mut indices = Vec::new();
         let mut names = Vec::new();
         for key in &self.insertion_order {
@@ -338,7 +339,7 @@ impl ObjectStorage {
             .collect()
     }
 
-    fn symbol_keys(&self, include_hidden: bool) -> Vec<u64> {
+    pub(super) fn symbol_keys(&self, include_hidden: bool) -> Vec<u64> {
         let Some(symbols) = &self.symbols else {
             return Vec::new();
         };
@@ -439,8 +440,6 @@ impl Hasher for FxHasher {
         self.0 = h;
     }
 }
-
-#[derive(Clone, Eq)]
 
 pub(super) fn object_to_string(value: &Value) -> JsResult<Value> {
     let object = match value {
@@ -965,8 +964,6 @@ pub(super) fn owns_prop_key(target: &Value, key: PropKey<'_>) -> JsResult<bool> 
     }
 }
 
-#[derive(Clone)]
-
 pub fn object_keys(target: Value) -> JsResult<Value> {
     own_property_keys(target, false)
 }
@@ -1199,5 +1196,3 @@ pub(super) fn get_own_property_descriptors(target: Value) -> JsResult<Value> {
     }
     Ok(result)
 }
-
-#[inline]

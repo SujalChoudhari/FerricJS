@@ -11,25 +11,25 @@ use std::{
     rc::Rc,
 };
 
-#[path = "promise.rs"]
-pub pub mod promise;
-#[path = "modules.rs"]
+#[path = "../promise.rs"]
+pub mod promise;
+#[path = "../modules.rs"]
 pub mod modules;
-#[path = "typed_array.rs"]
+#[path = "../typed_array/mod.rs"]
 pub mod typed_array;
-#[path = "gc.rs"]
+#[path = "../gc.rs"]
 pub mod gc;
-#[path = "collections.rs"]
+#[path = "../collections/mod.rs"]
 pub mod collections;
-#[path = "regexp.rs"]
+#[path = "../regexp.rs"]
 pub mod regexp;
-#[path = "date.rs"]
+#[path = "../date.rs"]
 pub mod date;
-#[path = "generator.rs"]
+#[path = "../generator.rs"]
 pub mod generator;
-#[path = "extras.rs"]
+#[path = "../extras/mod.rs"]
 pub mod extras;
-#[path = "temporal.rs"]
+#[path = "../temporal/mod.rs"]
 pub mod temporal;
 
 pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
@@ -139,7 +139,7 @@ impl Binding {
         *self.0.borrow_mut() = BindingState::Initialized(value);
     }
 
-    fn before_initialization() -> JsError {
+    pub(super) fn before_initialization() -> JsError {
         JsError::Thrown(Value::error(
             "ReferenceError",
             "Cannot access a lexical binding before initialization",
@@ -199,7 +199,7 @@ pub use function::*;
 pub use symbol::*;
 pub use object::*;
 pub use value::*;
-pub use uri::*;
+use uri::*;
 pub use globals::*;
 pub use number_ops::*;
 pub use property_ops::*;
