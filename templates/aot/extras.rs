@@ -97,7 +97,7 @@ fn make_iterator_helper_prototype() -> Value {
                     Value::Object(object) => object.borrow().iterator_helper.clone(),
                     _ => None,
                 }.ok_or_else(|| iterator_type_error("Expected an iterator helper"))?;
-                if state.running.replace(true) {
+                if state.running.get() {
                     return Err(iterator_type_error("Iterator helper is already running"));
                 }
 
@@ -107,12 +107,14 @@ fn make_iterator_helper_prototype() -> Value {
                     state.finished.set(true);
                     (state.close.borrow_mut())()
                 } else {
-                    (state.next.borrow_mut())()
+                    state.running.set(true);
+                    let res = (state.next.borrow_mut())();
+                    if res.is_err() {
+                        state.finished.set(true);
+                    }
+                    state.running.set(false);
+                    res
                 };
-                if result.is_err() {
-                    state.finished.set(true);
-                }
-                state.running.set(false);
                 result
             }).with_builtin_signature(name, 0));
         }
