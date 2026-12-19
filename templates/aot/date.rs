@@ -18,6 +18,10 @@ fn js_text(s: &str) -> JsText {
     JsText::Owned(Rc::new(s.encode_utf16().collect()))
 }
 
+const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const UTC_ZONE_NAME: &str = "(Coordinated Universal Time)";
 const MS_PER_DAY: f64 = 86_400_000.0;
 
 fn time_clip(t: f64) -> f64 {
@@ -116,7 +120,56 @@ fn format_iso(t: f64) -> JsResult<String> {
 }
 
 fn parse_date_string(s: &str) -> f64 {
-    parse_iso_date(s.trim()).unwrap_or(f64::NAN)
+    let s = s.trim();
+    parse_iso_date(s).or_else(|| parse_formatted_date(s)).unwrap_or(f64::NAN)
+}
+
+fn display_year(year: i64) -> String {
+    if year < 0 { format!("-{:04}", -year) } else { format!("{year:04}") }
+}
+
+fn format_local_date_time(t: f64) -> String {
+    let Some((y, m, d, dow, hr, min, sec, _)) = decompose_utc(t) else {
+        return "Invalid Date".into();
+    };
+    format!(
+        "{} {} {d:02} {} {hr:02}:{min:02}:{sec:02} GMT+0000 {UTC_ZONE_NAME}",
+        DAYS[dow as usize], MONTHS[(m - 1) as usize], display_year(y)
+    )
+}
+
+fn parse_formatted_date(s: &str) -> Option<f64> {
+    let (s, local) = s.strip_suffix(UTC_ZONE_NAME).map_or((s, false), |s| (s, true));
+    let mut fields = s.split_ascii_whitespace();
+    let weekday = fields.next()?;
+    let first = fields.next()?;
+    let second = fields.next()?;
+    let year = fields.next()?.parse::<i64>().ok()?;
+    if year.abs_diff(0) > 999_999 || !DAYS.contains(&weekday.trim_end_matches(',')) {
+        return None;
+    }
+    let (month, day, zone) = if local && !weekday.ends_with(',') {
+        (first, second, "GMT+0000")
+    } else if !local && weekday.ends_with(',') {
+        (second, first, "GMT")
+    } else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|&name| name == month)? as i64 + 1;
+    let day = day.parse::<i64>().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let clock = fields.next()?;
+    if fields.next()? != zone || fields.next().is_some() {
+        return None;
+    }
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+07}")
+    };
+    parse_iso_date(&format!("{year}-{month:02}-{day:02}T{clock}Z"))
 }
 
 fn parse_iso_date(s: &str) -> Option<f64> {
@@ -224,26 +277,14 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         iso.call_with_receiver(r, &[])
     }).with_builtin_signature("toJSON", 1));
     proto.insert_hidden(js_text("toString"), Value::compiled_function(false, |r, _, _| {
-        let t = this_date_time(&r)?;
-        let Some((y, m, d, dow, hr, min, sec, _)) = decompose_utc(t) else {
-            return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
-        };
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        let s = format!(
-            "{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
-            DAYS[dow as usize], MONTHS[(m - 1) as usize], d, y, hr, min, sec
-        );
-        Ok(Value::text_vec(s.encode_utf16().collect()))
+        Ok(Value::text_vec(format_local_date_time(this_date_time(&r)?).encode_utf16().collect()))
     }).with_builtin_signature("toString", 0));
     proto.insert_hidden(js_text("toDateString"), Value::compiled_function(false, |r, _, _| {
         let t = this_date_time(&r)?;
         let Some((y, m, d, dow, _, _, _, _)) = decompose_utc(t) else {
             return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
         };
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        let s = format!("{} {} {:02} {:04}", DAYS[dow as usize], MONTHS[(m - 1) as usize], d, y);
+        let s = format!("{} {} {d:02} {}", DAYS[dow as usize], MONTHS[(m - 1) as usize], display_year(y));
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toDateString", 0));
     proto.insert_hidden(js_text("toTimeString"), Value::compiled_function(false, |r, _, _| {
@@ -251,7 +292,7 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         let Some((_, _, _, _, hr, min, sec, _)) = decompose_utc(t) else {
             return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
         };
-        let s = format!("{:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)", hr, min, sec);
+        let s = format!("{:02}:{:02}:{:02} GMT+0000 {UTC_ZONE_NAME}", hr, min, sec);
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toTimeString", 0));
     proto.insert_hidden(js_text("toUTCString"), Value::compiled_function(false, |r, _, _| {
@@ -259,11 +300,9 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
         let Some((y, m, d, dow, hr, min, sec, _)) = decompose_utc(t) else {
             return Ok(Value::text_vec("Invalid Date".encode_utf16().collect()));
         };
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let s = format!(
-            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-            DAYS[dow as usize], d, MONTHS[(m - 1) as usize], y, hr, min, sec
+            "{}, {d:02} {} {} {hr:02}:{min:02}:{sec:02} GMT",
+            DAYS[dow as usize], MONTHS[(m - 1) as usize], display_year(y)
         );
         Ok(Value::text_vec(s.encode_utf16().collect()))
     }).with_builtin_signature("toUTCString", 0));
@@ -370,7 +409,7 @@ fn make_date_intrinsics() -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
-            return Ok(Value::text_vec(format_iso(now_ms()).unwrap_or_else(|_| "Invalid Date".into()).encode_utf16().collect()));
+            return Ok(Value::text_vec(format_local_date_time(now_ms()).encode_utf16().collect()));
         }
         let t = if args.is_empty() {
             now_ms()

@@ -444,6 +444,7 @@ pub struct ObjectStorage {
     error_stack: Option<JsText>,
     raw_json: Option<Box<JsText>>,
     wrapped_iterator: Option<Box<IteratorRecord>>,
+    iterator_helper: Option<Rc<extras::IteratorHelper>>,
     disposable_stack: Option<Box<extras::DisposableStackState>>,
     generator_step: Option<(bool, generator::GeneratorStep)>,
     non_extensible: bool,
@@ -1027,6 +1028,7 @@ impl ObjectStorage {
         self.prototype = None;
         self.boxed_primitive = None;
         self.wrapped_iterator = None;
+        self.iterator_helper = None;
         self.generator_step = None;
     }
 }
@@ -8208,6 +8210,12 @@ pub fn test262_object() -> Value {
                 gs.insert_hidden(js_k("JSON"), json_object());
                 gs.insert_hidden(js_k("Map"), collections::map_function());
                 gs.insert_hidden(js_k("Set"), collections::set_function());
+                gs.insert_hidden(js_k("WeakMap"), collections::weakmap_function());
+                gs.insert_hidden(js_k("WeakSet"), collections::weakset_function());
+                gs.insert_hidden(js_k("WeakRef"), collections::weakref_function());
+                gs.insert_hidden(js_k("FinalizationRegistry"), collections::finalization_registry_function());
+                gs.insert_hidden(js_k("DisposableStack"), extras::disposable_stack_function());
+                gs.insert_hidden(js_k("AsyncDisposableStack"), extras::async_disposable_stack_function());
                 gs.insert_hidden(js_k("Promise"), promise::promise_function());
                 gs.insert_hidden(js_k("RegExp"), regexp::regexp_function());
                 gs.insert_hidden(js_k("Date"), date::date_function());
@@ -8221,6 +8229,7 @@ pub fn test262_object() -> Value {
                 }
                 gs.insert_hidden(js_k("ArrayBuffer"), typed_array::array_buffer_function());
                 gs.insert_hidden(js_k("SharedArrayBuffer"), typed_array::shared_array_buffer_function());
+                gs.insert_hidden(js_k("DataView"), typed_array::data_view_function());
                 for name in ERROR_NAMES {
                     gs.insert_hidden(js_k(name), errors[name].clone());
                 }

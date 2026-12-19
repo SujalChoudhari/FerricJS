@@ -64,48 +64,64 @@ pub(super) fn sort_array_items(items: &mut [Value], comparator: &Value) -> JsRes
     merge_sort(items, &mut scratch, comparator)
 }
 
+pub(super) struct IteratorHelper {
+    next: RefCell<Box<dyn FnMut() -> JsResult<Value>>>,
+    close: RefCell<Box<dyn FnMut() -> JsResult<Value>>>,
+    running: Cell<bool>,
+    finished: Cell<bool>,
+}
+
 fn make_iterator_helper(
-    next_fn: Box<dyn FnMut() -> JsResult<Value>>,
-    ret_fn: Box<dyn FnMut() -> JsResult<Value>>,
+    next: Box<dyn FnMut() -> JsResult<Value>>,
+    close: Box<dyn FnMut() -> JsResult<Value>>,
 ) -> JsResult<Value> {
-    let helper = super::object_create(iterator_prototype())?;
-    let next_cell = Rc::new(RefCell::new(next_fn));
-    let ret_cell = Rc::new(RefCell::new(ret_fn));
-    let active = Rc::new(Cell::new(false));
-    let active_ret = active.clone();
-    let finished = Rc::new(Cell::new(false));
-    let finished_ret = finished.clone();
-    if let Value::Object(s) = &helper {
-        let mut s = s.borrow_mut();
-        s.insert_hidden(js_text("next"), Value::compiled_function(false, move |_, _, _| {
-            if active.replace(true) {
-                return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
-            }
-            let res = if finished.get() {
-                Ok(super::iter_result(Value::Undefined, true))
-            } else {
-                (next_cell.borrow_mut())()
-            };
-            if res.is_err() {
-                finished.set(true);
-            }
-            active.set(false);
-            res
-        }).with_builtin_signature("next", 0));
-        s.insert_hidden(js_text("return"), Value::compiled_function(false, move |_, _, _| {
-            if active_ret.replace(true) {
-                return Err(JsError::Thrown(Value::error("TypeError", "Iterator helper is already running")));
-            }
-            let res = if finished_ret.replace(true) {
-                Ok(super::iter_result(Value::Undefined, true))
-            } else {
-                (ret_cell.borrow_mut())()
-            };
-            active_ret.set(false);
-            res
-        }).with_builtin_signature("return", 0));
+    let helper = super::object_create(ITERATOR_HELPER_PROTOTYPE.with(Clone::clone))?;
+    if let Value::Object(storage) = &helper {
+        storage.borrow_mut().iterator_helper = Some(Rc::new(IteratorHelper {
+            next: RefCell::new(next),
+            close: RefCell::new(close),
+            running: Cell::new(false),
+            finished: Cell::new(false),
+        }));
     }
     Ok(helper)
+}
+
+fn make_iterator_helper_prototype() -> Value {
+    let prototype = tagged_iterator_prototype("Iterator Helper");
+    if let Value::Object(storage) = &prototype {
+        let mut storage = storage.borrow_mut();
+        for (name, close) in [("next", false), ("return", true)] {
+            storage.insert_hidden(js_text(name), Value::compiled_function(false, move |receiver, _, _| {
+                let state = match receiver {
+                    Value::Object(object) => object.borrow().iterator_helper.clone(),
+                    _ => None,
+                }.ok_or_else(|| iterator_type_error("Expected an iterator helper"))?;
+                if state.running.replace(true) {
+                    return Err(iterator_type_error("Iterator helper is already running"));
+                }
+
+                let result = if state.finished.get() {
+                    Ok(super::iter_result(Value::Undefined, true))
+                } else if close {
+                    state.finished.set(true);
+                    (state.close.borrow_mut())()
+                } else {
+                    (state.next.borrow_mut())()
+                };
+                if result.is_err() {
+                    state.finished.set(true);
+                }
+                state.running.set(false);
+                result
+            }).with_builtin_signature(name, 0));
+        }
+    }
+    prototype
+}
+
+fn iterator_type_error(message: &str) -> JsError {
+    JsError::Thrown(Value::error("TypeError", message))
 }
 
 fn get_iterator_flattenable(obj: &Value, allow_strings: bool) -> JsResult<super::IteratorRecord> {
@@ -119,16 +135,13 @@ fn get_iterator_flattenable(obj: &Value, allow_strings: bool) -> JsResult<super:
     if !method.is_callable() {
         return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator is not callable")));
     }
-    let it = method.call_with_receiver(obj.clone(), &[])?;
-    if !it.is_object() {
-        return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
-    }
-    get_iterator_direct(&it)
+    super::get_iterator_from_method(obj, method)
 }
 
 thread_local! {
     static ASYNC_ITERATOR_PROTOTYPE: Value = make_async_iterator_prototype();
     static WRAP_FOR_VALID_ITERATOR_PROTOTYPE: Value = make_wrap_for_valid_iterator_prototype();
+    static ITERATOR_HELPER_PROTOTYPE: Value = make_iterator_helper_prototype();
     static ITERATOR_INTRINSICS: (ObjectHandle, Value) = make_iterator_intrinsics();
     static DISPOSABLE_STACK_INTRINSICS: (ObjectHandle, Value) = make_disposable_stack_intrinsics(false);
     static ASYNC_DISPOSABLE_STACK_INTRINSICS: (ObjectHandle, Value) = make_disposable_stack_intrinsics(true);
@@ -165,11 +178,48 @@ fn close_on_err(r: &Value) {
 
 fn iterator_limit(receiver: &Value, limit: Value) -> JsResult<f64> {
     let limit = to_number(&limit).inspect_err(|_| close_on_err(receiver))?;
-    if limit.is_nan() || limit < 0.0 {
+    if limit.is_nan() || limit.trunc() < 0.0 || (limit.is_finite() && limit > 9_007_199_254_740_991.0) {
         close_on_err(receiver);
-        return Err(JsError::Thrown(Value::error("RangeError", "Iterator limit must be non-negative")));
+        return Err(JsError::Thrown(Value::error("RangeError", "Iterator limit is out of range")));
     }
     Ok(limit.trunc())
+}
+
+fn iterator_chunk_size(receiver: &Value, size: Value) -> JsResult<usize> {
+    let error = match size {
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => {
+            if (1.0..=f64::from(u32::MAX)).contains(&n) {
+                return Ok(n as usize);
+            }
+            JsError::Thrown(Value::error("RangeError", "Iterator chunk size is out of range"))
+        }
+        _ => iterator_type_error("Iterator chunk size must be an integral number"),
+    };
+    close_on_err(receiver);
+    Err(error)
+}
+
+fn iterator_prototype_accessor(
+    key: Value,
+    getter: Value,
+    setter_name: &str,
+) -> super::Accessor {
+    super::Accessor {
+        getter,
+        setter: Value::compiled_function(false, move |receiver, _, args| {
+            if !receiver.is_object() || super::same_value(&receiver, &iterator_prototype()) {
+                return Err(iterator_type_error("Invalid Iterator.prototype setter receiver"));
+            }
+            let owned_key = super::property_key(key.clone())?;
+            let value = argument(args, 0);
+            if super::own_property_key(&receiver, owned_key.as_ref())?.is_some() {
+                super::set_property(&receiver, &key, value, true)?;
+            } else {
+                super::create_data_property_or_throw(&receiver, owned_key, value)?;
+            }
+            Ok(Value::Undefined)
+        }).with_builtin_signature(setter_name, 1),
+    }
 }
 
 fn call_iterator_callback(
@@ -250,11 +300,6 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
             }
             Ok(Value::Undefined)
         }).with_builtin_signature("[Symbol.dispose]", 0),
-        PropertyAttributes { writable: true, enumerable: false, configurable: true },
-    );
-    proto.symbols.get_or_insert_with(Default::default).define_data(
-        SYM_TO_STRING_TAG,
-        Value::text_vec("Iterator".encode_utf16().collect()),
         PropertyAttributes { writable: true, enumerable: false, configurable: true },
     );
     proto.insert_hidden(js_text("toArray"), Value::compiled_function(false, |r, _, _| {
@@ -546,15 +591,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("chunks"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "chunks requires an object"))); }
-        let Value::Number(n) = argument(args, 0) else {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("TypeError", "chunks size must be a number")));
-        };
-        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 || n > 4294967295.0 {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("RangeError", "chunks size must be a positive integer")));
-        }
-        let size = n as usize;
+        let size = iterator_chunk_size(&r, argument(args, 0))?;
         let iter = Rc::new(RefCell::new(Some(get_iterator_direct(&r)?)));
         let iter_ret = iter.clone();
         make_iterator_helper(
@@ -586,15 +623,16 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
 
     proto.insert_hidden(js_text("windows"), Value::compiled_function(false, |r, _, args| {
         if !r.is_object() { return Err(JsError::Thrown(Value::error("TypeError", "windows requires an object"))); }
-        let Value::Number(n) = argument(args, 0) else {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("TypeError", "windows size must be a number")));
+        let size = iterator_chunk_size(&r, argument(args, 0))?;
+        let allow_partial = match argument(args, 1) {
+            Value::Undefined => false,
+            Value::Text(mode) if mode == js_text("only-full") => false,
+            Value::Text(mode) if mode == js_text("allow-partial") => true,
+            _ => {
+                close_on_err(&r);
+                return Err(iterator_type_error("Invalid undersized window mode"));
+            }
         };
-        if n.is_nan() || n < 1.0 || n.is_infinite() || n.fract() != 0.0 || n > 4294967295.0 {
-            close_on_err(&r);
-            return Err(JsError::Thrown(Value::error("RangeError", "windows size must be a positive integer")));
-        }
-        let size = n as usize;
         let iter = Rc::new(RefCell::new(Some(get_iterator_direct(&r)?)));
         let win: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
         let iter_ret = iter.clone();
@@ -609,6 +647,9 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                             Some(v) => w.push(v),
                             None => {
                                 *guard = None;
+                                if allow_partial && !w.is_empty() {
+                                    return Ok(super::iter_result(Value::array(std::mem::take(&mut *w)), false));
+                                }
                                 return Ok(super::iter_result(Value::Undefined, true));
                             }
                         }
@@ -646,7 +687,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                 close_on_err(&r);
                 return Err(JsError::Thrown(Value::error("TypeError", "skippedElements must be an integer")));
             }
-            if n < 0.0 || !n.is_finite() || n > 9007199254740991.0 {
+            if n < 0.0 || (n.is_finite() && n > 9007199254740991.0) {
                 close_on_err(&r);
                 return Err(JsError::Thrown(Value::error("RangeError", "skippedElements out of range")));
             }
@@ -711,26 +752,14 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
         }
         Ok(Value::text_vec(out))
     }).with_builtin_signature("join", 1));
-    proto.symbols.get_or_insert_with(Default::default).define_data(
-        SYM_TO_STRING_TAG,
-        Value::text_vec("Iterator".encode_utf16().collect()),
-        PropertyAttributes { writable: true, enumerable: false, configurable: true },
-    );
 
     let proto_handle = Rc::new(RefCell::new(proto));
-    let mut ctor = Value::compiled_function(true, |receiver, new_target, _| {
-        if matches!(new_target, Value::Undefined) {
-            return Err(JsError::Thrown(Value::error("TypeError", "Constructor Iterator requires 'new'")));
+    let mut ctor = Value::compiled_function(true, |_, new_target, _| {
+        if matches!(new_target, Value::Undefined) || super::same_value(&new_target, &iterator_function()) {
+            return Err(iterator_type_error("Iterator requires a derived constructor"));
         }
-        if let Value::Function(nt) = &new_target {
-            if let Some(p) = nt.properties.borrow().get(super::PROTOTYPE_KEY) {
-                if let Value::Object(obj) = p && Rc::ptr_eq(obj, &ITERATOR_INTRINSICS.with(|(h, _)| h.clone())) {
-                    return Err(JsError::Thrown(Value::error("TypeError", "Abstract class Iterator not directly constructable")));
-                }
-            }
-        }
-        Ok(receiver)
-    }).with_builtin_signature("Iterator", 0);
+        super::object_create(super::new_target_prototype(&new_target, iterator_prototype)?)
+    }).with_self_allocating_constructor().with_builtin_signature("Iterator", 0);
     if let Value::Function(f) = &mut ctor {
         let mut props = f.properties.borrow_mut();
         props.define_data(JsText::Static(super::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
@@ -785,12 +814,7 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                         }
                         idx.set(i + 1);
                         let (obj, method) = &sources[i];
-                        let it_obj = method.clone().call_with_receiver(obj.clone(), &[])?;
-                        if !it_obj.is_object() {
-                            return Err(JsError::Thrown(Value::error("TypeError", "Symbol.iterator must return an object")));
-                        }
-                        let next_m = get(&it_obj, &Value::text_vec("next".encode_utf16().collect()))?;
-                        *active.borrow_mut() = Some(super::IteratorRecord::from_parts(it_obj, next_m));
+                        *active.borrow_mut() = Some(super::get_iterator_from_method(obj, method.clone())?);
                     }
                 }),
                 Box::new(move || {
@@ -802,145 +826,211 @@ fn make_iterator_intrinsics() -> (ObjectHandle, Value) {
                 }),
             )
         }).with_builtin_signature("concat", 0));
-        props.insert_hidden(js_text("zip"), Value::compiled_function(false, |_, _, args| {
-            let mut outer = get_iterator(&argument(args, 0))?;
-            let mut iters = Vec::new();
-            while let Some(item) = outer.step()? {
-                match get_iterator(&item) {
-                    Ok(it) => iters.push(Some(it)),
-                    Err(e) => {
-                        for mut it in iters.into_iter().flatten() { let _ = it.close(); }
-                        let _ = outer.close();
-                        return Err(e);
-                    }
-                }
-            }
-            let iters = Rc::new(RefCell::new(iters));
-            let iters_ret = iters.clone();
-            make_iterator_helper(
-                Box::new(move || {
-                    let mut list = iters.borrow_mut();
-                    if list.is_empty() {
-                        return Ok(super::iter_result(Value::Undefined, true));
-                    }
-                    let mut row = Vec::with_capacity(list.len());
-                    for slot in list.iter_mut() {
-                        let Some(it) = slot.as_mut() else {
-                            return Ok(super::iter_result(Value::Undefined, true));
-                        };
-                        match it.step()? {
-                            Some(v) => row.push(v),
-                            None => {
-                                *slot = None;
-                                for s in list.iter_mut() {
-                                    if let Some(mut rem) = s.take() { let _ = rem.close(); }
-                                }
-                                return Ok(super::iter_result(Value::Undefined, true));
-                            }
-                        }
-                    }
-                    Ok(super::iter_result(Value::array(row), false))
-                }),
-                Box::new(move || {
-                    for s in iters_ret.borrow_mut().iter_mut() {
-                        if let Some(mut it) = s.take() { let _ = it.close(); }
-                    }
-                    Ok(super::iter_result(Value::Undefined, true))
-                }),
-            )
-        }).with_builtin_signature("zip", 1));
-        props.insert_hidden(js_text("zipKeyed"), Value::compiled_function(false, |_, _, args| {
-            let iterables = argument(args, 0);
-            if !iterables.is_object() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Iterator.zipKeyed requires an object")));
-            }
-            let opts = argument(args, 1);
-            if !matches!(opts, Value::Undefined) && !opts.is_object() {
-                return Err(JsError::Thrown(Value::error("TypeError", "Iterator.zipKeyed options must be an object")));
-            }
-            let mut raw_keys = Vec::new();
-            if let Value::Object(h) = &iterables {
-                let b = h.borrow();
-                raw_keys.extend(b.keys(false));
-                for sym_id in b.symbol_keys(false) {
-                    raw_keys.push(Value::Symbol(sym_id));
-                }
-            }
-            let mut entries: Vec<(Value, Option<super::IteratorRecord>)> = Vec::new();
-            for k in raw_keys {
-                let v = match get(&iterables, &k) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        for (_, it) in entries {
-                            if let Some(mut it) = it { let _ = it.close(); }
-                        }
-                        return Err(e);
-                    }
-                };
-                if matches!(v, Value::Undefined) {
-                    continue;
-                }
-                match get_iterator(&v) {
-                    Ok(it) => entries.push((k, Some(it))),
-                    Err(e) => {
-                        for (_, it) in entries {
-                            if let Some(mut it) = it { let _ = it.close(); }
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            let entries = Rc::new(RefCell::new(entries));
-            let entries_ret = entries.clone();
-            make_iterator_helper(
-                Box::new(move || {
-                    let mut list = entries.borrow_mut();
-                    if list.is_empty() {
-                        return Ok(super::iter_result(Value::Undefined, true));
-                    }
-                    let obj = Value::object();
-                    if let Value::Object(h) = &obj {
-                        h.borrow_mut().prototype = None;
-                    }
-                    for i in 0..list.len() {
-                        let key = list[i].0.clone();
-                        let val = {
-                            let Some(it) = list[i].1.as_mut() else {
-                                return Ok(super::iter_result(Value::Undefined, true));
-                            };
-                            match it.step() {
-                                Ok(Some(v)) => v,
-                                Ok(None) => {
-                                    list[i].1 = None;
-                                    for (_, slot) in list.iter_mut() {
-                                        if let Some(mut rem) = slot.take() { let _ = rem.close(); }
-                                    }
-                                    return Ok(super::iter_result(Value::Undefined, true));
-                                }
-                                Err(e) => {
-                                    list[i].1 = None;
-                                    for (_, slot) in list.iter_mut() {
-                                        if let Some(mut rem) = slot.take() { let _ = rem.close(); }
-                                    }
-                                    return Err(e);
-                                }
-                            }
-                        };
-                        super::set_property(&obj, &key, val, true)?;
-                    }
-                    Ok(super::iter_result(obj, false))
-                }),
-                Box::new(move || {
-                    for (_, slot) in entries_ret.borrow_mut().iter_mut() {
-                        if let Some(mut it) = slot.take() { let _ = it.close(); }
-                    }
-                    Ok(super::iter_result(Value::Undefined, true))
-                }),
-            )
-        }).with_builtin_signature("zipKeyed", 1));
+        for (name, keyed) in [("zip", false), ("zipKeyed", true)] {
+            props.insert_hidden(js_text(name), Value::compiled_function(false, move |_, _, args| {
+                iterator_zip(args, keyed)
+            }).with_builtin_signature(name, 1));
+        }
     }
-    proto_handle.borrow_mut().insert_hidden(JsText::Static(super::CONSTRUCTOR_KEY), ctor.clone());
+    {
+        let mut proto = proto_handle.borrow_mut();
+        let attrs = PropertyAttributes { writable: false, enumerable: false, configurable: true };
+        proto.define_accessor(
+            JsText::Static(super::CONSTRUCTOR_KEY),
+            iterator_prototype_accessor(
+                Value::static_text(super::CONSTRUCTOR_KEY),
+                Value::compiled_function(false, |_, _, _| Ok(iterator_function()))
+                    .with_builtin_signature("get constructor", 0),
+                "set constructor",
+            ),
+            attrs,
+        );
+        proto.symbols.get_or_insert_with(Default::default).define_accessor(
+            SYM_TO_STRING_TAG,
+            iterator_prototype_accessor(
+                Value::Symbol(SYM_TO_STRING_TAG),
+                Value::compiled_function(false, |_, _, _| Ok(Value::Text(js_text("Iterator"))))
+                    .with_builtin_signature("get [Symbol.toStringTag]", 0),
+                "set [Symbol.toStringTag]",
+            ),
+            attrs,
+        );
+    }
     (proto_handle, ctor)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZipMode {
+    Shortest,
+    Longest,
+    Strict,
+}
+
+fn zip_options(options: Value) -> JsResult<(ZipMode, Value)> {
+    if matches!(options, Value::Undefined) {
+        return Ok((ZipMode::Shortest, Value::Undefined));
+    }
+    if !options.is_object() {
+        return Err(iterator_type_error("Iterator zip options must be an object"));
+    }
+    let mode = match get(&options, &Value::Text(js_text("mode")))? {
+        Value::Undefined => ZipMode::Shortest,
+        Value::Text(name) if name == js_text("shortest") => ZipMode::Shortest,
+        Value::Text(name) if name == js_text("longest") => ZipMode::Longest,
+        Value::Text(name) if name == js_text("strict") => ZipMode::Strict,
+        _ => return Err(iterator_type_error("Invalid iterator zip mode")),
+    };
+    let padding = if mode == ZipMode::Longest {
+        get(&options, &Value::Text(js_text("padding")))?
+    } else {
+        Value::Undefined
+    };
+    if !matches!(padding, Value::Undefined) && !padding.is_object() {
+        return Err(iterator_type_error("Iterator zip padding must be an object"));
+    }
+    Ok((mode, padding))
+}
+
+fn close_zip_iterators(iters: &mut [super::IteratorRecord]) -> JsResult<()> {
+    let mut result = Ok(());
+    for iter in iters.iter_mut().rev() {
+        result = result.and(iter.close());
+    }
+    result
+}
+
+fn collect_zip_inputs(
+    input: &Value,
+    keys: Option<&mut Vec<super::OwnedPropKey>>,
+    iters: &mut Vec<super::IteratorRecord>,
+) -> JsResult<()> {
+    if let Some(keys) = keys {
+        for key in super::collect_all_own_keys(input)? {
+            let owned_key = super::property_key(key.clone())?;
+            if !super::own_property_key(input, owned_key.as_ref())?.is_some_and(|p| p.enumerable) {
+                continue;
+            }
+            let value = get(input, &key)?;
+            if !matches!(value, Value::Undefined) {
+                iters.push(get_iterator_flattenable(&value, false)?);
+                keys.push(owned_key);
+            }
+        }
+    } else {
+        let mut outer = get_iterator(input)?;
+        while let Some(value) = outer.step()? {
+            let inner = get_iterator_flattenable(&value, false).inspect_err(|_| {
+                let _ = close_zip_iterators(iters);
+                let _ = outer.close();
+            })?;
+            iters.push(inner);
+        }
+    }
+    Ok(())
+}
+
+fn zip_padding(
+    padding: Value,
+    keys: Option<&[super::OwnedPropKey]>,
+    count: usize,
+) -> JsResult<Vec<Value>> {
+    if matches!(padding, Value::Undefined) {
+        return Ok(vec![Value::Undefined; count]);
+    }
+    if let Some(keys) = keys {
+        return keys.iter().cloned().map(|key| get(&padding, &key.into_value())).collect();
+    }
+    let mut padding = get_iterator(&padding)?;
+    let mut values = Vec::with_capacity(count);
+    while values.len() < count {
+        match padding.step()? {
+            Some(value) => values.push(value),
+            None => break,
+        }
+    }
+    padding.close()?;
+    values.resize(count, Value::Undefined);
+    Ok(values)
+}
+
+fn zip_row(
+    iters: &mut [super::IteratorRecord],
+    mode: ZipMode,
+    padding: &[Value],
+) -> JsResult<Option<Vec<Value>>> {
+    let mut row = Vec::with_capacity(iters.len());
+    let mut yielded = false;
+    for i in 0..iters.len() {
+        match iters[i].step()? {
+            Some(value) => {
+                yielded = true;
+                row.push(value);
+            }
+            None => match mode {
+                ZipMode::Longest => row.push(padding[i].clone()),
+                ZipMode::Shortest => {
+                    close_zip_iterators(iters)?;
+                    return Ok(None);
+                }
+                ZipMode::Strict => {
+                    if i == 0 {
+                        for iter in &mut iters[1..] {
+                            iter.skip()?;
+                            if !iter.done {
+                                return Err(iterator_type_error("Iterator zip inputs have different lengths"));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    return Err(iterator_type_error("Iterator zip inputs have different lengths"));
+                }
+            },
+        }
+    }
+    Ok(yielded.then_some(row))
+}
+
+fn iterator_zip(args: &[Value], keyed: bool) -> JsResult<Value> {
+    let input = argument(args, 0);
+    if !input.is_object() {
+        return Err(iterator_type_error("Iterator zip input must be an object"));
+    }
+    let (mode, padding) = zip_options(argument(args, 1))?;
+    let mut iters = Vec::new();
+    let mut keys = keyed.then(Vec::new);
+    collect_zip_inputs(&input, keys.as_mut(), &mut iters).inspect_err(|_| {
+        let _ = close_zip_iterators(&mut iters);
+    })?;
+    let padding = zip_padding(padding, keys.as_deref(), iters.len()).inspect_err(|_| {
+        let _ = close_zip_iterators(&mut iters);
+    })?;
+    let iters = Rc::new(RefCell::new(iters));
+    let iters_ret = iters.clone();
+    make_iterator_helper(
+        Box::new(move || {
+            let mut iters = iters.borrow_mut();
+            let row = zip_row(&mut iters, mode, &padding).inspect_err(|_| {
+                let _ = close_zip_iterators(&mut iters);
+            })?;
+            let Some(row) = row else {
+                return Ok(super::iter_result(Value::Undefined, true));
+            };
+            let result = if let Some(keys) = &keys {
+                let object = super::object_create(Value::Null)?;
+                for (key, value) in keys.iter().cloned().zip(row) {
+                    super::create_data_property_or_throw(&object, key, value)?;
+                }
+                object
+            } else {
+                Value::array(row)
+            };
+            Ok(super::iter_result(result, false))
+        }),
+        Box::new(move || {
+            close_zip_iterators(&mut iters_ret.borrow_mut())?;
+            Ok(super::iter_result(Value::Undefined, true))
+        }),
+    )
 }
 
 type DisposableResources = Rc<RefCell<Vec<Option<DisposableResource>>>>;
