@@ -329,3 +329,35 @@ stopped during lowering. The fixture matched Node in both native modes,
 including when a getter deletes or hides a later property, an existing
 setter receives a value on a non-extensible target, and an invalid
 descriptor prevents applying earlier descriptors.
+
+## Broad native AOT ECMAScript conformance (`feat/ecmascript-native-aot-26`)
+
+Subsystem sweeps against Test262 revision `d13898713a32f2078d86b3248e03c3dd5bd8fbcd`
+with `--native-harness` (excluding `annexB` and `intl402`):
+
+- **100.0% subsystems**: `built-ins/Temporal/*` (`9,252 / 9,252`),
+  `built-ins/Math/*` (`654 / 654`), `built-ins/JSON/*` (`332 / 332`),
+  `built-ins/Error/*` (`186 / 186`), `built-ins/Date/*` (`1,220 / 1,220`),
+  `built-ins/ArrayBuffer/*` (`442 / 442`), `built-ins/SharedArrayBuffer/*` (`208 / 208`),
+  `built-ins/DisposableStack/*` (`186 / 186`), `built-ins/AsyncDisposableStack/*` (`208 / 208`),
+  `built-ins/WeakRef/*` (`58 / 58`), `built-ins/WeakSet/*` (`170 / 170`),
+  `built-ins/Array/fromAsync/*` (`186 / 186`), `built-ins/encodeURI*`,
+  `built-ins/isFinite/*`, `built-ins/isNaN/*`, `built-ins/parseFloat/*`,
+  `built-ins/TypedArray/prototype/{copyWithin,subarray}/*`,
+  `built-ins/String/prototype/{codePointAt,localeCompare,matchAll}/*`,
+  `language/computed-property-names/class/*` (`58 / 58`), and
+  `language/statements/for-await-of/*`.
+- **High-coverage subsystems**: `built-ins/WeakMap/*` (`279 / 281`, 0 failures),
+  `built-ins/String/*` (`98.0%`), `built-ins/TypedArrayConstructors/*` (`97.1%`),
+  `built-ins/RegExp/*` (`97.1%`), `built-ins/Promise/*` (`97.0%`),
+  `built-ins/Map/*` (`96.5%`), `built-ins/DataView/*` (`96.4%`),
+  `built-ins/Number/*` (`95.9%`), `built-ins/Set/*` (`94.2%`),
+  `built-ins/Proxy/*` (`92.1%`), `language/expressions/assignment/*` (`96.8%`),
+  `language/expressions/compound-assignment/*` (`96.3%`, 0 failures),
+  `language/expressions/logical-assignment/*` (`95.7%`),
+  `language/expressions/class/*` (`95.7%`), `language/statements/class/*` (`95.2%`),
+  `language/statements/for-of/*` (`95.4%`).
+- **Remaining profile boundaries**: multi-agent `$262.agent` worker tests in
+  `built-ins/Atomics/{wait,waitAsync,notify}`, legacy `new Function(...)` tests
+  outside `built-ins/Function/constructor/`, and Stage 3/4 syntax (`decorators`,
+  `import.defer`, `import.source`) rejected by `boa_parser 0.22.0`.
