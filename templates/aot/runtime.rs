@@ -187,6 +187,7 @@ pub struct Callable {
     allocates_receiver: bool,
     generator_kind: Option<bool>,
     bound_target: Option<Value>,
+    error_realm: Option<ErrorRealm>,
 }
 
 const PROTOTYPE_KEY: &[u16] = &[112, 114, 111, 116, 111, 116, 121, 112, 101];
@@ -534,7 +535,7 @@ thread_local! {
         let constructor = make_object_constructor(&prototype);
         (prototype, constructor)
     };
-    static ERROR_INTRINSICS: HashMap<&'static str, Value> = make_error_intrinsics();
+    static ERROR_INTRINSICS: HashMap<&'static str, Value> = make_error_intrinsics().0;
     static ARRAY_CONSTRUCTOR: Value = make_array_constructor();
     static MATH_OBJECT: Value = make_math_object();
     static ARRAY_PROTOTYPE: ObjectHandle = {
@@ -596,7 +597,7 @@ thread_local! {
         }
     }).with_builtin_signature("toString", 0);
     static ARRAYS_JOINING: RefCell<Vec<ArrayHandle>> = const { RefCell::new(Vec::new()) };
-    static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics();
+    static FUNCTION_INTRINSICS: (Value, Value) = make_function_intrinsics(None);
     static NUMBER_FUNCTION: Value = {
         let constructor = primitive_constructor("Number", Value::Number(0.0), |value| {
             let prim = to_primitive(value.clone(), Some("number"))?;
@@ -1248,6 +1249,7 @@ impl Value {
             allocates_receiver: false,
             generator_kind: None,
             bound_target: None,
+            error_realm: None,
         }))
     }
 
@@ -2637,7 +2639,7 @@ fn function_prototype() -> Value {
     FUNCTION_INTRINSICS.with(|intrinsics| intrinsics.1.clone())
 }
 
-fn make_function_intrinsics() -> (Value, Value) {
+fn make_function_intrinsics(error_realm: Option<ErrorRealm>) -> (Value, Value) {
     let prototype = Value::Function(Rc::new(Callable {
         body: Box::new(|_, _, _| Ok(Value::Undefined)),
         properties: RefCell::default(),
@@ -2648,11 +2650,13 @@ fn make_function_intrinsics() -> (Value, Value) {
         allocates_receiver: false,
         generator_kind: None,
         bound_target: None,
+        error_realm: None,
     })).with_builtin_signature("", 0);
     let mut properties = ObjectStorage::default();
     properties.insert_hidden(JsText::Static(PROTOTYPE_KEY), prototype.clone());
+    let function_realm = error_realm.clone();
     let constructor = Value::Function(Rc::new(Callable {
-        body: Box::new(|_, new_target, args| {
+        body: Box::new(move |_, new_target, args| {
             let mut empty_source = true;
             for arg in args {
                 let text = to_string(arg.clone())?.primitive_text()?;
@@ -2662,8 +2666,11 @@ fn make_function_intrinsics() -> (Value, Value) {
             if !empty_source || args.len() > 2 {
                 return Err("runtime-created JavaScript source is outside the native subset".into());
             }
-            let function = Value::compiled_function(true, |_, _, _| Ok(Value::Undefined))
+            let mut function = Value::compiled_function(true, |_, _, _| Ok(Value::Undefined))
                 .with_builtin_signature("anonymous", 0);
+            if let Value::Function(function) = &mut function {
+                Rc::get_mut(function).unwrap().error_realm = function_realm.clone();
+            }
             if !matches!(new_target, Value::Undefined) {
                 let parent = new_target_prototype(&new_target, function_prototype)?;
                 set_prototype_of(function.clone(), parent)?;
@@ -2678,6 +2685,7 @@ fn make_function_intrinsics() -> (Value, Value) {
         allocates_receiver: true,
         generator_kind: None,
         bound_target: None,
+        error_realm,
     })).with_builtin_signature("Function", 1);
     if let Value::Function(function) = &prototype {
         let mut properties = function.properties.borrow_mut();
@@ -2753,6 +2761,7 @@ fn make_function_intrinsics() -> (Value, Value) {
                 allocates_receiver: false,
                 generator_kind: None,
                 bound_target: Some(receiver),
+                error_realm: None,
             }));
             Ok(bound
                 .with_function_length(bound_len)
@@ -2788,18 +2797,46 @@ pub fn error_constructor(name: &'static str) -> Value {
 
 const ERROR_NAMES: [&str; 7] = ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"];
 
-fn make_error_intrinsics() -> HashMap<&'static str, Value> {
+type ErrorRealm = Rc<HashMap<&'static str, Value>>;
+
+fn function_error_realm(mut constructor: Value) -> JsResult<Option<ErrorRealm>> {
+    loop {
+        constructor = match constructor {
+            Value::Proxy(proxy) => proxy.parts()?.0,
+            Value::Function(function) => match &function.bound_target {
+                Some(target) => target.clone(),
+                None => return Ok(function.error_realm.clone()),
+            },
+            _ => return Ok(None),
+        };
+    }
+}
+
+fn make_error_intrinsics() -> (HashMap<&'static str, Value>, ErrorRealm) {
     let mut intrinsics = HashMap::new();
-    let mut base_prototype = None;
+    let mut prototypes = HashMap::new();
     for name in ERROR_NAMES {
-        let parent = base_prototype.clone().unwrap_or_else(|| OBJECT_INTRINSICS.with(|(prototype, _)| prototype.clone()));
-        let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(Value::Object(parent)), ..ObjectStorage::default() }));
-        let default_prototype = Value::Object(prototype.clone());
+        let parent = prototypes.get("Error").cloned().unwrap_or_else(object_prototype);
+        let prototype = Rc::new(RefCell::new(ObjectStorage { prototype: Some(parent), ..ObjectStorage::default() }));
+        prototypes.insert(name, Value::Object(prototype));
+    }
+    let realm = Rc::new(prototypes);
+    for name in ERROR_NAMES {
+        let default_prototype = realm[name].clone();
+        let Value::Object(prototype) = default_prototype.clone() else { unreachable!() };
         let body = move |_: Value, new_target: Value, args: &[Value]| {
             let prototype = if matches!(new_target, Value::Undefined) {
                 default_prototype.clone()
             } else {
-                new_target_prototype(&new_target, || default_prototype.clone())?
+                let candidate = get(&new_target, &Value::static_text(PROTOTYPE_KEY))?;
+                if candidate.is_object() {
+                    candidate
+                } else {
+                    match function_error_realm(new_target)? {
+                        Some(realm) => realm[name].clone(),
+                        None => error_prototype(name),
+                    }
+                }
             };
             let message = match args.first() {
                 None | Some(Value::Undefined) => None,
@@ -2834,6 +2871,7 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             allocates_receiver: true,
             generator_kind: None,
             bound_target: None,
+            error_realm: Some(realm.clone()),
         }));
         {
             let mut storage = prototype.borrow_mut();
@@ -2841,6 +2879,8 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
             storage.insert_hidden(JsText::Static(NAME_KEY), name_value);
             storage.insert_hidden(JsText::Static(MESSAGE_KEY), Value::static_text(&[]));
             if name == "Error" {
+                let home = Value::Object(prototype.clone());
+                let type_error_prototype = realm["TypeError"].clone();
                 storage.insert_hidden(JsText::Static(TOSTRING_KEY),
                     Value::compiled_function(false, |receiver, _, _| error_to_string(receiver))
                         .with_builtin_signature("toString", 0));
@@ -2856,26 +2896,22 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
                                 _ => Value::Undefined,
                             })
                         }).with_builtin_signature("get stack", 0),
-                        setter: Value::compiled_function(false, |receiver, _, args| {
+                        setter: Value::compiled_function(false, move |receiver, _, args| {
+                            let type_error = |message: &str| JsError::Thrown(create_error_with_prototype(
+                                "TypeError", type_error_prototype.clone(),
+                                Some(Value::text_vec(message.encode_utf16().collect())), None,
+                            ));
                             let value = argument(args, 0);
                             if !receiver.is_object() || !matches!(value, Value::Text(_)) {
-                                return Err(JsError::Thrown(Value::error("TypeError", "Error.prototype.stack requires an object receiver and a string value")));
+                                return Err(type_error("Error.prototype.stack requires an object receiver and a string value"));
                             }
-                            let error = error_constructor("Error");
-                            let prototype = get(&error, &Value::static_text(PROTOTYPE_KEY))?;
-                            if receiver.equals(&prototype) {
-                                return Err(JsError::Thrown(Value::error("TypeError", "Cannot assign to Error.prototype.stack")));
+                            if same_value(&receiver, &home) {
+                                return Err(type_error("Cannot assign to Error.prototype.stack"));
                             }
                             if own_property(&receiver, STACK_KEY)?.is_some() {
                                 set_property(&receiver, &Value::static_text(STACK_KEY), value, true)?;
                             } else {
-                                apply_property_update(&receiver, OwnedPropKey::Text(JsText::Static(STACK_KEY)), PropertyUpdate {
-                                    value: Some(value),
-                                    writable: Some(true),
-                                    enumerable: Some(true),
-                                    configurable: Some(true),
-                                    ..Default::default()
-                                })?;
+                                create_data_property_or_throw(&receiver, OwnedPropKey::Text(JsText::Static(STACK_KEY)), value)?;
                             }
                             Ok(Value::Undefined)
                         }).with_builtin_signature("set stack", 1),
@@ -2884,12 +2920,9 @@ fn make_error_intrinsics() -> HashMap<&'static str, Value> {
                 );
             }
         }
-        if name == "Error" {
-            base_prototype = Some(prototype);
-        }
         intrinsics.insert(name, constructor);
     }
-    intrinsics
+    (intrinsics, realm)
 }
 
 fn create_error(name: &'static str, message: Option<Value>, cause: Option<Value>) -> Value {
@@ -4260,7 +4293,11 @@ fn define_data_property_or_throw(target: &Value, index: usize, value: Value) -> 
         array.set(index, value)?;
         return Ok(());
     }
-    apply_property_update(target, property_key(Value::Number(index as f64))?, PropertyUpdate {
+    create_data_property_or_throw(target, property_key(Value::Number(index as f64))?, value)
+}
+
+fn create_data_property_or_throw(target: &Value, key: OwnedPropKey, value: Value) -> JsResult<()> {
+    apply_property_update(target, key, PropertyUpdate {
         value: Some(value),
         writable: Some(true),
         enumerable: Some(true),
@@ -8061,6 +8098,7 @@ pub fn class_constructor(
             allocates_receiver: derived,
             generator_kind: None,
             bound_target: None,
+            error_realm: None,
         }
     })).with_function_length(length).with_function_name(Value::static_text(&[]));
     if let Value::Function(f) = &ctor {
@@ -8132,14 +8170,7 @@ pub fn define_class_method(target: &Value, key: OwnedPropKey, method: Value, acc
 }
 
 pub fn define_class_field(target: &Value, key: OwnedPropKey, value: Value) -> JsResult<()> {
-    apply_property_update(target, key, PropertyUpdate {
-        value: Some(value),
-        writable: Some(true),
-        enumerable: Some(true),
-        configurable: Some(true),
-        getter: None,
-        setter: None,
-    })
+    create_data_property_or_throw(target, key, value)
 }
 
 pub fn test262_object() -> Value {
@@ -8164,7 +8195,8 @@ pub fn test262_object() -> Value {
                 gs.insert_hidden(js_k("globalThis"), g.clone());
                 gs.insert_hidden(js_k("Object"), object_function());
                 gs.insert_hidden(js_k("Array"), array_function());
-                gs.insert_hidden(js_k("Function"), function_constructor());
+                let (errors, error_realm) = make_error_intrinsics();
+                gs.insert_hidden(js_k("Function"), make_function_intrinsics(Some(error_realm)).0);
                 gs.insert_hidden(js_k("Proxy"), proxy_function());
                 gs.insert_hidden(js_k("Reflect"), reflect_object());
                 gs.insert_hidden(js_k("Number"), number_function());
@@ -8189,7 +8221,6 @@ pub fn test262_object() -> Value {
                 }
                 gs.insert_hidden(js_k("ArrayBuffer"), typed_array::array_buffer_function());
                 gs.insert_hidden(js_k("SharedArrayBuffer"), typed_array::shared_array_buffer_function());
-                let errors = make_error_intrinsics();
                 for name in ERROR_NAMES {
                     gs.insert_hidden(js_k(name), errors[name].clone());
                 }
@@ -8923,6 +8954,28 @@ fn install_string_statics(properties: &mut ObjectStorage) {
     }).with_builtin_signature("raw", 1));
 }
 
+fn normalize_utf16(input: &[u16], normalize: impl for<'a> Fn(&'a [u16]) -> std::borrow::Cow<'a, [u16]>) -> Vec<u16> {
+    // Unpaired surrogates are preserved and separate normalization runs.
+    let mut output = Vec::with_capacity(input.len());
+    let mut start = 0;
+    let mut index = 0;
+    while index < input.len() {
+        let unit = input[index];
+        if matches!(unit, 0xd800..=0xdbff) && matches!(input.get(index + 1), Some(0xdc00..=0xdfff)) {
+            index += 2;
+            continue;
+        }
+        if matches!(unit, 0xd800..=0xdfff) {
+            output.extend_from_slice(&normalize(&input[start..index]));
+            output.push(unit);
+            start = index + 1;
+        }
+        index += 1;
+    }
+    output.extend_from_slice(&normalize(&input[start..]));
+    output
+}
+
 fn is_regexp(value: &Value) -> JsResult<bool> {
     if !value.is_object() {
         return Ok(false);
@@ -9117,7 +9170,10 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
     p.insert_hidden(js("localeCompare"), Value::compiled_function(false, move |r, _, args| {
         let s = str_this(r)?;
         let other = to_string(argument(args, 0))?.primitive_text()?;
-        let result = match s.cmp(&other) {
+        use icu_normalizer::ComposingNormalizerBorrowed;
+        let normalize: for<'a> fn(&'a [u16]) -> std::borrow::Cow<'a, [u16]> =
+            |input| ComposingNormalizerBorrowed::new_nfc().normalize_utf16(input);
+        let result = match normalize_utf16(&s, normalize).cmp(&normalize_utf16(&other, normalize)) {
             std::cmp::Ordering::Less => -1.0,
             std::cmp::Ordering::Equal => 0.0,
             std::cmp::Ordering::Greater => 1.0,
@@ -9205,25 +9261,7 @@ fn install_extra_string_methods(p: &mut ObjectStorage) {
             "NFKD" => |input| DecomposingNormalizerBorrowed::new_nfkd().normalize_utf16(input),
             _ => return Err(JsError::Thrown(Value::error("RangeError", "Invalid Unicode normalization form"))),
         };
-        // Unpaired surrogates are preserved and separate normalization runs.
-        let mut output = Vec::with_capacity(input.len());
-        let mut start = 0;
-        let mut index = 0;
-        while index < input.len() {
-            let unit = input[index];
-            if matches!(unit, 0xd800..=0xdbff) && matches!(input.get(index + 1), Some(0xdc00..=0xdfff)) {
-                index += 2;
-                continue;
-            }
-            if matches!(unit, 0xd800..=0xdfff) {
-                output.extend_from_slice(&normalize(&input[start..index]));
-                output.push(unit);
-                start = index + 1;
-            }
-            index += 1;
-        }
-        output.extend_from_slice(&normalize(&input[start..]));
-        Ok(Value::text_vec(output))
+        Ok(Value::text_vec(normalize_utf16(&input, normalize)))
     }).with_builtin_signature("normalize", 0));
 
     p.insert_hidden(js("match"), Value::compiled_function(false, move |r, _, args| {

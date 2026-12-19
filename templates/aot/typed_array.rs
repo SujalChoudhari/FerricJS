@@ -410,14 +410,17 @@ fn resize_buffer_bytes(bytes: &mut Vec<u8>, length: usize) -> JsResult<()> {
 
 fn allocate_buffer(
     length: usize,
-    max_byte_length: Option<usize>,
+    max_byte_length: Option<u64>,
     shared: bool,
     immutable: bool,
     prototype: Value,
 ) -> JsResult<Value> {
+    if max_byte_length.is_some_and(|max| max > MAX_BUFFER_BYTES as u64) {
+        return Err(buffer_range_error("ArrayBuffer exceeds the allocation limit"));
+    }
     let mut bytes = Vec::new();
     resize_buffer_bytes(&mut bytes, length)?;
-    Ok(buffer_from_bytes(bytes, max_byte_length, shared, immutable, prototype))
+    Ok(buffer_from_bytes(bytes, max_byte_length.map(|max| max as usize), shared, immutable, prototype))
 }
 
 fn buffer_from_bytes(
@@ -831,13 +834,13 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
         if matches!(new_target, Value::Undefined) {
             return Err(JsError::Thrown(Value::error("TypeError", format!("Constructor {name} requires 'new'"))));
         }
-        let byte_len = super::to_index(&argument(args, 0))? as usize;
+        let byte_len = super::to_index(&argument(args, 0))?;
         let max_byte_length = if let Some(opts) = args.get(1).filter(|o| o.is_object()) {
             let max_val = get(opts, &Value::text_vec("maxByteLength".encode_utf16().collect()))?;
             if matches!(max_val, Value::Undefined) {
                 None
             } else {
-                let max_len = super::to_index(&max_val)? as usize;
+                let max_len = super::to_index(&max_val)?;
                 if byte_len > max_len {
                     return Err(JsError::Thrown(Value::error("RangeError", "byteLength exceeds maxByteLength")));
                 }
@@ -852,6 +855,8 @@ fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value) {
         } else {
             array_buffer_prototype()
         };
+        let byte_len = usize::try_from(byte_len)
+            .map_err(|_| buffer_range_error("ArrayBuffer exceeds the allocation limit"))?;
         allocate_buffer(byte_len, max_byte_length, shared, false, prototype)
     }).with_self_allocating_constructor().with_builtin_signature(name, 1);
 
@@ -1702,6 +1707,7 @@ fn make_typed_array_ctor(kind: TypedArrayKind) -> (ObjectHandle, Value) {
         allocates_receiver: false,
         generator_kind: None,
         bound_target: None,
+        error_realm: None,
     })).with_builtin_signature(kind.name(), 3);
 
     if let Value::Function(function) = &mut ctor {
