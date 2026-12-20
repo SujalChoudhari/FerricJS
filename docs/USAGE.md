@@ -43,93 +43,23 @@ cargo build --locked --bin shipment
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
 
-## 2. Direct AOT JavaScript Subset
+## 2. Direct AOT and hybrid compatibility
 
-The default direct compiler produces standalone Rust binaries with **zero Boa engine dependency**:
+Direct builds use Boa at build time to parse JavaScript. The generated program uses FerricJS’s runtime. The parser ships only when a hybrid build needs to parse JavaScript at runtime.
 
-- **Bindings & Control Flow**: `let`, `const`, named functions and recursion, `for`, `while`, `break`, `continue`, `if`/`else`, ternary `?:`, short-circuiting `&&`/`||`.
-- **Operators**: arithmetic (`+`, `-`, `*`, `/`, `%`, `**`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`), `++`/`--` (locals and array elements), compound assignments (`+=`, `-=`, `*=`, `%=`, `|=`, `^=`, `&=`, etc.).
-- **Builtins & Methods**:
-  - `Math.{abs, floor, ceil, trunc, round, sqrt, pow, imul, min, max}`
-  - `Number(...)`, `parseInt(...)`, `String(...)`, `String.fromCharCode(...)`, `Object.keys(...)`, `new Array(n)`
-  - Array methods: `push`, `pop`, `shift`, `slice`, `fill`, `join`, `reverse`, `indexOf`, `includes`
-  - String methods: `length`, `trim`, `split`, `charCodeAt`, `charAt`, `slice`, `substring`, `indexOf`, `startsWith`, `endsWith`, `includes`, `replaceAll`
-  - Host helpers: `readText()` (reads first CLI file path or stdin), `performance.now()`, `console.log(...)`
+| Area | Supported features |
+| --- | --- |
+| Language | Lexical bindings, closures, default and rest parameters, classes and private fields, generators, async functions, and `try` / `catch` / `finally` |
+| Objects and collections | Prototypes, data and accessor properties, sparse arrays, Proxy / Reflect, Map / Set, and weak collections |
+| Built-ins | Math, JSON, Date, RegExp, BigInt, Promise, Temporal, typed arrays, ArrayBuffer and DataView |
+| Modules | Relative ES module graphs, live bindings, re-exports, cycles, top-level await, and dynamic imports within the compiled graph |
+| Standalone host | `console.log`, `performance.now()`, and `readText()` for the first file argument or stdin |
 
-Native function declarations, arrow functions, and anonymous function expressions can capture lexical
-bindings, including later declarations in the same scope. Reading those
-bindings before initialization throws a catchable ReferenceError. Closures share mutable captures, and a lexical
-`for` loop creates a new captured binding for each iteration. These programs
-use the general native lowering. Simple identifier parameters support default
-expressions and rest arrays. Defaults are evaluated left to right when their
-arguments are missing or `undefined`. Named function expressions, block-level
-function declarations and destructured parameters remain outside this subset.
-A call such as `object.method()` passes the object as `this`, including for
-computed names and inherited methods. Arrows capture the enclosing `this`.
-A bare strict call receives `undefined`. A bare sloppy call receives the
-same native global object as `globalThis`. The global object and boxed
-primitive prototypes currently expose a subset of standard properties.
-Explicit throws preserve their JavaScript values across calls and can be
-handled by native `try`, `catch`, and `finally`.
+These features have varying conformance coverage. See the [pinned Test262 results](../tests/conformance/baseline.md) for the measured cases. `shipment check` validates syntax and applicable module links. Use `shipment build --aot-only` to verify that the program can build directly.
 
-Ordinary functions can be called with `new`. The resulting object uses the
-constructor's `prototype` when it is an ordinary object, and an explicit
-object return replaces the constructed receiver. `new.target` is available
-inside functions and captured by nested arrows. `instanceof` follows ordinary
-prototype chains. Object literals support ordinary and async method syntax
-with dynamic receivers. Classes, `super`, and exotic prototype chains
-remain pending.
+When source such as `eval` or `new Function` requires runtime parsing, the default build can bundle FerricVM and `boa_parser`. `--aot-only` disallows the VM. Use `--vm` to request the VM explicitly or `--embedded` to package the source with Boa. The build output reports which execution path it used.
 
-Callable values share `Function.prototype`. The prototype provides
-`.call(receiver, ...args)` and `.apply(receiver, arrayLike)`, and its
-constructor link is available for reflection. Ordinary objects can
-inherit from callable prototypes. `new String(value)` creates a wrapper
-with indexed characters, a read-only length, and room for own properties.
-Runtime-created JavaScript through direct/indirect `eval` and `Function` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction` automatically bundles `FerricVM` (+ `boa_parser`) alongside native AOT with a build-time warning (pass `--aot-only` to forbid bundling the VM/parser, or `--vm` to force `FerricVM` — e.g. for precompiled `function*` / `async function*` without shipping `boa_parser`).
-
-For runtime `import(specifier)` in `.mjs` builds (when not `--aot-only`):
-- Precompiled modules in the static graph are checked first (preserving singleton module identity).
-- On a miss, `FerricVM` resolves relative `./` and `../` paths from the referrer on disk, caches by canonical path, and evaluates `.js` / `.mjs` modules (supporting static `import`, `export const`/`let`/`function`/`default`, and top-level `await`), propagating `TypeError` / `SyntaxError` rejections as Promise rejections.
-
-The direct runtime provides `Object.prototype.toString`, generic `Array.prototype.map` for
-arrays and ordinary array-like objects, and compact `JSON.stringify`
-for native values. JSON replacers and indentation are pending.
-
-The native runtime provides `Error`, `EvalError`, `RangeError`,
-`ReferenceError`, `SyntaxError`, `TypeError`, and `URIError`. They support
-calls and construction, prototype identity, optional messages and causes,
-and `Error.isError`. A runtime-generated error uses the same constructor
-as the equivalent error created by JavaScript. Aggregate errors and
-error subclasses remain pending.
-
-A `.mjs` entry can also use direct compilation with static relative imports.
-The compiler links live named and default bindings, star re-exports, and
-namespace objects before evaluating the modules. Top-level await suspends dependent
-modules while independent dependencies can run, including in cyclic
-graphs. A rejected async module prevents its dependents from evaluating.
-The standalone process reports a pending module error if its native job
-queue drains before the entry module settles.
-
-Inside a directly compiled module, `import(specifier)` loads targets from the
-precompiled graph. Relative string literals add their linkable target and
-its dependencies at build time. Computed strings can select a target
-already in the graph. An unavailable target rejects with a `TypeError`.
-Repeated imports share the same namespace, live exports, and evaluation
-result. Import attributes and runtime loading of new source are outside
-this path.
-
-Ordinary objects support inherited data-property reads, `Object.create`,
-`Object.getPrototypeOf`, `Object.setPrototypeOf`, and own-property checks.
-Explicit prototype objects must be ordinary objects or null. Accessors and
-the full set of built-in prototypes remain outside the direct subset.
-
-Direct builds support async function declarations, async arrows, and
-anonymous async function expressions. Calling one runs the body to its first
-`await` or completion. Resumptions and Promise callbacks run in FIFO jobs.
-The standalone driver drains those jobs after the entry finishes. The native
-Promise subset includes construction, `resolve`, `reject`, `then`, and
-`catch`. Host rejection reporting and browser event integration remain
-outside this direct subset.
+For a direct build, relative literal `import()` targets can be included at build time and computed specifiers can select a target in the included graph. Hybrid module builds can also resolve supported relative modules from disk. Browser DOM, Node.js APIs and package resolution are outside the standalone host.
 
 ## 3. Standalone Embedded Modules & Rust Crate FFI
 
@@ -157,4 +87,4 @@ evaluate_script(&mut context, "setTimeout(() => console.log('tick'), 0);", Path:
 event_loop.run_until_idle(&mut context)?;
 ```
 
-See [examples/browser_embed.rs](file:///tmp/ferricjs-aoc/examples/browser_embed.rs) and [tests/browser_host.rs](file:///tmp/ferricjs-aoc/tests/browser_host.rs) (including a headless timer-driven Game of Life test).
+See [examples/browser_embed.rs](../examples/browser_embed.rs) and [tests/browser_host.rs](../tests/browser_host.rs) (including a headless timer-driven Game of Life test).

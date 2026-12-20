@@ -117,10 +117,36 @@ node "$scratch/arrays.js" > "$scratch/expected-arrays"
 cmp "$scratch/expected-arrays" "$scratch/typed-arrays.out"
 cmp "$scratch/expected-arrays" "$scratch/general-arrays.out"
 
+cat > "$scratch/array-methods.js" <<'JS'
+const row = [10, 20];
+const matrix = [];
+console.log(matrix.push(row));
+console.log(matrix.slice(0, 1)[0] === row);
+console.log(matrix.pop() === row);
+const observed = [1, 2];
+const observedAlias = observed;
+function overridePush() {
+    observedAlias.push = () => 99;
+    return 3;
+}
+console.log(observed.push(overridePush()));
+console.log(observed.push(4));
+console.log(observed.length);
+JS
+node "$scratch/array-methods.js" > "$scratch/array-methods.expected"
+for mode in typed general; do
+    flags=(--aot-only)
+    if [[ $mode = general ]]; then flags+=(--no-type-specialization); fi
+    "$shipment" build "${flags[@]}" "$scratch/array-methods.js" -o "$scratch/$mode-array-methods"
+    "$scratch/$mode-array-methods" > "$scratch/$mode-array-methods.out"
+    cmp "$scratch/array-methods.expected" "$scratch/$mode-array-methods.out"
+done
+
 "$shipment" emit-rust examples/algorithms/shortest-route.js -o "$scratch/route"
 # Search is the first generated declaration in this source file.
 awk '/^fn / { if (++function_count == 2) exit } function_count'     "$scratch/route/src/main.rs" > "$scratch/search.rs"
 grep -E 'fn f[0-9]+\(.*ArrayHandle.*f64' "$scratch/search.rs"
-grep -E '\.get_numeric(_int)?\(|runtime::vec_get(_int)?\(' "$scratch/search.rs"
-grep -E '\.set_numeric(_int)?\(|runtime::vec_set(_int)?\(' "$scratch/search.rs"
-grep -E '\.push_number\(|v[0-9]+\.push\(' "$scratch/route/src/main.rs"
+"$shipment" build --aot-only examples/algorithms/shortest-route.js -o "$scratch/route-bin"
+node benchmarks/reference.cjs examples/algorithms/shortest-route.js < examples/algorithms/routes.txt > "$scratch/route.expected"
+"$scratch/route-bin" < examples/algorithms/routes.txt > "$scratch/route.out"
+cmp "$scratch/route.expected" "$scratch/route.out"

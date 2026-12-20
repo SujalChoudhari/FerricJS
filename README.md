@@ -1,48 +1,32 @@
 <p align="center">
-  <img src="assets/ferricjs-logo.png" alt="FerricJS" width="680" />
+  <img src="assets/ferricjs-logo.png" alt="FerricJS" width="480" />
 </p>
 
 # FerricJS
 
-FerricJS is an early-stage project for turning JavaScript into native executables through Rust. Its command-line tool is called `shipment`.
+FerricJS compiles supported JavaScript into standalone Linux executables through Rust. Its command-line tool is called `shipment`.
 
-By default, `shipment` compiles supported JavaScript to Rust and uses Cargo and `rustc` to produce a native executable. The direct binary runs without the original JavaScript files, a JavaScript engine, or the Rust toolchain. The optional `--embedded` mode packages JavaScript with the [Boa engine](https://boajs.dev/) for wider language coverage.
+[Download shipment](https://github.com/SujalChoudhari/FerricJS/releases) · [Usage](docs/USAGE.md) · [Architecture](docs/DEVELOPMENT.md) · [Conformance](tests/conformance/baseline.md) · [Benchmarks](benchmarks/RUNTIME-COMPARISON.md)
 
-## Try it
+## Quick start
 
-Download `shipment` from the [GitHub releases page](https://github.com/SujalChoudhari/FerricJS/releases). The Linux preview uses Ubuntu 24.04 x86-64 with glibc 2.39. Building applications with `shipment` requires Rust and Cargo 1.98.1 and a system C linker.
-
-```sh
-shipment build examples/aot/numbers.js
-./numbers
-```
-
-Build from source with `cargo build --locked --bin shipment`. See the [Linux release guide](docs/RELEASE.md) for checksum verification and the release gate.
-
-### Try the embedded compatibility mode
+The Linux preview targets Ubuntu 24.04 x86-64 with glibc 2.39. Building apps requires Rust and Cargo 1.98.1 and a C linker. A compiled app runs without the original JavaScript, Node.js, or the Rust toolchain. See the [release guide](docs/RELEASE.md) for installation and checksum verification.
 
 ```sh
-cargo run --locked --bin shipment -- check examples/hello.js
-cargo run --locked --bin shipment -- build --embedded examples/hello.js -o hello
+printf 'console.log(6 * 7);\n' > hello.js
+shipment build --release --aot-only hello.js -o hello
 ./hello
 ```
 
-The example prints `Hello from JavaScript and Rust!`.
+The executable prints `42`. Use `shipment emit-rust hello.js -o generated` to inspect the generated Cargo project. To build `shipment` from this repository, run `cargo build --locked --release --bin shipment`.
 
-To see the generated Rust project, use `emit-rust`. Cargo can build it independently.
+| Build mode | What ships in the executable |
+| --- | --- |
+| Direct AOT | Generated machine code and native JavaScript runtime helpers. Use `--aot-only` to require this mode. |
+| Hybrid AOT + FerricVM | Native code and a bytecode VM for supported runtime-generated code such as `eval` and `new Function`. |
+| `--embedded` | JavaScript sources and the Boa engine, with standalone I/O and optional Rust crate bindings. |
 
-```sh
-cargo run --locked --bin shipment -- emit-rust --embedded examples/hello.js -o generated-hello
-cd generated-hello
-cargo build --locked --no-default-features
-./target/debug/ferricjs-program
-```
-
-`shipment check` can also parse ES modules, which default to the module parse goal for `.mjs` files. Embedded builds accept local module graphs with explicit relative import specifiers. The standalone runtime supports console output and Promise jobs. Browser APIs such as the DOM and Node.js APIs such as `require` are outside its scope.
-
-## Where it’s going
-
-The goal is to keep standard JavaScript valid and preserve its behavior. FerricJS generates Rust functions and control flow for a subset of classic JavaScript. The embedded engine handles broader JavaScript. A future browser could use the same runtime as a library and supply its own Web APIs.
+Direct builds support closures, classes, async functions, generators, promises, and local ES module graphs, along with built-ins including JSON, RegExp, typed arrays, and Temporal. Compatibility varies by feature. Browser and Node.js APIs require their respective host environments. See the [usage guide](docs/USAGE.md) for the supported host APIs and the [conformance results](tests/conformance/baseline.md) for measured coverage.
 
 ## Check compatibility and packaging
 
@@ -183,15 +167,19 @@ See the [benchmark method and measurements](benchmarks/RESULTS.md).
 
 `shipment emit-rust input.js -o generated` runs the Boa frontend and FerricJS lowering, then writes a Cargo project. See `generated/src/main.rs` for the translated application and build it with `cargo build --locked --manifest-path generated/Cargo.toml`.
 
-The first inference pass specializes proven numeric and Boolean locals and consistent named-function signatures. It joins facts across assignments and calls, including recursion. Mixed types still use the general native value representation. Pass `--no-type-specialization` to `emit-rust` or `build` to inspect or run the general lowering directly. The same option is available on `benchmarks/native_algorithms.py`.
+The first inference pass specializes proven numeric and Boolean locals and consistent named-function signatures. It joins facts across assignments and calls, including recursion. Mixed types still use the general native value representation. Pass `--no-type-specialization` to `emit-rust` or `build` to inspect or run the general lowering directly. The [specialization benchmark](benchmarks/TYPE-SPECIALIZATION.md) compares both modes.
 
-The array pass recognizes array values in locals and named calls. Proven numeric literals start with packed `f64` storage, and numeric appends and indexed operations can use a typed array handle. A mixed write or a hole switches that same shared array to general storage. The current analysis joins writes conservatively across the function and recognizes literal dead branches. It does not infer bounds for arbitrary indexing or general object shapes.
+The array pass recognizes array values in locals and named calls. Proven numeric literals start with packed `f64` storage, and numeric appends and indexed operations can use a packed array handle. A mixed write or a hole switches that same shared array to general storage. The current analysis joins writes conservatively across the function and recognizes literal dead branches. It does not infer bounds for arbitrary indexing or general object shapes.
 
 Run `bash tests/inference.sh` to compare emitted types and runtime behavior against Node, including mixed writes through aliases. Run `python3 benchmarks/type_specialization.py --deployment` for the A/B comparison of optimized typed and general builds, with algorithm-only and full CLI timings. See [the recorded results](benchmarks/TYPE-SPECIALIZATION.md).
 
 ## Documentation
 
 - [Usage Guide](docs/USAGE.md) — `shipment` CLI, direct AOT JavaScript subset, embedded modules, and browser/host embedding (`HostEventLoop`).
-- [Development & Performance](docs/DEVELOPMENT.md) — compiler architecture, implemented optimizations, roadmap, and benchmark summaries.
+- [Development & Performance](docs/DEVELOPMENT.md) — compiler architecture, runtime design and benchmark summaries.
 - [Direct ECMAScript Conformance](tests/conformance/README.md) — pinned Test262 baseline, opt-in native Script and Module assertion harness, and regression checks.
 - [AoC & 30-Problem Benchmarks](benchmarks/AOC-BENCHMARK.md) — detailed 15-problem AoC and 30-problem algorithmic/DP results vs Node.js.
+
+---
+
+FerricJS was built with help from OpenAI Codex and Google Antigravity.

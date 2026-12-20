@@ -259,7 +259,9 @@ impl<'a> Compiler<'a> {
                 self.statement(statement, locals, in_function, out)?;
             }
             StatementListItem::Declaration(declaration) => {
-                self.declaration_item(declaration, locals, out)?;
+                if !self.shared_bindings || general_function(item).is_none() {
+                    self.declaration_item(declaration, locals, out)?;
+                }
             }
         }
         Ok(())

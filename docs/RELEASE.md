@@ -7,8 +7,9 @@ without the Rust toolchain, Node, or their original source files.
 Download the archive and matching checksum from [GitHub Releases](https://github.com/SujalChoudhari/FerricJS/releases). Verify the archive from the directory containing both files, then extract it and place `shipment` on your `PATH`.
 
 ```sh
-sha256sum --check shipment-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf shipment-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum --check shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 shipment "$HOME/.local/bin/shipment"
 mkdir -p ~/.local/bin
 install -m 755 shipment ~/.local/bin/shipment
 ```
@@ -44,6 +45,6 @@ checksum to the same download check.
 
 ```sh
 bash scripts/verify-linux-download.sh \
-  shipment-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-  shipment-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+  shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```

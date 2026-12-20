@@ -78,12 +78,12 @@ for mode in specialized general; do
 done
 
 cp "$scratch/direct" "$scratch/original"
-printf '\nconst generator = function * () { yield 1; };\n' > "$scratch/unsupported.js"
+printf '\neval("42");\n' > "$scratch/unsupported.js"
 if "$shipment" build "$scratch/unsupported.js" --aot-only -o "$scratch/direct" 2> "$scratch/error"; then
-    echo 'Native build unexpectedly accepted a generator function.' >&2
+    echo 'An AOT-only build unexpectedly accepted runtime-generated source.' >&2
     exit 1
 fi
-grep -E 'unsupported\.js: direct compilation unavailable: line 2, col [0-9]+' "$scratch/error"
+grep -E 'unsupported\.js: direct compilation unavailable: .*runtime-created JavaScript source' "$scratch/error"
 cmp "$scratch/original" "$scratch/direct"
 
 printf 'let broken = ;\n' > "$scratch/invalid.js"

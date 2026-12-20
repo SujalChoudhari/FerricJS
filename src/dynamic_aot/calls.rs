@@ -257,10 +257,10 @@ impl<'a> Compiler<'a> {
                     return Err(unsupported());
                 };
                 let method = self.name(name.sym()).unwrap_or_default();
-                if let Some(code) = self.call_member_builtin(property, Some(method), args, raw_args, locals)? {
+                if let Some(code) = self.call_member_builtin(property, method, args, locals) {
                     return Ok(code);
                 }
-                if let Some(code) = self.call_member_array_fast_path(property, method, args, raw_args, locals)? {
+                if let Some(code) = self.call_member_array_fast_path(property, method, raw_args, locals)? {
                     code
                 } else if matches!(
                     method,
@@ -310,63 +310,22 @@ impl<'a> Compiler<'a> {
     fn call_member_builtin(
         &self,
         property: &boa_ast::expression::access::SimplePropertyAccess,
-        method: Option<&str>,
+        method: &str,
         args: &[String],
-        raw_args: &[Expression],
         locals: &Locals,
-    ) -> Result<Option<String>> {
-        let simple = property;
-        let receiver_id = match simple.target() {
+    ) -> Option<String> {
+        let receiver_id = match property.target() {
             Expression::Identifier(id) => Some(id.sym()),
             _ => None,
         };
-        let builtin = match (receiver_id.and_then(|id| self.name(id)), method.unwrap_or_default(), args) {
+        match (receiver_id.and_then(|id| self.name(id)), method, args) {
             (Some("console"), "log", [value]) => Some(format!("runtime::log({value})?")),
             (Some("performance"), "now", []) => Some("runtime::monotonic_millis()".into()),
             (Some("Math"), _, _) if receiver_id.is_some_and(|id| !locals.contains_key(&id)) => {
-                math_call(method.unwrap_or_default(), args)
+                math_call(method, args)
             }
             _ => None,
-        };
-        if let Some(code) = builtin {
-            return Ok(Some(code));
         }
-        if let Some(method) = method
-            && self.specialize
-            && self.facts.expression(simple.target()).is_array()
-        {
-            match (method, raw_args) {
-                ("push", [arg]) => {
-                    if let Some((sym, _)) = self.vec_mode(simple.target()) {
-                        let value = self.number_expression(arg, locals)?;
-                        return Ok(Some(format!("{{ v{}.push({value}); Value::Number(v{}.len() as f64) }}", sym.get(), sym.get())));
-                    }
-                    let receiver = self.array_ref_expression(simple.target(), locals)?;
-                    let value = self.number_expression(arg, locals)?;
-                    return Ok(Some(format!("({receiver}).push_numeric({value})?")));
-                }
-                ("pop", []) => {
-                    if let Some((sym, _)) = self.vec_mode(simple.target()) {
-                        return Ok(Some(format!("v{}.pop().map_or(Value::Undefined, Value::Number)", sym.get())));
-                    }
-                    let receiver = self.array_ref_expression(simple.target(), locals)?;
-                    return Ok(Some(format!("({receiver}).pop_numeric()?")));
-                }
-                ("slice", [start, end]) if self.facts.expression(start) == Fact::Int && self.facts.expression(end) == Fact::Int => {
-                    let receiver = self.array_ref_expression(simple.target(), locals)?;
-                    let start = self.int_expression(start, locals)?;
-                    let end = self.int_expression(end, locals)?;
-                    return Ok(Some(format!("({receiver}).slice_numeric_int({start}, {end})?")));
-                }
-                ("slice", [start]) if self.facts.expression(start) == Fact::Int => {
-                    let receiver = self.array_ref_expression(simple.target(), locals)?;
-                    let start = self.int_expression(start, locals)?;
-                    return Ok(Some(format!("({receiver}).slice_numeric_from_int({start})?")));
-                }
-                _ => {}
-            }
-        }
-        Ok(None)
     }
 
     pub(super) fn new_expression(
@@ -433,38 +392,20 @@ impl<'a> Compiler<'a> {
         &self,
         property: &boa_ast::expression::access::SimplePropertyAccess,
         method: &str,
-        args: &[String],
-        raw_args: &[Expression],
+        args: &[Expression],
         locals: &Locals,
     ) -> Result<Option<String>> {
-        Ok(Some(if method == "push"
-                    && self.facts.expression(property.target()).is_array()
-                    && let [arg] = raw_args
-                    && (self.facts.expression(arg).is_number()
-                        || (self.facts.expression(arg).is_numeric_or_undef()
-                            && matches!(
-                                self.vec_mode(property.target()),
-                                Some((_, VecMode::MutRef))
-                            )))
-                {
-                    let number = self.number_expression(arg, locals)?;
-                    if let Some((sym, VecMode::MutRef)) = self.vec_mode(property.target()) {
-                        let id = sym.get();
-                        format!("{{ v{id}.push({number}); Value::Number(v{id}.len() as f64) }}")
-                    } else {
-                        let receiver = self.array_ref_expression(property.target(), locals)?;
-                        format!(
-                            "{{ let array = {receiver}; if let Some(callee) = array.own_push() {{ callee.call_with_receiver(Value::Array(array.clone()), &[Value::Number({number})])? }} else {{ array.push_number({number})? }} }}"
-                        )
-                    }
-                } else if method == "pop"
-                    && args.is_empty()
-                    && let Some((sym, VecMode::MutRef)) = self.vec_mode(property.target())
-                {
-                    format!("v{}.pop().map_or(Value::Undefined, Value::Number)", sym.get())
-
-        } else {
+        let Some((sym, VecMode::MutRef)) = self.vec_mode(property.target()) else {
             return Ok(None);
-        }))
+        };
+        let id = sym.get();
+        Ok(match (method, args) {
+            ("push", [arg]) if self.facts.expression(arg).is_numeric_or_undef() => {
+                let number = self.number_expression(arg, locals)?;
+                Some(format!("{{ v{id}.push({number}); Value::Number(v{id}.len() as f64) }}"))
+            }
+            ("pop", []) => Some(format!("v{id}.pop().map_or(Value::Undefined, Value::Number)")),
+            _ => None,
+        })
     }
 }
