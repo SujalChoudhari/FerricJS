@@ -451,26 +451,7 @@ impl<'a> Compiler<'a> {
             && let Expression::Identifier(a) = unwrap_parens_expr(cond.if_true())
             && let Expression::Identifier(b) = unwrap_parens_expr(cond.if_false())
         {
-            let c = if self.facts.expression(cond.condition()) == Fact::Boolean {
-                self.boolean_expression(cond.condition(), locals)?
-            } else {
-                format!("({}).truthy()", self.expression(cond.condition(), locals)?)
-            };
-            let is_u8 = self.facts.is_unboxed_u8_vec(a.sym());
-            let slice_ty = if is_u8 { "&[u8]" } else { "&[f64]" };
-            writeln!(
-                out,
-                "let v{}: {slice_ty} = if {c} {{ &v{} }} else {{ &v{} }};",
-                sym.get(),
-                a.sym().get(),
-                b.sym().get()
-            )
-            .unwrap();
-            if is_u8 {
-                self.unboxed_vec_params.insert(sym, VecMode::U8Ref);
-            } else {
-                self.unboxed_vec_params.insert(sym, VecMode::Ref);
-            }
+            self.emit_cond_ref_alias_binding(out, sym, cond, a.sym(), b.sym(), locals)?;
         } else if fact.is_array() {
             let init = variable
                 .init()
@@ -486,5 +467,34 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         Ok(Some(()))
+    }
+
+    fn emit_cond_ref_alias_binding(
+        &mut self,
+        out: &mut String,
+        sym: Sym,
+        cond: &boa_ast::expression::operator::Conditional,
+        a_sym: Sym,
+        b_sym: Sym,
+        locals: &Locals,
+    ) -> Result<()> {
+        let c = if self.facts.expression(cond.condition()) == Fact::Boolean {
+            self.boolean_expression(cond.condition(), locals)?
+        } else {
+            format!("({}).truthy()", self.expression(cond.condition(), locals)?)
+        };
+        let is_u8 = self.facts.is_unboxed_u8_vec(a_sym);
+        let slice_ty = if is_u8 { "&[u8]" } else { "&[f64]" };
+        writeln!(
+            out,
+            "let v{}: {slice_ty} = if {c} {{ &v{} }} else {{ &v{} }};",
+            sym.get(),
+            a_sym.get(),
+            b_sym.get()
+        )
+        .unwrap();
+        self.unboxed_vec_params
+            .insert(sym, if is_u8 { VecMode::U8Ref } else { VecMode::Ref });
+        Ok(())
     }
 }

@@ -177,28 +177,7 @@ impl Facts {
                 .cond_array_aliases
                 .values()
                 .any(|&(a, b)| a == sym || b == sym);
-            let ok_u8_inits = inits.iter().all(|opt| {
-                let Some(expr) = opt else { return false };
-                match unwrap_parens(expr) {
-                Expression::ArrayLiteral(arr) => arr
-                    .as_ref()
-                    .iter()
-                    .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
-                Expression::Call(call) => {
-                    if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
-                        call.function()
-                        && let PropertyAccessField::Const(method) = prop.field()
-                        && Some(method.sym()) == self.intrinsics.fill
-                        && let [arg] = call.args()
-                    {
-                        self.is_u8_expr(arg)
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-                }
-            });
+            let ok_u8_inits = self.are_u8_vec_inits(inits);
             let no_calls_with_sym = !writes.calls.iter().any(|(_, args)| {
                 args.iter().any(|a| {
                 matches!(unwrap_parens(a), Expression::Identifier(id) if id.sym() == sym)
@@ -241,6 +220,31 @@ impl Facts {
                 self.i64_vec_mod_bounds.insert(sym, m);
                 }
             }
+    }
+
+    fn are_u8_vec_inits(&self, inits: &[Option<&Expression>]) -> bool {
+        inits.iter().all(|opt| {
+            let Some(expr) = opt else { return false };
+            match unwrap_parens(expr) {
+                Expression::ArrayLiteral(arr) => arr
+                    .as_ref()
+                    .iter()
+                    .all(|el| el.as_ref().is_some_and(|e| self.is_u8_expr(e))),
+                Expression::Call(call) => {
+                    if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) =
+                        call.function()
+                        && let PropertyAccessField::Const(method) = prop.field()
+                        && Some(method.sym()) == self.intrinsics.fill
+                        && let [arg] = call.args()
+                    {
+                        self.is_u8_expr(arg)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        })
     }
 
 

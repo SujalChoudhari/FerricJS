@@ -189,46 +189,53 @@ fn infer_return_facts(
                 }
             }
             if let Some(name) = body.name {
-                let sig = signatures.get_mut(&name).unwrap();
-                for expression in &body.writes.returns {
-                    sig.returns = sig
-                        .returns
-                        .join(expression.map_or(Fact::Generic, |expr| facts.expression(expr)));
-                }
-                if !body.returns_on_fallthrough && !body.writes.returns.is_empty() {
-                    let mut joined: Option<Vec<Fact>> = None;
-                    let mut ok = true;
-                    for expression in &body.writes.returns {
-                        if let Some(expr) = expression
-                            && let Some(t) = facts.expr_tuple(expr)
-                        {
-                            match &mut joined {
-                                None => joined = Some(t),
-                                Some(prev) if prev.len() == t.len() => {
-                                    for (a, b) in prev.iter_mut().zip(t) {
-                                        *a = a.join(b);
-                                    }
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    sig.return_tuple = if ok { joined } else { None };
-                }
+                propagate_body_signature(body, name, &facts, signatures);
             }
         }
         if *signatures == previous {
             break;
         }
     }
+}
 
-    // Narrow NumberOrUndefined parameters to Number when they are only used numerically.
+fn propagate_body_signature(
+    body: &Body<'_>,
+    name: Sym,
+    facts: &Facts,
+    signatures: &mut BTreeMap<Sym, Signature>,
+) {
+    let sig = signatures.get_mut(&name).unwrap();
+    for expression in &body.writes.returns {
+        sig.returns = sig
+            .returns
+            .join(expression.map_or(Fact::Generic, |expr| facts.expression(expr)));
+    }
+    if !body.returns_on_fallthrough && !body.writes.returns.is_empty() {
+        let mut joined: Option<Vec<Fact>> = None;
+        let mut ok = true;
+        for expression in &body.writes.returns {
+            if let Some(expr) = expression
+                && let Some(t) = facts.expr_tuple(expr)
+            {
+                match &mut joined {
+                    None => joined = Some(t),
+                    Some(prev) if prev.len() == t.len() => {
+                        for (a, b) in prev.iter_mut().zip(t) {
+                            *a = a.join(b);
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        sig.return_tuple = if ok { joined } else { None };
+    }
 }
 
 fn infer_param_vec_modes(bodies: &[Body<'_>], intrinsics: Intrinsics, signatures: &mut Signatures) {
@@ -283,55 +290,64 @@ fn infer_param_vec_modes(bodies: &[Body<'_>], intrinsics: Intrinsics, signatures
             let body_param_modes = body.name.map(|n| signatures[&n].param_vec_mode.clone());
             for (target, args) in &body.writes.calls {
                 if let Some(callee) = signatures.get_mut(target) {
-                    // Check aliasing of same Sym passed to MutRef
-                    for (idx, arg) in args.iter().enumerate() {
-                        if idx >= callee.param_vec_mode.len() || callee.param_vec_mode[idx] == VecMode::None {
-                            continue;
-                        }
-                        let mode = callee.param_vec_mode[idx];
-                        let is_mut = matches!(mode, VecMode::MutRef | VecMode::I32MutRef);
-                        let mut downgrade_to_f64 = false;
-                        let ok_arg = if let Expression::Identifier(id) = unwrap_parens(arg) {
-                            let s = id.sym();
-                            let is_i32_arg = facts.is_unboxed_i32_vec(s)
-                                || body.parameters.iter().position(|p| *p == Some(s)).is_some_and(|pi| {
-                                    body_param_modes.as_ref().unwrap()[pi] == VecMode::I32MutRef
-                                });
-                            let is_vec = facts.is_unboxed_vec(s)
-                                || body.parameters.iter().position(|p| *p == Some(s)).is_some_and(|pi| {
-                                    let pm = body_param_modes.as_ref().unwrap()[pi];
-                                    pm == VecMode::MutRef
-                                        || pm == VecMode::I32MutRef
-                                        || (pm == VecMode::Ref && mode == VecMode::Ref)
-                                });
-                            let aliased = args.iter().enumerate().any(|(j, other)| {
-                                j != idx
-                                    && matches!(unwrap_parens(other), Expression::Identifier(oid) if oid.sym() == s)
-                                    && (is_mut
-                                        || matches!(
-                                            callee.param_vec_mode.get(j),
-                                            Some(VecMode::MutRef | VecMode::I32MutRef)
-                                        ))
-                            });
-                            if mode == VecMode::I32MutRef && !is_i32_arg {
-                                downgrade_to_f64 = true;
-                            }
-                            is_vec && !aliased
-                        } else {
-                            false
-                        };
-                        if !ok_arg {
-                            callee.param_vec_mode[idx] = VecMode::None;
-                        } else if downgrade_to_f64 {
-                            callee.param_vec_mode[idx] = VecMode::MutRef;
-                        }
-                    }
+                    update_callee_param_vec_modes(callee, args, body, &facts, body_param_modes.as_deref());
                 }
             }
         }
         let cur_modes: Vec<_> = signatures.values().map(|s| s.param_vec_mode.clone()).collect();
         if cur_modes == prev_modes {
             break;
+        }
+    }
+}
+
+fn update_callee_param_vec_modes(
+    callee: &mut Signature,
+    args: &[Expression],
+    body: &Body<'_>,
+    facts: &Facts,
+    body_param_modes: Option<&[VecMode]>,
+) {
+    for (idx, arg) in args.iter().enumerate() {
+        if idx >= callee.param_vec_mode.len() || callee.param_vec_mode[idx] == VecMode::None {
+            continue;
+        }
+        let mode = callee.param_vec_mode[idx];
+        let is_mut = matches!(mode, VecMode::MutRef | VecMode::I32MutRef);
+        let mut downgrade_to_f64 = false;
+        let ok_arg = if let Expression::Identifier(id) = unwrap_parens(arg) {
+            let s = id.sym();
+            let is_i32_arg = facts.is_unboxed_i32_vec(s)
+                || body.parameters.iter().position(|p| *p == Some(s)).is_some_and(|pi| {
+                    body_param_modes.unwrap()[pi] == VecMode::I32MutRef
+                });
+            let is_vec = facts.is_unboxed_vec(s)
+                || body.parameters.iter().position(|p| *p == Some(s)).is_some_and(|pi| {
+                    let pm = body_param_modes.unwrap()[pi];
+                    pm == VecMode::MutRef
+                        || pm == VecMode::I32MutRef
+                        || (pm == VecMode::Ref && mode == VecMode::Ref)
+                });
+            let aliased = args.iter().enumerate().any(|(j, other)| {
+                j != idx
+                    && matches!(unwrap_parens(other), Expression::Identifier(oid) if oid.sym() == s)
+                    && (is_mut
+                        || matches!(
+                            callee.param_vec_mode.get(j),
+                            Some(VecMode::MutRef | VecMode::I32MutRef)
+                        ))
+            });
+            if mode == VecMode::I32MutRef && !is_i32_arg {
+                downgrade_to_f64 = true;
+            }
+            is_vec && !aliased
+        } else {
+            false
+        };
+        if !ok_arg {
+            callee.param_vec_mode[idx] = VecMode::None;
+        } else if downgrade_to_f64 {
+            callee.param_vec_mode[idx] = VecMode::MutRef;
         }
     }
 }

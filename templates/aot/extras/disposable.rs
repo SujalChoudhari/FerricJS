@@ -229,6 +229,10 @@ pub(super) fn make_disposable_stack_intrinsics(async_mode: bool) -> (ObjectHandl
         PropertyAttributes { writable: false, enumerable: false, configurable: true },
     );
 
+    build_disposable_ctor(proto, async_mode, name)
+}
+
+fn build_disposable_ctor(proto: ObjectStorage, async_mode: bool, name: &'static str) -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, move |_, new_target, _| {
         if matches!(new_target, Value::Undefined) {
