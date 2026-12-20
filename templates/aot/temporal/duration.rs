@@ -44,17 +44,89 @@ pub(super) fn to_duration(v: &Value) -> JsResult<Duration> {
     Duration::from_utf8(s.as_bytes()).map_err(map_temporal_err)
 }
 
+fn get_dur(r: Value) -> JsResult<Duration> {
+    let Value::Temporal(t) = r else {
+        return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration")));
+    };
+    let TemporalKind::Duration(d) = &t.kind else {
+        return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration")));
+    };
+    Ok(*d)
+}
+
 pub(super) fn make_duration_intrinsics() -> (ObjectHandle, Value) {
     let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
     proto.symbols.get_or_insert_with(Default::default).define_data(
         SYM_TO_STRING_TAG, Value::text_vec("Temporal.Duration".encode_utf16().collect()),
         PropertyAttributes { writable: false, enumerable: false, configurable: true },
     );
-    let get_dur = |r: Value| -> JsResult<Duration> {
-        let Value::Temporal(t) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration"))); };
-        let TemporalKind::Duration(d) = &t.kind else { return Err(JsError::Thrown(Value::error("TypeError", "Requires Temporal.Duration"))); };
-        Ok(*d)
-    };
+    install_duration_methods_1(&mut proto);
+    install_duration_methods_2(&mut proto);
+    let proto_handle = Rc::new(RefCell::new(proto));
+    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
+        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration requires 'new'"))); }
+        let arg = |i, name| -> JsResult<f64> {
+            let value = argument(args, i);
+            if matches!(value, Value::Undefined) {
+                return Ok(0.0);
+            }
+            duration_integer(to_number(&value)?, name)
+        };
+        let dur = Duration::new(
+            arg(0, "years")? as i64,
+            arg(1, "months")? as i64,
+            arg(2, "weeks")? as i64,
+            arg(3, "days")? as i64,
+            arg(4, "hours")? as i64,
+            arg(5, "minutes")? as i64,
+            arg(6, "seconds")? as i64,
+            arg(7, "milliseconds")? as i64,
+            arg(8, "microseconds")? as i128,
+            arg(9, "nanoseconds")? as i128,
+        ).map_err(map_temporal_err)?;
+        Ok(wrap_temporal(TemporalKind::Duration(dur), new_target_prototype(&new_target, &DURATION_INTRINSICS)?))
+    }).with_self_allocating_constructor().with_builtin_signature("Duration", 0);
+    if let Value::Function(f) = &mut ctor {
+        let mut props = f.properties.borrow_mut();
+        props.define_data(JsText::Static(crate::runtime::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
+        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
+            let dur = to_duration(&argument(args, 0))?;
+            Ok(wrap_temporal(TemporalKind::Duration(dur), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
+        }).with_builtin_signature("from", 1));
+        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
+            let one = to_duration(&argument(args, 0))?;
+            let two = to_duration(&argument(args, 1))?;
+            let relative_to = parse_relative_to(&opt_obj(&argument(args, 2))?)?;
+            let ordering = one.compare_with_provider(&two, relative_to, &tz_provider()).map_err(map_temporal_err)?;
+            Ok(Value::Number(ordering as i8 as f64))
+        }).with_builtin_signature("compare", 2));
+    }
+    proto_handle.borrow_mut().insert_hidden(JsText::Static(crate::runtime::CONSTRUCTOR_KEY), ctor.clone());
+    (proto_handle, ctor)
+}
+
+pub(super) fn make_temporal_object() -> Value {
+    let obj = Value::object();
+    if let Value::Object(s) = &obj {
+        let mut s = s.borrow_mut();
+        s.symbols.get_or_insert_with(Default::default).define_data(
+            SYM_TO_STRING_TAG, Value::text_vec("Temporal".encode_utf16().collect()),
+            PropertyAttributes { writable: false, enumerable: false, configurable: true },
+        );
+        s.insert_hidden(js_text("Now"), make_now_object());
+        s.insert_hidden(js_text("Instant"), INSTANT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainDate"), PLAIN_DATE_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainTime"), PLAIN_TIME_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainDateTime"), PLAIN_DT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("ZonedDateTime"), ZDT_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainYearMonth"), PLAIN_YM_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("PlainMonthDay"), PLAIN_MD_INTRINSICS.with(|(_, c)| c.clone()));
+        s.insert_hidden(js_text("Duration"), DURATION_INTRINSICS.with(|(_, c)| c.clone()));
+    }
+    obj
+}
+
+fn install_duration_methods_1(mut proto: &mut ObjectStorage) {
     install_getter(&mut proto, "years", move |r| Ok(Value::Number(get_dur(r)?.years() as f64)));
     install_getter(&mut proto, "months", move |r| Ok(Value::Number(get_dur(r)?.months() as f64)));
     install_getter(&mut proto, "weeks", move |r| Ok(Value::Number(get_dur(r)?.weeks() as f64)));
@@ -122,6 +194,9 @@ pub(super) fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         let next = dur.round_with_provider(ro, rel, &tz_provider()).map_err(map_temporal_err)?;
         Ok(wrap_duration(next))
     }).with_builtin_signature("round", 1));
+}
+
+fn install_duration_methods_2(proto: &mut ObjectStorage) {
     proto.insert_hidden(js_text("total"), Value::compiled_function(false, move |r, _, args| {
         let dur = get_dur(r)?;
         let arg0 = argument(args, 0);
@@ -144,66 +219,4 @@ pub(super) fn make_duration_intrinsics() -> (ObjectHandle, Value) {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
 
-    let proto_handle = Rc::new(RefCell::new(proto));
-    let mut ctor = Value::compiled_function(true, |_, new_target, args| {
-        if matches!(new_target, Value::Undefined) { return Err(JsError::Thrown(Value::error("TypeError", "Temporal.Duration requires 'new'"))); }
-        let arg = |i, name| -> JsResult<f64> {
-            let value = argument(args, i);
-            if matches!(value, Value::Undefined) {
-                return Ok(0.0);
-            }
-            duration_integer(to_number(&value)?, name)
-        };
-        let dur = Duration::new(
-            arg(0, "years")? as i64,
-            arg(1, "months")? as i64,
-            arg(2, "weeks")? as i64,
-            arg(3, "days")? as i64,
-            arg(4, "hours")? as i64,
-            arg(5, "minutes")? as i64,
-            arg(6, "seconds")? as i64,
-            arg(7, "milliseconds")? as i64,
-            arg(8, "microseconds")? as i128,
-            arg(9, "nanoseconds")? as i128,
-        ).map_err(map_temporal_err)?;
-        Ok(wrap_temporal(TemporalKind::Duration(dur), new_target_prototype(&new_target, &DURATION_INTRINSICS)?))
-    }).with_self_allocating_constructor().with_builtin_signature("Duration", 0);
-    if let Value::Function(f) = &mut ctor {
-        let mut props = f.properties.borrow_mut();
-        props.define_data(JsText::Static(crate::runtime::PROTOTYPE_KEY), Value::Object(proto_handle.clone()), PropertyAttributes { writable: false, enumerable: false, configurable: false });
-        props.insert_hidden(js_text("from"), Value::compiled_function(false, |_, _, args| {
-            let dur = to_duration(&argument(args, 0))?;
-            Ok(wrap_temporal(TemporalKind::Duration(dur), DURATION_INTRINSICS.with(|(p, _)| Value::Object(p.clone()))))
-        }).with_builtin_signature("from", 1));
-        props.insert_hidden(js_text("compare"), Value::compiled_function(false, |_, _, args| {
-            let one = to_duration(&argument(args, 0))?;
-            let two = to_duration(&argument(args, 1))?;
-            let relative_to = parse_relative_to(&opt_obj(&argument(args, 2))?)?;
-            let ordering = one.compare_with_provider(&two, relative_to, &tz_provider()).map_err(map_temporal_err)?;
-            Ok(Value::Number(ordering as i8 as f64))
-        }).with_builtin_signature("compare", 2));
-    }
-    proto_handle.borrow_mut().insert_hidden(JsText::Static(crate::runtime::CONSTRUCTOR_KEY), ctor.clone());
-    (proto_handle, ctor)
-}
-
-pub(super) fn make_temporal_object() -> Value {
-    let obj = Value::object();
-    if let Value::Object(s) = &obj {
-        let mut s = s.borrow_mut();
-        s.symbols.get_or_insert_with(Default::default).define_data(
-            SYM_TO_STRING_TAG, Value::text_vec("Temporal".encode_utf16().collect()),
-            PropertyAttributes { writable: false, enumerable: false, configurable: true },
-        );
-        s.insert_hidden(js_text("Now"), make_now_object());
-        s.insert_hidden(js_text("Instant"), INSTANT_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("PlainDate"), PLAIN_DATE_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("PlainTime"), PLAIN_TIME_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("PlainDateTime"), PLAIN_DT_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("ZonedDateTime"), ZDT_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("PlainYearMonth"), PLAIN_YM_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("PlainMonthDay"), PLAIN_MD_INTRINSICS.with(|(_, c)| c.clone()));
-        s.insert_hidden(js_text("Duration"), DURATION_INTRINSICS.with(|(_, c)| c.clone()));
-    }
-    obj
 }

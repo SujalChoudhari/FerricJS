@@ -338,21 +338,7 @@ impl<'a> Compiler<'a> {
                     && matches!(mode, VecMode::U8Ref | VecMode::U8MutRef | VecMode::I32MutRef)
                     && self.facts.expression(key).is_numeric_or_undef() =>
             {
-                let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
-                    format!("v{}", sym.get())
-                } else {
-                    format!("&v{}", sym.get())
-                };
-                if self.expr_fact(key) == Fact::Int {
-                    let idx = self.int_expression(key, locals)?;
-                    return Ok(format!(
-                        "(runtime::vec_elem_get_int({ref_code}, {idx}).unwrap_or(0) as i64)"
-                    ));
-                }
-                let idx = self.number_expression(key, locals)?;
-                return Ok(format!(
-                    "(runtime::vec_elem_get({ref_code}, {idx}).unwrap_or(0) as i64)"
-                ));
+                return self.int_unboxed_vec_elem(sym, key, locals);
             }
             Expression::PropertyAccess(PropertyAccess::Simple(property))
                 if matches!(property.field(), PropertyAccessField::Const(name) if Some(name.sym()) == self.intrinsics.length)
@@ -400,6 +386,10 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+        self.int_fallback_expression(expr, locals)
+    }
+
+    fn int_fallback_expression(&self, expr: &Expression, locals: &Locals) -> Result<String> {
         if self.specialize {
             match self.facts.expression(expr) {
                 Fact::Number => {
@@ -420,6 +410,29 @@ impl<'a> Compiler<'a> {
         Ok(format!(
             "(runtime::to_i32(({}).number()?) as i64)",
             self.expression(expr, locals)?
+        ))
+    }
+
+    fn int_unboxed_vec_elem(
+        &self,
+        sym: Sym,
+        key: &Expression,
+        locals: &Locals,
+    ) -> Result<String> {
+        let ref_code = if self.unboxed_vec_params.contains_key(&sym) {
+            format!("v{}", sym.get())
+        } else {
+            format!("&v{}", sym.get())
+        };
+        if self.expr_fact(key) == Fact::Int {
+            let idx = self.int_expression(key, locals)?;
+            return Ok(format!(
+                "(runtime::vec_elem_get_int({ref_code}, {idx}).unwrap_or(0) as i64)"
+            ));
+        }
+        let idx = self.number_expression(key, locals)?;
+        Ok(format!(
+            "(runtime::vec_elem_get({ref_code}, {idx}).unwrap_or(0) as i64)"
         ))
     }
 

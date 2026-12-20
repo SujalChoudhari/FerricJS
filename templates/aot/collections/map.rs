@@ -143,26 +143,11 @@ pub(super) fn make_map_intrinsics() -> (ObjectHandle, Value) {
         }
         Ok(val)
     }).with_builtin_signature("getOrInsertComputed", 2));
-    proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
-        let Value::Map(m) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.forEach requires a Map"))); };
-        let cb = argument(args, 0);
-        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "forEach callback is not callable"))); }
-        let this_arg = argument(args, 1);
-        let entries = m.borrow().entries.clone();
-        for (k, v) in entries {
-            cb.clone().call_with_receiver(this_arg.clone(), &[v, k, r.clone()])?;
-        }
-        Ok(Value::Undefined)
-    }).with_builtin_signature("forEach", 1));
-    for (name, kind) in [("keys", 0u8), ("values", 1), ("entries", 2)] {
-        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
-            let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map iterator requires a Map"))); };
-            Ok(make_map_iterator(m, kind))
-        }).with_builtin_signature(name, 0));
-    }
-    let entries_fn = proto.get(&"entries".encode_utf16().collect::<Vec<_>>()).unwrap().clone();
-    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_ITERATOR, entries_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
-    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("Map".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    install_map_iter_methods(&mut proto);
+    build_map_ctor(proto)
+}
+
+fn build_map_ctor(proto: ObjectStorage) -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
@@ -254,3 +239,26 @@ pub(super) fn make_map_intrinsics() -> (ObjectHandle, Value) {
     (proto_handle, ctor)
 }
 
+
+fn install_map_iter_methods(proto: &mut ObjectStorage) {
+    proto.insert_hidden(js_text("forEach"), Value::compiled_function(false, |r, _, args| {
+        let Value::Map(m) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "Map.prototype.forEach requires a Map"))); };
+        let cb = argument(args, 0);
+        if !cb.is_callable() { return Err(JsError::Thrown(Value::error("TypeError", "forEach callback is not callable"))); }
+        let this_arg = argument(args, 1);
+        let entries = m.borrow().entries.clone();
+        for (k, v) in entries {
+            cb.clone().call_with_receiver(this_arg.clone(), &[v, k, r.clone()])?;
+        }
+        Ok(Value::Undefined)
+    }).with_builtin_signature("forEach", 1));
+    for (name, kind) in [("keys", 0u8), ("values", 1), ("entries", 2)] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, _| {
+            let Value::Map(m) = r else { return Err(JsError::Thrown(Value::error("TypeError", "Map iterator requires a Map"))); };
+            Ok(make_map_iterator(m, kind))
+        }).with_builtin_signature(name, 0));
+    }
+    let entries_fn = proto.get(&"entries".encode_utf16().collect::<Vec<_>>()).unwrap().clone();
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_ITERATOR, entries_fn, PropertyAttributes { writable: true, enumerable: false, configurable: true });
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("Map".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+}

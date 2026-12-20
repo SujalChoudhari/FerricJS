@@ -44,112 +44,240 @@ fn write_direct_project(directory: &Path, src: &Path, rust: &str, program: &Prog
     write_aot_template_dirs(src, program.uses_ferric_vm)
 }
 
+fn write_template_dir(src: &Path, subdir: &str, files: &[(&str, &str)]) -> Result<()> {
+    let dir = src.join(subdir);
+    fs::create_dir_all(&dir)?;
+    for (name, contents) in files {
+        fs::write(dir.join(name), contents)?;
+    }
+    Ok(())
+}
+
 fn write_aot_template_dirs(src: &Path, uses_ferric_vm: bool) -> Result<()> {
-    let write_template_dir = |subdir: &str, files: &[(&str, &str)]| -> Result<()> {
-        let dir = src.join(subdir);
-        fs::create_dir_all(&dir)?;
-        for (name, contents) in files {
-            fs::write(dir.join(name), contents)?;
-        }
-        Ok(())
-    };
+    write_runtime_templates(src)?;
+    write_stdlib_templates(src)?;
+    write_temporal_and_vm_templates(src, uses_ferric_vm)
+}
+
+fn write_runtime_templates(src: &Path) -> Result<()> {
     write_template_dir(
+        src,
         "runtime",
         &[
             ("mod.rs", include_str!("../templates/aot/runtime/mod.rs")),
-            ("array.rs", include_str!("../templates/aot/runtime/array.rs")),
             ("bigint.rs", include_str!("../templates/aot/runtime/bigint.rs")),
             ("classes.rs", include_str!("../templates/aot/runtime/classes.rs")),
             ("error.rs", include_str!("../templates/aot/runtime/error.rs")),
             ("function.rs", include_str!("../templates/aot/runtime/function.rs")),
             ("globals.rs", include_str!("../templates/aot/runtime/globals.rs")),
             ("iterator.rs", include_str!("../templates/aot/runtime/iterator.rs")),
-            ("json.rs", include_str!("../templates/aot/runtime/json.rs")),
             ("math.rs", include_str!("../templates/aot/runtime/math.rs")),
-            ("number_ops.rs", include_str!("../templates/aot/runtime/number_ops.rs")),
-            ("object.rs", include_str!("../templates/aot/runtime/object.rs")),
             ("primitives.rs", include_str!("../templates/aot/runtime/primitives.rs")),
-            ("property_ops.rs", include_str!("../templates/aot/runtime/property_ops.rs")),
             ("proxy_reflect.rs", include_str!("../templates/aot/runtime/proxy_reflect.rs")),
-            ("string.rs", include_str!("../templates/aot/runtime/string.rs")),
             ("symbol.rs", include_str!("../templates/aot/runtime/symbol.rs")),
             ("uri.rs", include_str!("../templates/aot/runtime/uri.rs")),
-            ("value.rs", include_str!("../templates/aot/runtime/value.rs")),
         ],
     )?;
-    fs::write(
-        src.join("promise.rs"),
-        include_str!("../templates/aot/promise.rs"),
+    write_template_dir(
+        src,
+        "runtime/array",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/array/mod.rs")),
+            ("storage.rs", include_str!("../templates/aot/runtime/array/storage.rs")),
+            ("methods.rs", include_str!("../templates/aot/runtime/array/methods.rs")),
+            ("mutating_methods.rs", include_str!("../templates/aot/runtime/array/mutating_methods.rs")),
+            ("constructor.rs", include_str!("../templates/aot/runtime/array/constructor.rs")),
+            ("extra_methods.rs", include_str!("../templates/aot/runtime/array/extra_methods.rs")),
+        ],
     )?;
-    fs::write(
-        src.join("modules.rs"),
-        include_str!("../templates/aot/modules.rs"),
+    write_template_dir(
+        src,
+        "runtime/object",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/object/mod.rs")),
+            ("storage.rs", include_str!("../templates/aot/runtime/object/storage.rs")),
+            ("operations.rs", include_str!("../templates/aot/runtime/object/operations.rs")),
+            ("keys.rs", include_str!("../templates/aot/runtime/object/keys.rs")),
+        ],
     )?;
-        write_template_dir(
-            "typed_array",
-            &[
-                ("mod.rs", include_str!("../templates/aot/typed_array/mod.rs")),
-                ("array_buffer.rs", include_str!("../templates/aot/typed_array/array_buffer.rs")),
-                ("atomics.rs", include_str!("../templates/aot/typed_array/atomics.rs")),
-                ("data_view.rs", include_str!("../templates/aot/typed_array/data_view.rs")),
-                ("typed_array_ops.rs", include_str!("../templates/aot/typed_array/typed_array_ops.rs")),
-            ],
-        )?;
-        fs::write(
-            src.join("gc.rs"),
-            include_str!("../templates/aot/gc.rs"),
-        )?;
-        write_template_dir(
-            "collections",
-            &[
-                ("mod.rs", include_str!("../templates/aot/collections/mod.rs")),
-                ("map.rs", include_str!("../templates/aot/collections/map.rs")),
-                ("set.rs", include_str!("../templates/aot/collections/set.rs")),
-                ("weak.rs", include_str!("../templates/aot/collections/weak.rs")),
-            ],
-        )?;
-        fs::write(
-            src.join("regexp.rs"),
-            include_str!("../templates/aot/regexp.rs"),
-        )?;
-        fs::write(
-            src.join("date.rs"),
-            include_str!("../templates/aot/date.rs"),
-        )?;
-        fs::write(
-            src.join("generator.rs"),
-            include_str!("../templates/aot/generator.rs"),
-        )?;
-        write_template_dir(
-            "extras",
-            &[
-                ("mod.rs", include_str!("../templates/aot/extras/mod.rs")),
-                ("disposable.rs", include_str!("../templates/aot/extras/disposable.rs")),
-                ("iterator_helpers.rs", include_str!("../templates/aot/extras/iterator_helpers.rs")),
-            ],
-        )?;
-        write_template_dir(
-            "temporal",
-            &[
-                ("mod.rs", include_str!("../templates/aot/temporal/mod.rs")),
-                ("duration.rs", include_str!("../templates/aot/temporal/duration.rs")),
-                ("instant.rs", include_str!("../templates/aot/temporal/instant.rs")),
-                ("options.rs", include_str!("../templates/aot/temporal/options.rs")),
-                ("plain_date_time.rs", include_str!("../templates/aot/temporal/plain_date_time.rs")),
-                ("zoned_date_time.rs", include_str!("../templates/aot/temporal/zoned_date_time.rs")),
-            ],
-        )?;
+    write_template_dir(
+        src,
+        "runtime/property_ops",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/property_ops/mod.rs")),
+            ("lookup.rs", include_str!("../templates/aot/runtime/property_ops/lookup.rs")),
+            ("define.rs", include_str!("../templates/aot/runtime/property_ops/define.rs")),
+            ("set.rs", include_str!("../templates/aot/runtime/property_ops/set.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "runtime/number_ops",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/number_ops/mod.rs")),
+            ("vec_ops.rs", include_str!("../templates/aot/runtime/number_ops/vec_ops.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "runtime/value",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/value/mod.rs")),
+            ("ops.rs", include_str!("../templates/aot/runtime/value/ops.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "runtime/string",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/string/mod.rs")),
+            ("extra_methods.rs", include_str!("../templates/aot/runtime/string/extra_methods.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "runtime/json",
+        &[
+            ("mod.rs", include_str!("../templates/aot/runtime/json/mod.rs")),
+            ("parser.rs", include_str!("../templates/aot/runtime/json/parser.rs")),
+            ("writer.rs", include_str!("../templates/aot/runtime/json/writer.rs")),
+        ],
+    )
+}
+
+fn write_stdlib_templates(src: &Path) -> Result<()> {
+    write_template_dir(
+        src,
+        "promise",
+        &[
+            ("mod.rs", include_str!("../templates/aot/promise/mod.rs")),
+            ("jobs.rs", include_str!("../templates/aot/promise/jobs.rs")),
+            ("intrinsics.rs", include_str!("../templates/aot/promise/intrinsics.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "regexp",
+        &[
+            ("mod.rs", include_str!("../templates/aot/regexp/mod.rs")),
+            ("intrinsics.rs", include_str!("../templates/aot/regexp/intrinsics.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "date",
+        &[
+            ("mod.rs", include_str!("../templates/aot/date/mod.rs")),
+            ("intrinsics.rs", include_str!("../templates/aot/date/intrinsics.rs")),
+        ],
+    )?;
+    fs::write(src.join("modules.rs"), include_str!("../templates/aot/modules.rs"))?;
+    fs::write(src.join("gc.rs"), include_str!("../templates/aot/gc.rs"))?;
+    fs::write(src.join("generator.rs"), include_str!("../templates/aot/generator.rs"))?;
+    write_template_dir(
+        src,
+        "typed_array",
+        &[
+            ("mod.rs", include_str!("../templates/aot/typed_array/mod.rs")),
+            ("array_buffer.rs", include_str!("../templates/aot/typed_array/array_buffer.rs")),
+            ("atomics.rs", include_str!("../templates/aot/typed_array/atomics.rs")),
+            ("data_view.rs", include_str!("../templates/aot/typed_array/data_view.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "typed_array/typed_array_ops",
+        &[
+            ("mod.rs", include_str!("../templates/aot/typed_array/typed_array_ops/mod.rs")),
+            ("methods.rs", include_str!("../templates/aot/typed_array/typed_array_ops/methods.rs")),
+            ("ctors.rs", include_str!("../templates/aot/typed_array/typed_array_ops/ctors.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "collections",
+        &[
+            ("mod.rs", include_str!("../templates/aot/collections/mod.rs")),
+            ("map.rs", include_str!("../templates/aot/collections/map.rs")),
+            ("set.rs", include_str!("../templates/aot/collections/set.rs")),
+            ("weak.rs", include_str!("../templates/aot/collections/weak.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "extras",
+        &[
+            ("mod.rs", include_str!("../templates/aot/extras/mod.rs")),
+            ("disposable.rs", include_str!("../templates/aot/extras/disposable.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "extras/iterator_helpers",
+        &[
+            ("mod.rs", include_str!("../templates/aot/extras/iterator_helpers/mod.rs")),
+            ("methods.rs", include_str!("../templates/aot/extras/iterator_helpers/methods.rs")),
+            ("transforms.rs", include_str!("../templates/aot/extras/iterator_helpers/transforms.rs")),
+        ],
+    )
+}
+
+fn write_temporal_and_vm_templates(src: &Path, uses_ferric_vm: bool) -> Result<()> {
+    write_template_dir(
+        src,
+        "temporal",
+        &[
+            ("mod.rs", include_str!("../templates/aot/temporal/mod.rs")),
+            ("duration.rs", include_str!("../templates/aot/temporal/duration.rs")),
+            ("instant.rs", include_str!("../templates/aot/temporal/instant.rs")),
+            ("options.rs", include_str!("../templates/aot/temporal/options.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "temporal/plain_date_time",
+        &[
+            ("mod.rs", include_str!("../templates/aot/temporal/plain_date_time/mod.rs")),
+            ("dt.rs", include_str!("../templates/aot/temporal/plain_date_time/dt.rs")),
+        ],
+    )?;
+    write_template_dir(
+        src,
+        "temporal/zoned_date_time",
+        &[
+            ("mod.rs", include_str!("../templates/aot/temporal/zoned_date_time/mod.rs")),
+            ("zdt.rs", include_str!("../templates/aot/temporal/zoned_date_time/zdt.rs")),
+            ("ym_md.rs", include_str!("../templates/aot/temporal/zoned_date_time/ym_md.rs")),
+        ],
+    )?;
     if uses_ferric_vm {
-            write_template_dir(
-                "ferric_vm",
-                &[
-                    ("mod.rs", include_str!("../templates/aot/ferric_vm/mod.rs")),
-                    ("compiler.rs", include_str!("../templates/aot/ferric_vm/compiler.rs")),
-                    ("exec.rs", include_str!("../templates/aot/ferric_vm/exec.rs")),
-                    ("frame.rs", include_str!("../templates/aot/ferric_vm/frame.rs")),
-                ],
-            )?;
-        }
+        write_template_dir(
+            src,
+            "ferric_vm",
+            &[
+                ("mod.rs", include_str!("../templates/aot/ferric_vm/mod.rs")),
+                ("frame.rs", include_str!("../templates/aot/ferric_vm/frame.rs")),
+            ],
+        )?;
+        write_template_dir(
+            src,
+            "ferric_vm/exec",
+            &[
+                ("mod.rs", include_str!("../templates/aot/ferric_vm/exec/mod.rs")),
+                ("fast_sync.rs", include_str!("../templates/aot/ferric_vm/exec/fast_sync.rs")),
+            ],
+        )?;
+        write_template_dir(
+            src,
+            "ferric_vm/compiler",
+            &[
+                ("mod.rs", include_str!("../templates/aot/ferric_vm/compiler/mod.rs")),
+                ("eval_module.rs", include_str!("../templates/aot/ferric_vm/compiler/eval_module.rs")),
+                ("stmt.rs", include_str!("../templates/aot/ferric_vm/compiler/stmt.rs")),
+                ("expr.rs", include_str!("../templates/aot/ferric_vm/compiler/expr.rs")),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -164,6 +292,7 @@ fn write_embedded_project(directory: &Path, src: &Path, program: &Program) -> Re
     fs::write(src.join("lib.rs"), include_str!("lib.rs"))?;
     fs::write(src.join("early_errors.rs"), include_str!("early_errors.rs"))?;
     fs::write(src.join("host.rs"), include_str!("host.rs"))?;
+    fs::write(src.join("host_event_loop.rs"), include_str!("host_event_loop.rs"))?;
     fs::write(
         src.join("main.rs"),
         include_str!("../templates/launcher.rs"),

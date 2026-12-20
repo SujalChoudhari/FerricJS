@@ -69,24 +69,8 @@ impl<'a> Compiler<'a> {
                     && self.facts.expression(binary.lhs()).is_numeric_or_undef()
                     && self.facts.expression(binary.rhs()).is_numeric_or_undef() =>
             {
-                if operation == ArithmeticOp::Exp {
-                    let left = self.number_expression(binary.lhs(), locals)?;
-                    let right = self.number_expression(binary.rhs(), locals)?;
-                    return Ok(format!("runtime::number_pow({left}, {right})"));
-                }
-                if operation == ArithmeticOp::Mod {
-                    let left = self.number_expression(binary.lhs(), locals)?;
-                    if self.facts.expression(binary.rhs()) == Fact::Int {
-                        let right = self.int_expression(binary.rhs(), locals)?;
-                        return Ok(format!("runtime::fmod_fast_int({left}, {right})"));
-                    }
-                    let right = self.number_expression(binary.rhs(), locals)?;
-                    return Ok(format!("runtime::fmod_fast({left}, {right})"));
-                }
-                if let Some(operator) = arithmetic(operation) {
-                    let left = self.number_expression(binary.lhs(), locals)?;
-                    let right = self.number_expression(binary.rhs(), locals)?;
-                    return Ok(format!("({left} {operator} {right})"));
+                if let Some(code) = self.number_arithmetic_binary(binary, operation, locals)? {
+                    return Ok(code);
                 }
             }
             Expression::Binary(binary) if let BinaryOp::Bitwise(bit_op) = binary.op() => {
@@ -95,18 +79,10 @@ impl<'a> Compiler<'a> {
                 let helper = bitwise_helper(bit_op);
                 return Ok(format!("runtime::{helper}({left}, {right})"));
             }
-            Expression::Call(call)
-                if self.specialize
-                    && let Expression::PropertyAccess(PropertyAccess::Simple(property)) =
-                        call.function()
-                    && let PropertyAccessField::Const(name) = property.field()
-                    && Some(name.sym()) == self.intrinsics.char_code_at
-                    && let [arg] = call.args()
-                    && self.facts.expression(arg) == Fact::Int =>
-            {
-                let receiver = self.expression(property.target(), locals)?;
-                let idx = self.int_expression(arg, locals)?;
-                return Ok(format!("runtime::str_char_code_at(&({receiver}), {idx})?"));
+            Expression::Call(call) if self.specialize => {
+                if let Some(code) = self.number_char_code_at(call, locals)? {
+                    return Ok(code);
+                }
             }
             _ => {}
         }
@@ -117,6 +93,52 @@ impl<'a> Compiler<'a> {
             ));
         }
         Ok(format!("({}).number()?", self.expression(expr, locals)?))
+    }
+
+    fn number_char_code_at(
+        &self,
+        call: &boa_ast::expression::Call,
+        locals: &Locals,
+    ) -> Result<Option<String>> {
+        if let Expression::PropertyAccess(PropertyAccess::Simple(property)) = call.function()
+            && let PropertyAccessField::Const(name) = property.field()
+            && Some(name.sym()) == self.intrinsics.char_code_at
+            && let [arg] = call.args()
+            && self.facts.expression(arg) == Fact::Int
+        {
+            let receiver = self.expression(property.target(), locals)?;
+            let idx = self.int_expression(arg, locals)?;
+            return Ok(Some(format!("runtime::str_char_code_at(&({receiver}), {idx})?")));
+        }
+        Ok(None)
+    }
+
+    fn number_arithmetic_binary(
+        &self,
+        binary: &boa_ast::expression::operator::Binary,
+        operation: ArithmeticOp,
+        locals: &Locals,
+    ) -> Result<Option<String>> {
+        if operation == ArithmeticOp::Exp {
+            let left = self.number_expression(binary.lhs(), locals)?;
+            let right = self.number_expression(binary.rhs(), locals)?;
+            return Ok(Some(format!("runtime::number_pow({left}, {right})")));
+        }
+        if operation == ArithmeticOp::Mod {
+            let left = self.number_expression(binary.lhs(), locals)?;
+            if self.facts.expression(binary.rhs()) == Fact::Int {
+                let right = self.int_expression(binary.rhs(), locals)?;
+                return Ok(Some(format!("runtime::fmod_fast_int({left}, {right})")));
+            }
+            let right = self.number_expression(binary.rhs(), locals)?;
+            return Ok(Some(format!("runtime::fmod_fast({left}, {right})")));
+        }
+        if let Some(operator) = arithmetic(operation) {
+            let left = self.number_expression(binary.lhs(), locals)?;
+            let right = self.number_expression(binary.rhs(), locals)?;
+            return Ok(Some(format!("({left} {operator} {right})")));
+        }
+        Ok(None)
     }
 
     fn number_call_expression(

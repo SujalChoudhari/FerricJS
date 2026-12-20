@@ -135,34 +135,7 @@ pub(super) fn parse_plan(
         imports.insert(import.local_name().sym(), binding);
     }
 
-    let mut exports = HashMap::new();
-    let mut stars = Vec::new();
-    for export in locals.export_entries() {
-        match export {
-            ExportEntry::Ordinary(export) => {
-                exports.insert(
-                    name(&interner, export.export_name()),
-                    Export::Local(export.local_name()),
-                );
-            }
-            ExportEntry::ReExport(export) => {
-                let target = resolve(export.module_request())?;
-                let binding = match export.import_name() {
-                    ReExportImportName::Name(imported) => {
-                        Import::Named(target, name(&interner, imported))
-                    }
-                    ReExportImportName::Star => Import::Namespace(target),
-                };
-                exports.insert(
-                    name(&interner, export.export_name()),
-                    Export::Indirect(binding),
-                );
-            }
-            ExportEntry::StarReExport { module_request, .. } => {
-                stars.push(resolve(module_request)?)
-            }
-        }
-    }
+    let (exports, stars) = collect_plan_exports(&locals.export_entries(), &interner, &resolve)?;
 
     let mut local = BTreeMap::new();
     let statements = collect_plan_statements(locals.items(), &mut |symbol, mutable| {
@@ -193,6 +166,42 @@ pub(super) fn parse_plan(
         stars,
         namespace,
     })
+}
+
+fn collect_plan_exports(
+    entries: &[ExportEntry],
+    interner: &Interner,
+    resolve: &impl Fn(Sym) -> Result<usize>,
+) -> Result<(HashMap<Vec<u16>, Export>, Vec<usize>)> {
+    let mut exports = HashMap::new();
+    let mut stars = Vec::new();
+    for export in entries {
+        match export {
+            ExportEntry::Ordinary(export) => {
+                exports.insert(
+                    name(interner, export.export_name()),
+                    Export::Local(export.local_name()),
+                );
+            }
+            ExportEntry::ReExport(export) => {
+                let target = resolve(export.module_request())?;
+                let binding = match export.import_name() {
+                    ReExportImportName::Name(imported) => {
+                        Import::Named(target, name(interner, imported))
+                    }
+                    ReExportImportName::Star => Import::Namespace(target),
+                };
+                exports.insert(
+                    name(interner, export.export_name()),
+                    Export::Indirect(binding),
+                );
+            }
+            ExportEntry::StarReExport { module_request, .. } => {
+                stars.push(resolve(*module_request)?)
+            }
+        }
+    }
+    Ok((exports, stars))
 }
 
 fn collect_plan_statements(

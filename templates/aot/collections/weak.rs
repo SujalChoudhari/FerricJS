@@ -2,84 +2,8 @@ use super::*;
 
 pub(super) fn make_weakmap_intrinsics() -> (ObjectHandle, Value) {
     let mut proto = ObjectStorage { prototype: Some(object_prototype()), ..ObjectStorage::default() };
-    proto.insert_hidden(js_text("get"), Value::compiled_function(false, |r, _, args| {
-        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.get requires a WeakMap"))); };
-        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Undefined); };
-        let id = target.identity();
-        let mut map = wm.borrow_mut();
-        map.entries.retain(|(k, _)| k.is_alive());
-        Ok(map.entries.iter().find(|(k, _)| k.identity() == id).map_or(Value::Undefined, |(_, v)| v.clone()))
-    }).with_builtin_signature("get", 1));
-    proto.insert_hidden(js_text("set"), Value::compiled_function(false, |r, _, args| {
-        let Value::WeakMap(wm) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.set requires a WeakMap"))); };
-        let target = WeakTarget::from_value(&argument(args, 0))?;
-        let id = target.identity();
-        let val = argument(args, 1);
-        let mut map = wm.borrow_mut();
-        map.entries.retain(|(k, _)| k.is_alive());
-        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
-            slot.1 = val;
-        } else {
-            map.entries.push((target, val));
-        }
-        drop(map);
-        Ok(r)
-    }).with_builtin_signature("set", 2));
-    for (name, computed) in [("getOrInsert", false), ("getOrInsertComputed", true)] {
-        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, args| {
-            let Value::WeakMap(wm) = r else {
-                return Err(JsError::Thrown(Value::error("TypeError", "WeakMap method requires a WeakMap")));
-            };
-            let value = argument(args, 1);
-            if computed && !value.is_callable() {
-                return Err(JsError::Thrown(Value::error("TypeError", "getOrInsertComputed callback must be callable")));
-            }
-            let key = argument(args, 0);
-            let target = WeakTarget::from_value(&key)?;
-            let id = target.identity();
-            {
-                let mut map = wm.borrow_mut();
-                map.entries.retain(|(k, _)| k.is_alive());
-                if let Some((_, existing)) = map.entries.iter().find(|(k, _)| k.identity() == id) {
-                    return Ok(existing.clone());
-                }
-                if !computed {
-                    map.entries.push((target, value.clone()));
-                    return Ok(value);
-                }
-            }
-            let value = value.call(&[key.clone()])?;
-            let mut map = wm.borrow_mut();
-            if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
-                slot.1 = value.clone();
-            } else {
-                map.entries.push((target, value.clone()));
-            }
-            Ok(value)
-        }).with_builtin_signature(name, 2));
-    }
-    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
-        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.has requires a WeakMap"))); };
-        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.identity();
-        let mut map = wm.borrow_mut();
-        map.entries.retain(|(k, _)| k.is_alive());
-        Ok(Value::Bool(map.entries.iter().any(|(k, _)| k.identity() == id)))
-    }).with_builtin_signature("has", 1));
-    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
-        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.delete requires a WeakMap"))); };
-        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
-        let id = target.identity();
-        let mut map = wm.borrow_mut();
-        map.entries.retain(|(k, _)| k.is_alive());
-        if let Some(pos) = map.entries.iter().position(|(k, _)| k.identity() == id) {
-            map.entries.remove(pos);
-            Ok(Value::Bool(true))
-        } else {
-            Ok(Value::Bool(false))
-        }
-    }).with_builtin_signature("delete", 1));
-    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakMap".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    install_weakmap_methods_1(&mut proto);
+    install_weakmap_methods_2(&mut proto);
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
@@ -193,6 +117,10 @@ pub(super) fn make_weakset_intrinsics() -> (ObjectHandle, Value) {
         }
     }).with_builtin_signature("delete", 1));
     proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakSet".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    build_weakset_ctor(proto)
+}
+
+fn build_weakset_ctor(proto: ObjectStorage) -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
@@ -347,6 +275,10 @@ pub(super) fn make_finalization_intrinsics() -> (ObjectHandle, Value) {
         Ok(Value::Bool(entries.len() != before))
     }).with_builtin_signature("unregister", 1));
     proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("FinalizationRegistry".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
+    build_finreg_ctor(proto)
+}
+
+fn build_finreg_ctor(proto: ObjectStorage) -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {
@@ -424,4 +356,88 @@ pub(super) fn make_finalization_intrinsics() -> (ObjectHandle, Value) {
     }
     proto_handle.borrow_mut().insert_hidden(JsText::Static(crate::runtime::CONSTRUCTOR_KEY), ctor.clone());
     (proto_handle, ctor)
+}
+
+fn install_weakmap_methods_1(proto: &mut ObjectStorage) {
+    proto.insert_hidden(js_text("get"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.get requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Undefined); };
+        let id = target.identity();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        Ok(map.entries.iter().find(|(k, _)| k.identity() == id).map_or(Value::Undefined, |(_, v)| v.clone()))
+    }).with_builtin_signature("get", 1));
+    proto.insert_hidden(js_text("set"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = &r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.set requires a WeakMap"))); };
+        let target = WeakTarget::from_value(&argument(args, 0))?;
+        let id = target.identity();
+        let val = argument(args, 1);
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
+            slot.1 = val;
+        } else {
+            map.entries.push((target, val));
+        }
+        drop(map);
+        Ok(r)
+    }).with_builtin_signature("set", 2));
+    for (name, computed) in [("getOrInsert", false), ("getOrInsertComputed", true)] {
+        proto.insert_hidden(js_text(name), Value::compiled_function(false, move |r, _, args| {
+            let Value::WeakMap(wm) = r else {
+                return Err(JsError::Thrown(Value::error("TypeError", "WeakMap method requires a WeakMap")));
+            };
+            let value = argument(args, 1);
+            if computed && !value.is_callable() {
+                return Err(JsError::Thrown(Value::error("TypeError", "getOrInsertComputed callback must be callable")));
+            }
+            let key = argument(args, 0);
+            let target = WeakTarget::from_value(&key)?;
+            let id = target.identity();
+            {
+                let mut map = wm.borrow_mut();
+                map.entries.retain(|(k, _)| k.is_alive());
+                if let Some((_, existing)) = map.entries.iter().find(|(k, _)| k.identity() == id) {
+                    return Ok(existing.clone());
+                }
+                if !computed {
+                    map.entries.push((target, value.clone()));
+                    return Ok(value);
+                }
+            }
+            let value = value.call(&[key.clone()])?;
+            let mut map = wm.borrow_mut();
+            if let Some(slot) = map.entries.iter_mut().find(|(k, _)| k.identity() == id) {
+                slot.1 = value.clone();
+            } else {
+                map.entries.push((target, value.clone()));
+            }
+            Ok(value)
+        }).with_builtin_signature(name, 2));
+    }
+    proto.insert_hidden(js_text("has"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.has requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.identity();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        Ok(Value::Bool(map.entries.iter().any(|(k, _)| k.identity() == id)))
+    }).with_builtin_signature("has", 1));
+}
+
+fn install_weakmap_methods_2(proto: &mut ObjectStorage) {
+    proto.insert_hidden(js_text("delete"), Value::compiled_function(false, |r, _, args| {
+        let Value::WeakMap(wm) = r else { return Err(JsError::Thrown(Value::error("TypeError", "WeakMap.prototype.delete requires a WeakMap"))); };
+        let Ok(target) = WeakTarget::from_value(&argument(args, 0)) else { return Ok(Value::Bool(false)); };
+        let id = target.identity();
+        let mut map = wm.borrow_mut();
+        map.entries.retain(|(k, _)| k.is_alive());
+        if let Some(pos) = map.entries.iter().position(|(k, _)| k.identity() == id) {
+            map.entries.remove(pos);
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(false))
+        }
+    }).with_builtin_signature("delete", 1));
+    proto.symbols.get_or_insert_with(Default::default).define_data(SYM_TO_STRING_TAG, Value::text_vec("WeakMap".encode_utf16().collect()), PropertyAttributes { writable: false, enumerable: false, configurable: true });
 }

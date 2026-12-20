@@ -130,6 +130,10 @@ pub(super) fn make_instant_intrinsics() -> (ObjectHandle, Value) {
         Err(JsError::Thrown(Value::error("TypeError", "Temporal.Instant cannot be converted to a primitive value")))
     }).with_builtin_signature("valueOf", 0));
 
+    build_instant_ctor(proto)
+}
+
+fn build_instant_ctor(proto: ObjectStorage) -> (ObjectHandle, Value) {
     let proto_handle = Rc::new(RefCell::new(proto));
     let mut ctor = Value::compiled_function(true, |_, new_target, args| {
         if matches!(new_target, Value::Undefined) {

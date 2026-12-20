@@ -181,15 +181,18 @@ pub(super) fn install_primitive_methods(prototype: &mut ObjectStorage, default: 
     prototype.insert_hidden(JsText::Static(TOSTRING_KEY),
         Value::compiled_function(false, move |receiver, _, args| {
             let value = value_of(receiver)?;
-            if numeric && let Some(radix) = args.first().filter(|arg| !matches!(arg, Value::Undefined)) {
-                let radix = to_number(radix)?.trunc();
-                if !(2.0..=36.0).contains(&radix) {
-                    return Err(JsError::Thrown(Value::error("RangeError", "invalid number radix")));
-                }
-                let r = radix as u32;
-                if r != 10 {
-                    let Value::Number(n) = value else { unreachable!() };
-                    return Ok(Value::text_vec(number_to_radix_string(n, r).encode_utf16().collect()));
+            if numeric {
+                let radix = argument(args, 0);
+                if !matches!(radix, Value::Undefined) {
+                    let radix = to_number(&radix)?.trunc();
+                    if !(2.0..=36.0).contains(&radix) {
+                        return Err(JsError::Thrown(Value::error("RangeError", "invalid number radix")));
+                    }
+                    let r = radix as u32;
+                    if r != 10 {
+                        let Value::Number(n) = value else { unreachable!() };
+                        return Ok(Value::text_vec(number_to_radix_string(n, r).encode_utf16().collect()));
+                    }
                 }
             }
             to_string(value)
@@ -198,92 +201,96 @@ pub(super) fn install_primitive_methods(prototype: &mut ObjectStorage, default: 
         install_extra_string_methods(prototype);
     }
     if numeric {
-        let value_of_num = move |receiver: Value| -> JsResult<f64> {
-            let v = match receiver {
-                Value::Object(object) => object.borrow().boxed_primitive.clone(),
-                primitive => Some(primitive),
-            };
-            match v {
-                Some(Value::Number(n)) => Ok(n),
-                _ => Err(JsError::Thrown(Value::error("TypeError", "incompatible Number receiver"))),
-            }
-        };
-        prototype.insert_hidden(JsText::Owned(Rc::new("toFixed".encode_utf16().collect())),
-            Value::compiled_function(false, move |receiver, _, args| {
-                let n = value_of_num(receiver)?;
-                let digits = match args.first() {
-                    None | Some(Value::Undefined) => 0.0,
-                    Some(v) => {
-                        let d = to_number(v)?;
-                        if d.is_nan() { 0.0 } else { d.trunc() }
-                    }
-                };
-                if !(0.0..=100.0).contains(&digits) {
-                    return Err(JsError::Thrown(Value::error("RangeError", "toFixed() digits argument must be between 0 and 100")));
-                }
-                if !n.is_finite() {
-                    return to_string(Value::Number(n));
-                }
-                let s = if n.abs() >= 1e21 {
-                    format!("{n}")
-                } else {
-                    let res = format!("{:.*}", digits as usize, n);
-                    if res == "-0" || res.starts_with("-0.") && n == 0.0 { res.trim_start_matches('-').to_string() } else { res }
-                };
-                Ok(Value::text_vec(s.encode_utf16().collect()))
-            }).with_builtin_signature("toFixed", 1));
-        prototype.insert_hidden(JsText::Owned(Rc::new("toExponential".encode_utf16().collect())),
-            Value::compiled_function(false, move |receiver, _, args| {
-                let n = value_of_num(receiver)?;
-                if !n.is_finite() {
-                    return to_string(Value::Number(n));
-                }
-                let s = match args.first() {
-                    None | Some(Value::Undefined) => format!("{:e}", n),
-                    Some(v) => {
-                        let d = to_number(v)?.trunc();
-                        if d.is_nan() || !(0.0..=100.0).contains(&d) {
-                            return Err(JsError::Thrown(Value::error("RangeError", "toExponential() argument must be between 0 and 100")));
-                        }
-                        format!("{:.*e}", d as usize, n)
-                    }
-                };
-                let s = if let Some((mant, exp)) = s.split_once('e') {
-                    if exp.starts_with('-') { format!("{mant}e{exp}") } else { format!("{mant}e+{exp}") }
-                } else { s };
-                Ok(Value::text_vec(s.encode_utf16().collect()))
-            }).with_builtin_signature("toExponential", 1));
-        prototype.insert_hidden(JsText::Owned(Rc::new("toPrecision".encode_utf16().collect())),
-            Value::compiled_function(false, move |receiver, _, args| {
-                let n = value_of_num(receiver)?;
-                let Some(arg) = args.first().filter(|a| !matches!(a, Value::Undefined)) else {
-                    return to_string(Value::Number(n));
-                };
-                let p = to_number(arg)?.trunc();
-                if !n.is_finite() {
-                    return to_string(Value::Number(n));
-                }
-                if p.is_nan() || !(1.0..=100.0).contains(&p) {
-                    return Err(JsError::Thrown(Value::error("RangeError", "toPrecision() argument must be between 1 and 100")));
-                }
-                let p = p as usize;
-                let s = if n == 0.0 {
-                    if p == 1 { "0".to_string() } else { format!("0.{}", "0".repeat(p - 1)) }
-                } else {
-                    let exp = n.abs().log10().floor() as i32;
-                    if exp < -6 || exp >= p as i32 {
-                        let raw = format!("{:.*e}", p - 1, n);
-                        if let Some((m, e)) = raw.split_once('e') {
-                            if e.starts_with('-') { format!("{m}e{e}") } else { format!("{m}e+{e}") }
-                        } else { raw }
-                    } else {
-                        let frac = (p as i32 - 1 - exp).max(0) as usize;
-                        format!("{:.*}", frac, n)
-                    }
-                };
-                Ok(Value::text_vec(s.encode_utf16().collect()))
-            }).with_builtin_signature("toPrecision", 1));
+        install_number_methods(prototype);
     }
+}
+
+fn install_number_methods(prototype: &mut ObjectStorage) {
+    let value_of_num = move |receiver: Value| -> JsResult<f64> {
+        let v = match receiver {
+            Value::Object(object) => object.borrow().boxed_primitive.clone(),
+            primitive => Some(primitive),
+        };
+        match v {
+            Some(Value::Number(n)) => Ok(n),
+            _ => Err(JsError::Thrown(Value::error("TypeError", "incompatible Number receiver"))),
+        }
+    };
+    prototype.insert_hidden(JsText::Owned(Rc::new("toFixed".encode_utf16().collect())),
+        Value::compiled_function(false, move |receiver, _, args| {
+            let n = value_of_num(receiver)?;
+            let digits = match args.first() {
+                None | Some(Value::Undefined) => 0.0,
+                Some(v) => {
+                    let d = to_number(v)?;
+                    if d.is_nan() { 0.0 } else { d.trunc() }
+                }
+            };
+            if !(0.0..=100.0).contains(&digits) {
+                return Err(JsError::Thrown(Value::error("RangeError", "toFixed() digits argument must be between 0 and 100")));
+            }
+            if !n.is_finite() {
+                return to_string(Value::Number(n));
+            }
+            let s = if n.abs() >= 1e21 {
+                format!("{n}")
+            } else {
+                let res = format!("{:.*}", digits as usize, n);
+                if res == "-0" || res.starts_with("-0.") && n == 0.0 { res.trim_start_matches('-').to_string() } else { res }
+            };
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature("toFixed", 1));
+    prototype.insert_hidden(JsText::Owned(Rc::new("toExponential".encode_utf16().collect())),
+        Value::compiled_function(false, move |receiver, _, args| {
+            let n = value_of_num(receiver)?;
+            if !n.is_finite() {
+                return to_string(Value::Number(n));
+            }
+            let s = match args.first() {
+                None | Some(Value::Undefined) => format!("{:e}", n),
+                Some(v) => {
+                    let d = to_number(v)?.trunc();
+                    if d.is_nan() || !(0.0..=100.0).contains(&d) {
+                        return Err(JsError::Thrown(Value::error("RangeError", "toExponential() argument must be between 0 and 100")));
+                    }
+                    format!("{:.*e}", d as usize, n)
+                }
+            };
+            let s = if let Some((mant, exp)) = s.split_once('e') {
+                if exp.starts_with('-') { format!("{mant}e{exp}") } else { format!("{mant}e+{exp}") }
+            } else { s };
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature("toExponential", 1));
+    prototype.insert_hidden(JsText::Owned(Rc::new("toPrecision".encode_utf16().collect())),
+        Value::compiled_function(false, move |receiver, _, args| {
+            let n = value_of_num(receiver)?;
+            let Some(arg) = args.first().filter(|a| !matches!(a, Value::Undefined)) else {
+                return to_string(Value::Number(n));
+            };
+            let p = to_number(arg)?.trunc();
+            if !n.is_finite() {
+                return to_string(Value::Number(n));
+            }
+            if p.is_nan() || !(1.0..=100.0).contains(&p) {
+                return Err(JsError::Thrown(Value::error("RangeError", "toPrecision() argument must be between 1 and 100")));
+            }
+            let p = p as usize;
+            let s = if n == 0.0 {
+                if p == 1 { "0".to_string() } else { format!("0.{}", "0".repeat(p - 1)) }
+            } else {
+                let exp = n.abs().log10().floor() as i32;
+                if exp < -6 || exp >= p as i32 {
+                    let raw = format!("{:.*e}", p - 1, n);
+                    if let Some((m, e)) = raw.split_once('e') {
+                        if e.starts_with('-') { format!("{m}e{e}") } else { format!("{m}e+{e}") }
+                    } else { raw }
+                } else {
+                    let frac = (p as i32 - 1 - exp).max(0) as usize;
+                    format!("{:.*}", frac, n)
+                }
+            };
+            Ok(Value::text_vec(s.encode_utf16().collect()))
+        }).with_builtin_signature("toPrecision", 1));
 }
 
 

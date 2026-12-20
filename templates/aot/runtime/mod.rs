@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 
-#[path = "../promise.rs"]
+#[path = "../promise/mod.rs"]
 pub mod promise;
 #[path = "../modules.rs"]
 pub mod modules;
@@ -21,9 +21,9 @@ pub mod typed_array;
 pub mod gc;
 #[path = "../collections/mod.rs"]
 pub mod collections;
-#[path = "../regexp.rs"]
+#[path = "../regexp/mod.rs"]
 pub mod regexp;
-#[path = "../date.rs"]
+#[path = "../date/mod.rs"]
 pub mod date;
 #[path = "../generator.rs"]
 pub mod generator;

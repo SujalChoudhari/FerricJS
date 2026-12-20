@@ -191,6 +191,11 @@ pub(super) fn make_array_buffer_intrinsics(shared: bool) -> (ObjectHandle, Value
         Value::text_vec(name.encode_utf16().collect()),
         PropertyAttributes { writable: false, enumerable: false, configurable: true },
     );
+    build_array_buffer_ctor(proto, shared)
+}
+
+fn build_array_buffer_ctor(proto: ObjectStorage, shared: bool) -> (ObjectHandle, Value) {
+    let name = if shared { "SharedArrayBuffer" } else { "ArrayBuffer" };
     let proto_handle = Rc::new(RefCell::new(proto));
 
     let mut ctor = Value::compiled_function(true, move |_, new_target, args| {
