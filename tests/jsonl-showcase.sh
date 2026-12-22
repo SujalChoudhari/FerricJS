@@ -6,9 +6,10 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(dirname "$shipment")/..}"
 source=examples/cli/jsonl
-cp -R "$source" "$scratch/source"
+mkdir "$scratch/source"
+cp "$source/"*.mjs "$scratch/source/"
 "$shipment" build --aot-only "$scratch/source/main.mjs" -o "$scratch/jsonl-summary"
-rm "$scratch/source/"*.mjs "$scratch/source/events.jsonl"
+rm "$scratch/source/"*.mjs
 rmdir "$scratch/source"
 cp "$source/events.jsonl" "$scratch/events.jsonl"
 
