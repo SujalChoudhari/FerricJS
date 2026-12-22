@@ -73,5 +73,11 @@ jobs:
       - name: Run standalone host checks
         run: bash tests/standalone-host.sh target/debug/shipment
 
+      - name: Run direct host checks
+        run: bash tests/native-host.sh target/debug/shipment
+
+      - name: Run JSON Lines showcase checks
+        run: bash tests/jsonl-showcase.sh target/debug/shipment
+
       - name: Run Linux preview container check
         run: bash tests/preview.sh target/debug/shipment

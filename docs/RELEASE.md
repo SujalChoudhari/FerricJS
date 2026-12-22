@@ -10,8 +10,6 @@ Download the archive and matching checksum from [GitHub Releases](https://github
 sha256sum --check shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar -xzf shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz
 install -Dm755 shipment "$HOME/.local/bin/shipment"
-mkdir -p ~/.local/bin
-install -m 755 shipment ~/.local/bin/shipment
 ```
 
 ```sh
@@ -35,7 +33,7 @@ bash scripts/release-linux.sh
 ```
 
 The gate runs the Rust, reference, AOT, inference, differential, packaging,
-host, and deployment checks. It produces the versioned archive and its
+host, JSON Lines showcase, and deployment checks. It produces the versioned archive and its
 checksum under `target/release-preview/`. It also verifies the archive,
 extracts `shipment` into a clean Ubuntu build container, builds a direct
 script and an embedded module, and then runs both applications offline.
@@ -57,7 +55,8 @@ bash scripts/verify-linux-download.sh \
   and runs `tests/reference.sh`, `tests/aot.sh`, `tests/inference.sh`,
   `tests/direct-conformance.sh` (covering both `specialized` and `general`
   direct modes), `tests/native-modules.sh` (module coverage),
-  `tests/packaging.sh`, `tests/standalone-host.sh`, and `tests/preview.sh`.
+  `tests/packaging.sh`, the embedded and direct host checks, the JSON Lines
+  showcase, and `tests/preview.sh`.
 - **Release verification** (`.github/workflows/release-verify.yml`): triggers
   on `v*` tag pushes or manual `workflow_dispatch`. It runs
   `scripts/release-linux.sh` on `ubuntu-24.04` with pinned Rust `1.98.1` and
