@@ -266,7 +266,11 @@ fn read_program(
         for script in preludes.iter().map(String::as_str).chain([source.as_str()]) {
             let (present, literals) = module_aot::dynamic_requests(input, script, source_type)?;
             has_import |= present;
-            requests.extend(literals.into_iter().filter(|request| request.starts_with("./") || request.starts_with("../")));
+            requests.extend(literals.into_iter().filter(|request| {
+                request.starts_with("./")
+                    || request.starts_with("../")
+                    || matches!(request.as_str(), "ferric:cli" | "ferric:fs")
+            }));
         }
         requests.sort();
         requests.dedup();

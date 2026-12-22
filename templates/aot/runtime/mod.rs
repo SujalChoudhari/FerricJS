@@ -31,6 +31,7 @@ pub mod generator;
 pub mod extras;
 #[path = "../temporal/mod.rs"]
 pub mod temporal;
+pub mod host;
 
 pub type ArrayBufferHandle = Rc<typed_array::ArrayBufferData>;
 pub type TypedArrayHandle = Rc<typed_array::TypedArrayData>;

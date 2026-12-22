@@ -23,6 +23,45 @@ pub(super) struct Plan {
     pub(super) exports: HashMap<ExportName, Export>,
     pub(super) stars: Vec<usize>,
     pub(super) namespace: usize,
+    pub(super) synthetic_host: Option<&'static str>,
+}
+
+pub(super) const HOST_MODULES: &[(&str, &[&str])] = &[
+    ("ferric:cli", &["args", "readStdin", "writeStdout", "writeStderr", "exit"]),
+    ("ferric:fs", &["readText", "writeText"]),
+];
+
+pub(super) fn synthetic_host_plan(
+    specifier: &'static str,
+    export_list: &[&'static str],
+    next_slot: &mut usize,
+) -> Plan {
+    let mut interner = Interner::default();
+    let mut local = BTreeMap::new();
+    let mut exports = HashMap::new();
+    for &export_name in export_list {
+        let sym = interner.get_or_intern(export_name);
+        local.insert(sym, (*next_slot, false));
+        exports.insert(name(&interner, sym), Export::Local(sym));
+        *next_slot += 1;
+    }
+    let namespace = *next_slot;
+    *next_slot += 1;
+    Plan {
+        interner,
+        statements: Vec::new(),
+        dependencies: Vec::new(),
+        has_await: false,
+        has_dynamic: false,
+        literal_imports: Vec::new(),
+        local,
+        var_symbols: BTreeSet::new(),
+        imports: BTreeMap::new(),
+        exports,
+        stars: Vec::new(),
+        namespace,
+        synthetic_host: Some(specifier),
+    }
 }
 
 #[derive(Default)]
@@ -87,6 +126,7 @@ pub(super) fn parse_plan(
     path: &Path,
     source: &str,
     paths: &HashMap<PathBuf, usize>,
+    host_indices: &HashMap<&'static str, usize>,
     next_slot: &mut usize,
 ) -> Result<Plan> {
     let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
@@ -101,9 +141,12 @@ pub(super) fn parse_plan(
     let resolve = |symbol: Sym| {
         let text = interner.resolve_expect(symbol);
         let specifier = text.utf8().ok_or("module specifier must be Unicode text")?;
+        if let Some(&index) = host_indices.get(specifier) {
+            return Ok(index);
+        }
         if !specifier.starts_with("./") && !specifier.starts_with("../") {
             return Err(format!(
-                "native modules require relative source imports; got {specifier:?}"
+                "native modules require relative source imports or ferric:cli / ferric:fs; got {specifier:?}"
             ));
         }
         let path = path
@@ -165,6 +208,7 @@ pub(super) fn parse_plan(
         exports,
         stars,
         namespace,
+        synthetic_host: None,
     })
 }
 

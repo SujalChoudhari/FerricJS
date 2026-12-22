@@ -282,6 +282,9 @@ pub fn evaluate(
 }
 
 fn import_target(modules: &[Module], referrer: usize, request: &str) -> Option<usize> {
+    if matches!(request, "ferric:cli" | "ferric:fs") {
+        return modules.iter().position(|module| module.path == request);
+    }
     if !request.starts_with("./") && !request.starts_with("../") {
         return None;
     }

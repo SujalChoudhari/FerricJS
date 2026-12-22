@@ -45,7 +45,7 @@ cargo build --locked --bin shipment
   ```sh
   ./target/debug/shipment build --release --aot-only input.js -o my-aot-app
   ```
-- **Build with the embedded Boa engine (for runtime module loading, `ferric:*`, `rust:*`)**:
+- **Build with the embedded Boa engine (for runtime module loading, `ferric:csv`, `rust:*`)**:
   ```sh
   ./target/debug/shipment build --release --embedded module.mjs -o my-embedded-app
   ```
@@ -60,7 +60,7 @@ Direct builds use Boa at build time to parse JavaScript. The generated program u
 | Objects and collections | Prototypes, data and accessor properties, sparse arrays, Proxy / Reflect, Map / Set, and weak collections |
 | Built-ins | Math, JSON, Date, RegExp, BigInt, Promise, Temporal, typed arrays, ArrayBuffer and DataView |
 | Modules | Relative ES module graphs, live bindings, re-exports, cycles, top-level await, and dynamic imports within the compiled graph |
-| Standalone host | `console.log`, `performance.now()`, and `readText()` for the first file argument or stdin |
+| Standalone host | `console.log`, `performance.now()`, `readText()` for the first file argument or stdin, plus `ferric:cli` and `ferric:fs` |
 
 These features have varying conformance coverage. See the [pinned Test262 results](../tests/conformance/baseline.md) for the measured cases. `shipment check` validates syntax and applicable module links. Use `shipment build --aot-only` to verify that the program can build directly.
 
@@ -68,12 +68,17 @@ When source such as `eval` or `new Function` requires runtime parsing, the defau
 
 For a direct build, relative literal `import()` targets can be included at build time and computed specifiers can select a target in the included graph. Hybrid module builds can also resolve supported relative modules from disk. Browser DOM, Node.js APIs and package resolution are outside the standalone host.
 
-## 3. Standalone Embedded Modules & Rust Crate FFI
+## 3. Standalone Host Modules & Rust Crate FFI
 
-When built with `--embedded`, ES modules (`.mjs`) can import:
+Both direct AOT builds (including `--aot-only` and dynamic `import()` in `.js` scripts) and `--embedded` support:
 
 - `ferric:cli` (`args`, `readStdin`, `writeStdout`, `writeStderr`, `exit`)
 - `ferric:fs` (`readText`, `writeText`)
+
+Both enforce exact argument counts and strict primitive types (throwing `TypeError` on wrong arity/type or unpaired surrogates, `RangeError` for `exit` outside `0..=255`, and `Error` on I/O failures).
+
+When built with `--embedded`, ES modules (`.mjs`) can additionally import:
+
 - `ferric:csv` (`parse`)
 - `rust:<crate>` configured in `ferric.json` next to the entry module (supports synchronous `Result<T, E>` functions over `f64`, `bool`, `String`, and `Vec<u8>` / `Uint8Array`).
 

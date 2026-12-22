@@ -70,6 +70,7 @@ fn write_runtime_templates(src: &Path) -> Result<()> {
             ("error.rs", include_str!("../templates/aot/runtime/error.rs")),
             ("function.rs", include_str!("../templates/aot/runtime/function.rs")),
             ("globals.rs", include_str!("../templates/aot/runtime/globals.rs")),
+            ("host.rs", include_str!("../templates/aot/runtime/host.rs")),
             ("iterator.rs", include_str!("../templates/aot/runtime/iterator.rs")),
             ("math.rs", include_str!("../templates/aot/runtime/math.rs")),
             ("primitives.rs", include_str!("../templates/aot/runtime/primitives.rs")),

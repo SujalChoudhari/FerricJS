@@ -101,7 +101,10 @@ pub fn lower_module_body_with_vm(
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {
-        if symbol != Sym::DEFAULT_EXPORT && compiler.reserved(symbol) {
+        if symbol != Sym::DEFAULT_EXPORT
+            && compiler.name(symbol) != Some("readText")
+            && compiler.reserved(symbol)
+        {
             return Err("module binding shadows a native built-in".into());
         }
         locals.insert(symbol, mutable);
