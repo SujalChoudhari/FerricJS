@@ -117,3 +117,10 @@ Use the JSON report to track cases that block the gate.
 python3 tests/conformance/test262.py /tmp/ferricjs-test262 \
   --native-harness --require-complete-profile --json /tmp/ferricjs-release-conformance.json
 ```
+
+## Resume a long run
+
+Pass `--checkpoint-dir PATH` to save each completed batch of 128 variants.
+Rerun with the same compiler, corpus, runner, selection, host, and timeout
+settings to reuse completed batches. The final JSON report is written
+after all selected variants have a result.
