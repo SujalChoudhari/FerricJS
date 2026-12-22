@@ -10,12 +10,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 import yaml
 
@@ -415,9 +417,11 @@ def prepare_runtime_cache(snapshot_dir, env):
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help=f"clean Test262 checkout at {REVISION}")
     parser.add_argument("--shipment", type=Path, default=Path("target/debug/shipment"))
+    parser.add_argument("--compiler-revision", help="source revision of the supplied shipment binary")
     parser.add_argument("--match", action="append", default=[],
                         help="glob relative to Test262 test/, repeatable")
     parser.add_argument("--native-harness", action="store_true",
@@ -459,6 +463,7 @@ def main():
     root = checkout / "test"
     args.harness = checkout / "harness"
 
+    print("Test262: reading the pinned corpus inventory", file=sys.stderr, flush=True)
     selected = []
     for file in sorted(file for tree in TREES for file in (root / tree).rglob("*.js")):
         path = file.relative_to(root).as_posix()
@@ -479,6 +484,7 @@ def main():
             for chunk in iter(lambda: executable.read(1024 * 1024), b""):
                 digest.update(chunk)
         args.shipment = compiler
+        print(f"Test262: preparing the runtime for {len(selected)} variants", file=sys.stderr, flush=True)
         args.runtime_cache = prepare_runtime_cache(Path(snapshot), env)
         with ThreadPoolExecutor(max_workers=args.jobs) as workers:
             results = []
@@ -490,6 +496,10 @@ def main():
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
               "edition": EDITION, "shipment_sha256": digest.hexdigest(),
+              "compiler_revision": args.compiler_revision,
+              "host": platform.platform(), "jobs": args.jobs,
+              "build_timeout_seconds": args.build_timeout, "run_timeout_seconds": args.run_timeout,
+              "elapsed_seconds": round(time.monotonic() - started, 2),
               "execution_path": DIRECT, "native_harness": args.native_harness,
               "cargo_dev_debug": env.get("CARGO_PROFILE_DEV_DEBUG", "0"),
               "cargo_incremental": env.get("CARGO_INCREMENTAL", "0"),
