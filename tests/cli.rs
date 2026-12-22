@@ -305,4 +305,13 @@ fn explains_why_es_module_specialization_toggle_has_no_effect() {
     assert!(output.status.success(), "{output:?}");
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("ES modules already use general native lowering"), "{diagnostic}");
+
+    fs::write(dir.path().join("entry.js"), "console.log(42);").unwrap();
+    let output = shipment()
+        .current_dir(dir.path())
+        .args(["emit-rust", "entry.js", "--no-type-specialization", "-o", "script"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
