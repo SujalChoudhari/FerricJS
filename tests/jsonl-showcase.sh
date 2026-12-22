@@ -29,7 +29,7 @@ if [[ ${FERRIC_TEST_DOCKER:-0} == 1 ]]; then
         --mount "type=bind,source=$scratch/events.jsonl,target=/events.jsonl,readonly" \
         ubuntu:24.04 /bin/sh -eu -c '
             for tool in node cargo rustc; do
-                ! command -v "$tool"
+                if command -v "$tool"; then exit 1; fi
             done
             /jsonl-summary --field city /events.jsonl
         ' > "$scratch/container.out"
