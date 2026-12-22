@@ -2,6 +2,7 @@
 """Measure the same JSON Lines command across script and standalone builds."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ def benchmark(args, directory):
         metadata[runtime].update(build_ms=build_ms, executable_bytes=binary.stat().st_size)
 
     rows = {}
+    inputs = {}
     for name, count in [("tiny", 3), ("large", args.records)]:
         data = directory / (name + ".jsonl")
         data.write_text("".join(
@@ -63,6 +65,7 @@ def benchmark(args, directory):
             for i in range(count)
         ), encoding="utf-8")
         expected = {"records": count, "matched": (count + 2) // 3}
+        inputs[name] = {"records": count, "bytes": data.stat().st_size}
         samples = {runtime: [] for runtime in commands}
         for _ in range(args.repetitions):
             for runtime, command in commands.items():
@@ -86,7 +89,12 @@ def benchmark(args, directory):
                 "mib_per_second": data.stat().st_size * 1000 / (median * 1024**2),
                 "samples_ms": samples[runtime],
             }
-    return {"platform": platform.platform(), "runtimes": metadata, "workloads": rows}
+    with args.shipment.open("rb") as executable:
+        compiler_hash = hashlib.file_digest(executable, "sha256").hexdigest()
+    return {
+        "platform": platform.platform(), "shipment_sha256": compiler_hash,
+        "repetitions": args.repetitions, "inputs": inputs, "runtimes": metadata, "workloads": rows,
+    }
 
 
 def main():
