@@ -98,6 +98,13 @@ bash tests/preview.sh
 
 The reference check uses Node 24.21.0. The deployment check uses Docker. It copies only the two executables into an Ubuntu 24.04 container with networking disabled, checks that the language toolchains are absent, and verifies output. The runtime needs compatible Linux system libraries. The preview establishes Ubuntu 24.04 as the deployment baseline; other platforms and older glibc releases have no verified baseline yet.
 
+## Build a standalone JSON Lines tool
+
+The [JSON Lines showcase](examples/cli/jsonl/README.md) uses local ES modules
+and the native `ferric:cli` and `ferric:fs` host imports. Compare its startup,
+large-file throughput, memory, and executable size in the
+[CLI benchmark](benchmarks/JSONL.md).
+
 ## Build a standalone CSV tool
 
 ```sh

@@ -21,7 +21,8 @@ export CARGO_TARGET_DIR=$(realpath -m "$CARGO_TARGET_DIR")
 cargo test --locked
 cargo build --locked --release --bin shipment
 shipment="$CARGO_TARGET_DIR/release/shipment"
-for check in reference aot inference direct-conformance packaging standalone-host preview; do
+export FERRIC_TEST_DOCKER=1
+for check in reference aot inference direct-conformance native-modules packaging standalone-host native-host jsonl-showcase preview; do
     bash "tests/$check.sh" "$shipment"
 done
 

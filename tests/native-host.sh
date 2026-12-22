@@ -85,6 +85,8 @@ writeText(outFile, `${tag}:${stdinText}`);
 const roundTrip = readText(outFile);
 assert(roundTrip === `${tag}:${stdinText}`, "fs round-trip");
 assertThrows(() => readText(`${outFile}.missing`), Error, "missing file Error");
+assertThrows(() => readText("invalid-utf8"), Error, "invalid UTF-8");
+assertThrows(() => writeText(".", "text"), Error, "write to directory");
 try {
     readText(`${outFile}.missing`);
 } catch (e) {
@@ -129,7 +131,7 @@ if grep -qi boa "$scratch/tree"; then
     echo "AOT host project unexpectedly depends on Boa" >&2
     exit 1
 fi
-if [[ -f "$scratch/emitted/src/ferric_vm.rs" ]]; then
+if [[ -e "$scratch/emitted/src/ferric_vm" || -f "$scratch/emitted/src/ferric_vm.rs" ]]; then
     echo "AOT host project unexpectedly emitted ferric_vm.rs" >&2
     exit 1
 fi
@@ -144,13 +146,14 @@ run_and_verify() {
     local bin="$1"
     local file="$2"
     local status=0
-    printf 'hello ✓' | "$bin" "$file" 'tag-1' >"$scratch/stdout" 2>"$scratch/stderr" || status=$?
+    (cd "$scratch" && printf 'hello ✓' | "$bin" "${file##*/}" 'tag-1') >"$scratch/stdout" 2>"$scratch/stderr" || status=$?
     [[ "$status" -eq 7 ]]
     [[ "$(cat "$file")" == 'tag-1:hello ✓' ]]
     [[ "$(cat "$scratch/stdout")" == 'out:tag-1:hello ✓' ]]
     [[ "$(cat "$scratch/stderr")" == 'err:tag-1' ]]
 }
 
+printf '\377' > "$scratch/invalid-utf8"
 run_and_verify "$scratch/host-aot" "$scratch/aot.txt"
 run_and_verify "$scratch/host-emb" "$scratch/emb.txt"
 
