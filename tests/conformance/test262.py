@@ -373,6 +373,41 @@ def write_json(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def run_checkpointed(selected, root, args, env, metadata):
+    checkpoint = args.checkpoint_dir
+    if checkpoint:
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        index = checkpoint / "run.json"
+        if index.exists():
+            if json.loads(index.read_text(encoding="utf-8")) != metadata:
+                raise ValueError("checkpoint metadata does not match this run")
+        else:
+            write_json(index, metadata)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+        for start in range(0, len(selected), 128):
+            batch = selected[start:start + 128]
+            path = checkpoint / f"{start:06d}.json" if checkpoint else None
+            if path and path.exists():
+                items = json.loads(path.read_text(encoding="utf-8"))
+                expected = [json.loads(json.dumps(asdict(case))) for case in batch]
+                if [item["case"] for item in items] != expected:
+                    raise ValueError(f"checkpoint cases do not match {path}")
+                completed = [
+                    Result(case, **{key: value for key, value in item.items() if key != "case"})
+                    for case, item in zip(batch, items, strict=True)
+                ]
+            else:
+                completed = list(workers.map(lambda case: run_case(case, root, args, env), batch))
+                if path:
+                    write_json(path, [asdict(result) for result in completed])
+            results.extend(completed)
+            if len(results) // 1000 > start // 1000 or len(results) == len(selected):
+                print(f"Test262: {len(results)}/{len(selected)} variants", file=sys.stderr, flush=True)
+    return results
+
+
 def incomplete_profile(results):
     return Counter(
         result.status for result in results
@@ -432,6 +467,8 @@ def main():
     parser.add_argument("--build-timeout", type=float, default=120)
     parser.add_argument("--run-timeout", type=float, default=10)
     parser.add_argument("--json", type=Path, help="write the complete result, including each variant")
+    parser.add_argument("--checkpoint-dir", type=Path,
+                        help="save batches of 128 and reuse them on subsequent identical runs")
     parser.add_argument("--baseline", type=Path,
                         help="fail if any previously passing variant loses its pass")
     args = parser.parse_args()
@@ -486,12 +523,15 @@ def main():
         args.shipment = compiler
         print(f"Test262: preparing the runtime for {len(selected)} variants", file=sys.stderr, flush=True)
         args.runtime_cache = prepare_runtime_cache(Path(snapshot), env)
-        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-            results = []
-            for result in workers.map(lambda case: run_case(case, root, args, env), selected):
-                results.append(result)
-                if len(results) % 1000 == 0:
-                    print(f"Test262: {len(results)}/{len(selected)} variants", file=sys.stderr, flush=True)
+        metadata = {
+            "test262_revision": REVISION, "selection": args.match,
+            "compiler_sha256": digest.hexdigest(), "native_harness": args.native_harness,
+            "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "build_timeout": args.build_timeout, "run_timeout": args.run_timeout,
+            "host": platform.platform(),
+            "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        }
+        results = run_checkpointed(selected, root, args, env, metadata)
 
     summary = summarize(results)
     report = {"schema": 1, "test262_revision": REVISION, "selection": args.match,
