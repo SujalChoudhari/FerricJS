@@ -361,3 +361,34 @@ with `--native-harness` (excluding `annexB` and `intl402`):
   `built-ins/Atomics/{wait,waitAsync,notify}`, legacy `new Function(...)` tests
   outside `built-ins/Function/constructor/`, and Stage 3/4 syntax (`decorators`,
   `import.defer`, `import.source`) rejected by `boa_parser 0.22.0`.
+
+## v0.1.1 focused spot check
+
+The released compiler at `47ffc71` (SHA-256
+`37cb6d489fd79854b87781fdfb95192d4f4bdefd367b1e2b49025cba425e44aa`)
+ran a focused native-harness selection on Linux x86-64 with Rust 1.98.1.
+The selection uses the same pinned Test262 revision as the historical runs.
+
+| Selection | Outcome |
+| --- | --- |
+| Top-level await, construction and rejection | 3 native passes, including one expected runtime exception, and 1 expected parse rejection |
+| Promise.all, resolve element length and array setter isolation | 4 native passes |
+| Atomics.wait, agent index coercion and value mismatch | 4 runtime failures in fixtures that require `$262.agent` |
+
+The two worker fixtures fail when accessing the missing Test262 agent
+host API. These failures are evidence of a host gap. This handpicked
+selection provides no whole-profile pass rate.
+
+```sh
+python3 tests/conformance/test262.py /tmp/ferricjs-test262 \
+  --shipment /path/to/shipment --compiler-revision 47ffc71 --native-harness \
+  --match 'language/module-code/top-level-await/await-expr-new-expr.js' \
+  --match 'language/module-code/top-level-await/await-expr-reject-throws.js' \
+  --match 'language/module-code/top-level-await/module-import-rejection.js' \
+  --match 'language/module-code/top-level-await/no-operand.js' \
+  --match 'built-ins/Promise/all/resolve-element-function-length.js' \
+  --match 'built-ins/Promise/all/does-not-invoke-array-setters.js' \
+  --match 'built-ins/Atomics/wait/symbol-for-index-throws-agent.js' \
+  --match 'built-ins/Atomics/wait/value-not-equal.js' \
+  --json /tmp/ferricjs-v011-focused-test262.json
+```
