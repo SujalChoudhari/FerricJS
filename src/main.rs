@@ -34,6 +34,12 @@ enum Command {
         input: PathBuf,
         #[arg(long, value_enum)]
         source_type: Option<ParseGoal>,
+        /// Validate direct AOT lowering without generating files or invoking Cargo.
+        #[arg(long, conflicts_with = "vm")]
+        aot_only: bool,
+        /// Validate native lowering with FerricVM enabled without invoking Cargo.
+        #[arg(long)]
+        vm: bool,
     },
     /// Generate a Cargo project from a JavaScript entry.
     EmitRust {
@@ -115,8 +121,12 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Check { input, source_type } => {
+        Command::Check { input, source_type, aot_only, vm } => {
             let source_type = source_type.map_or_else(|| SourceType::from_path(&input), Into::into);
+            if aot_only || vm {
+                read_program(&input, source_type, false, aot_only, vm, true, &[])?;
+                return Ok(());
+            }
             let source = read_and_check(&input, source_type)?;
             if source_type == SourceType::Module {
                 let config = native_config::Config::load(&input)?;
@@ -161,7 +171,8 @@ fn run(command: Command) -> Result<()> {
             vm,
             no_type_specialization,
         } => {
-            let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
+            let source_type = SourceType::from_path(&input);
+            let program = read_program(&input, source_type, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
             let staging = tempfile::tempdir_in(output_parent(&output))?;
             let project = staging.path().join("project");
             project_writer::write_project(&project, &program)?;
@@ -191,7 +202,8 @@ fn run(command: Command) -> Result<()> {
             for script in &test_script {
                 validate_executable_destination(script, &output)?;
             }
-            let program = read_program(&input, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
+            let source_type = SourceType::from_path(&input);
+            let program = read_program(&input, source_type, embedded, aot_only, vm, !no_type_specialization, &test_script)?;
             for module in &program.modules {
                 validate_executable_destination(&module.path, &output)?;
             }
@@ -234,13 +246,16 @@ impl Program {
 
 fn read_program(
     input: &Path,
+    source_type: SourceType,
     embedded: bool,
     aot_only: bool,
     vm: bool,
     specialize: bool,
     test_scripts: &[PathBuf],
 ) -> Result<Program> {
-    let source_type = SourceType::from_path(input);
+    if !specialize && source_type == SourceType::Module {
+        eprintln!("warning: {}: ES modules already use general native lowering; --no-type-specialization has no effect", input.display());
+    }
     let source = read_and_check(input, source_type)?;
     let preludes = test_scripts.iter()
         .map(|script| read_and_check(script, SourceType::Script))
@@ -408,10 +423,14 @@ fn lower_direct_program(
             }),
         }
         .map_err(|reason| {
-            format!(
-                "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
-                input.display()
-            )
+            let advice = if reason.contains("runtime-created JavaScript source") {
+                "Remove --aot-only to allow FerricVM for runtime-created source."
+            } else if reason.contains("native modules require relative source imports") {
+                "Use a supported local module specifier, or --embedded for embedded host modules."
+            } else {
+                "Use --embedded to try the same source with the Boa engine."
+            };
+            format!("{}: direct compilation unavailable: {reason}\n  {advice}", input.display())
         })?;
         if script_referrer.is_some() {
             let graph = module_aot::lower_script_graph(

@@ -17,15 +17,22 @@ cargo build --locked --bin shipment
   ./target/debug/shipment check path/to/script.js
   ./target/debug/shipment check path/to/module.mjs
   ```
+- **Check native lowering without writing a Cargo project or running Cargo**:
+  ```sh
+  shipment check --aot-only input.mjs
+  shipment check --vm input.mjs
+  ```
+  A successful preflight verifies lowering. Use `build` to verify the emitted Rust compiles.
 - **Build a native executable (direct AOT compilation, default)**:
   ```sh
   shipment build input.js
   ./input
   ```
-- **Build without type specialization (general native `Value` lowering)**:
+- **Build a script without type specialization**:
   ```sh
   ./target/debug/shipment build --release --no-type-specialization input.js -o my-app-general
   ```
+  ES modules already use general native lowering. Scripts that need shared lexical bindings can also use general lowering.
 - **Emit the generated Rust/Cargo project for inspection**:
   ```sh
   ./target/debug/shipment emit-rust input.js -o generated-project

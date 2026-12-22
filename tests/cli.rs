@@ -266,3 +266,43 @@ fn reports_missing_imports_and_emits_without_running_module_bodies() {
             .contains("dependency.mjs")
     );
 }
+
+#[test]
+fn preflight_checks_the_selected_native_path_without_cargo() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("entry.mjs"), "import './dependency.mjs';").unwrap();
+    fs::write(dir.path().join("dependency.mjs"), "console.log(eval('42'));").unwrap();
+    let check = |flags: &[&str]| {
+        shipment()
+            .current_dir(dir.path())
+            .env("CARGO", dir.path().join("missing-cargo"))
+            .args(["check", "entry.mjs"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert!(check(&[]).status.success());
+    let direct = check(&["--aot-only"]);
+    let diagnostic = String::from_utf8_lossy(&direct.stderr);
+    assert!(!direct.status.success(), "{direct:?}");
+    assert!(diagnostic.contains("dependency.mjs"), "{diagnostic}");
+    assert!(diagnostic.contains("runtime-created JavaScript source"), "{diagnostic}");
+    assert!(diagnostic.contains("FerricVM"), "{diagnostic}");
+    let hybrid = check(&["--vm"]);
+    assert!(hybrid.status.success(), "{hybrid:?}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn explains_why_es_module_specialization_toggle_has_no_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("entry.mjs"), "export const answer = 42;").unwrap();
+    let output = shipment()
+        .current_dir(dir.path())
+        .args(["emit-rust", "entry.mjs", "--no-type-specialization", "-o", "generated"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("ES modules already use general native lowering"), "{diagnostic}");
+}
