@@ -48,3 +48,20 @@ bash scripts/verify-linux-download.sh \
   shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
   shipment-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
+
+## GitHub Actions verification
+
+- **PR checks** (`.github/workflows/ci.yml`): runs on `ubuntu-24.04` with
+  pinned Rust `1.98.1` and Node `24.21.0` for pull requests, pushes to `main`,
+  and manual dispatches. It executes `cargo test --locked`, builds `shipment`,
+  and runs `tests/reference.sh`, `tests/aot.sh`, `tests/inference.sh`,
+  `tests/direct-conformance.sh` (covering both `specialized` and `general`
+  direct modes), `tests/native-modules.sh` (module coverage),
+  `tests/packaging.sh`, `tests/standalone-host.sh`, and `tests/preview.sh`.
+- **Release verification** (`.github/workflows/release-verify.yml`): triggers
+  on `v*` tag pushes or manual `workflow_dispatch`. It runs
+  `scripts/release-linux.sh` on `ubuntu-24.04` with pinned Rust `1.98.1` and
+  Node `24.21.0`, then uploads the versioned archive, `.sha256` checksum, and
+  `release-linux.log` as workflow artifacts. The workflow uses read-only
+  permissions (`contents: read`) with no publishing credentials; creating or
+  publishing a GitHub Release remains a separate manual step.
