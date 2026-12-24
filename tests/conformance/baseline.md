@@ -392,3 +392,46 @@ python3 tests/conformance/test262.py /tmp/ferricjs-test262 \
   --match 'built-ins/Atomics/wait/value-not-equal.js' \
   --json /tmp/ferricjs-v011-focused-test262.json
 ```
+
+## v0.1.1 full native-harness baseline
+
+The published Linux compiler at `47ffc71` completed the pinned Test262
+revision `d13898713a32f2078d86b3248e03c3dd5bd8fbcd`. The compiler SHA-256
+is `37cb6d489fd79854b87781fdfb95192d4f4bdefd367b1e2b49025cba425e44aa`.
+The full selection used `--native-harness --jobs 2` on Linux x86-64,
+glibc 2.39, with Rust 1.98.1 and build/run budgets of 120/10 seconds.
+The completed run took 39 hours, 4 minutes, 15 seconds. The
+[compressed JSON report](v0.1.1-full-report.json.gz) includes every result.
+
+| Outcome | Variants |
+| --- | ---: |
+| Passed | 87,879 |
+| Unsupported | 1,836 |
+| Failed | 1,955 |
+| Skipped | 11,776 |
+| Runtime timeout | 4 |
+| Rust build error | 4 |
+| Total across 53,849 files | 103,454 |
+
+Within the strict AOT profile, 87,879 of 91,678 variants passed (95.856%).
+Of 80,762 executions, 79,184 passed, including 46 expected runtime
+exceptions. The other passes were 8,672 expected parse rejections and
+23 expected resolution rejections.
+
+Direct lowering accounted for 1,806 unsupported variants and standalone
+module loader contracts for 30. Skips included 538 runtime-source variants
+and 11,238 Annex B, Intl, staging, and harness variants. Failures included
+1,443 unexpected process outcomes, 371 parse diagnostics, 124 async failure
+signals, 10 resolution diagnostics, four missing async completion signals,
+and three unexpected runtime outcomes.
+
+The runner exited 1 because of the four URI timeouts and four Rust build
+errors. A minimal top-level `using` module also reproduced the missing
+`_using_scope` error on the native CLI integration compiler.
+
+- [#65](https://github.com/SujalChoudhari/FerricJS/issues/65) tracks the missing Test262 worker host.
+- [#66](https://github.com/SujalChoudhari/FerricJS/issues/66) tracks invalid Rust for top-level module `using`.
+- [#67](https://github.com/SujalChoudhari/FerricJS/issues/67) tracks valid `await using` declarations rejected during parsing.
+- [#68](https://github.com/SujalChoudhari/FerricJS/issues/68) tracks computed dynamic imports that miss bundled fixtures.
+- [#69](https://github.com/SujalChoudhari/FerricJS/issues/69) tracks the URI timeouts.
+- [#70](https://github.com/SujalChoudhari/FerricJS/issues/70) tracks the edition and host-profile audit for decorators, deferred imports, and ShadowRealm.
