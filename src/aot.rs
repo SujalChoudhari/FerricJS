@@ -30,9 +30,10 @@ enum Kind {
 }
 
 pub fn lower(source: &str) -> Result<String> {
+    let preprocessed = ferricjs::preprocess_await_using(source);
     let mut interner = Interner::default();
     let scope = Scope::new_global();
-    let script = Parser::new(Source::from_bytes(source))
+    let script = Parser::new(Source::from_bytes(preprocessed.as_ref()))
         .parse_script(&scope, &mut interner)
         .map_err(|error| error.to_string())?;
     let mut lowerer = Lowerer {

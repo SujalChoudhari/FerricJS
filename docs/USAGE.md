@@ -12,17 +12,19 @@ cargo build --locked --bin shipment
 
 ### Commands
 
-- **Check syntax / module graph without running**:
+- **Check syntax / module graph without running (or preflight AOT / VM lowering)**:
   ```sh
   ./target/debug/shipment check path/to/script.js
   ./target/debug/shipment check path/to/module.mjs
+  ./target/debug/shipment check --aot-only path/to/module.mjs
+  ./target/debug/shipment check --vm path/to/script.js
   ```
 - **Build a native executable (direct AOT compilation, default)**:
   ```sh
   shipment build input.js
   ./input
   ```
-- **Build without type specialization (general native `Value` lowering)**:
+- **Build without type specialization (general native `Value` lowering; applies to scripts—ES modules always use general `Value` lowering)**:
   ```sh
   ./target/debug/shipment build --release --no-type-specialization input.js -o my-app-general
   ```
@@ -61,12 +63,15 @@ When source such as `eval` or `new Function` requires runtime parsing, the defau
 
 For a direct build, relative literal `import()` targets can be included at build time and computed specifiers can select a target in the included graph. Hybrid module builds can also resolve supported relative modules from disk. Browser DOM, Node.js APIs and package resolution are outside the standalone host.
 
-## 3. Standalone Embedded Modules & Rust Crate FFI
+## 3. Standalone Host Modules & Rust Crate FFI
 
-When built with `--embedded`, ES modules (`.mjs`) can import:
+ES modules (`.mjs`) can import the following standalone modules in **both** direct AOT (`--aot-only`) and `--embedded` builds:
 
 - `ferric:cli` (`args`, `readStdin`, `writeStdout`, `writeStderr`, `exit`)
 - `ferric:fs` (`readText`, `writeText`)
+
+When built with `--embedded`, ES modules can additionally import:
+
 - `ferric:csv` (`parse`)
 - `rust:<crate>` configured in `ferric.json` next to the entry module (supports synchronous `Result<T, E>` functions over `f64`, `bool`, `String`, and `Vec<u8>` / `Uint8Array`).
 

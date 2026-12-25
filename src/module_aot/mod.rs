@@ -29,7 +29,7 @@ mod plan;
 mod resolve;
 
 pub use plan::{dynamic_requests, literal_dynamic_requests};
-use plan::{Export, Plan, parse_plan};
+use plan::{Export, Plan, native_plan, parse_plan};
 use resolve::{Resolution, evaluation_order, export_names, resolve_export, resolve_import};
 
 #[allow(dead_code)]
@@ -128,23 +128,39 @@ fn parse_graph_plans(
         .map(|module| (module.path.as_path(), module.source.as_deref().map_err(String::as_str)))
         .chain(script_index.map(|_| (entry, Ok(""))))
         .collect();
+    let native_specs: &[(&str, &[&str])] = &[
+        ("ferric:cli", &["args", "readStdin", "writeStdout", "writeStderr", "exit"]),
+        ("ferric:fs", &["readText", "writeText"]),
+    ];
+    let native_base = sources.len();
+    let native_indices: HashMap<&str, usize> = native_specs
+        .iter()
+        .enumerate()
+        .map(|(offset, (spec, _))| (*spec, native_base + offset))
+        .collect();
     let mut next_slot = 0;
-    let mut failures = vec![None; sources.len()];
-    let mut plans = Vec::with_capacity(sources.len());
+    let mut failures = vec![None; sources.len() + native_specs.len()];
+    let mut plans = Vec::with_capacity(sources.len() + native_specs.len());
     for (index, (path, source)) in sources.iter().enumerate() {
         let plan = match source.map_err(str::to_owned)
-            .and_then(|source| parse_plan(path, source, &paths, &mut next_slot))
+            .and_then(|source| parse_plan(path, source, &paths, &native_indices, &mut next_slot))
         {
             Ok(plan) => plan,
             Err(reason) => {
                 failures[index] = Some(reason);
-                parse_plan(path, "", &paths, &mut next_slot)?
+                parse_plan(path, "", &paths, &native_indices, &mut next_slot)?
             }
         };
         plans.push(plan);
     }
+    for (spec, exports) in native_specs {
+        plans.push(native_plan(spec, exports, &mut next_slot));
+    }
     if let Some(requests) = script_requests {
         plans[entry_index].literal_imports = requests.iter().filter_map(|request| {
+            if let Some(&native_index) = native_indices.get(request.as_str()) {
+                return Some((request.clone(), native_index));
+            }
             let path = entry.with_file_name(request).canonicalize().ok()?;
             Some((request.clone(), *paths.get(&path)?))
         }).collect();
@@ -168,6 +184,31 @@ fn emit_graph_bodies(
     let mut modules_out = String::new();
     for (index, module) in plans.iter().enumerate() {
         if script_index == Some(index) {
+            continue;
+        }
+        if let Some(specifier) = module.native {
+            let mut init_body = String::new();
+            for (&sym, &(slot, _)) in &module.local {
+                let name = module.interner.resolve_expect(sym).utf8().unwrap_or("");
+                let func = match (specifier, name) {
+                    ("ferric:cli", "args") => "runtime::host_modules::cli_args",
+                    ("ferric:cli", "readStdin") => "runtime::host_modules::cli_read_stdin",
+                    ("ferric:cli", "writeStdout") => "runtime::host_modules::cli_write_stdout",
+                    ("ferric:cli", "writeStderr") => "runtime::host_modules::cli_write_stderr",
+                    ("ferric:cli", "exit") => "runtime::host_modules::cli_exit",
+                    ("ferric:fs", "readText") => "runtime::host_modules::fs_read_text",
+                    ("ferric:fs", "writeText") => "runtime::host_modules::fs_write_text",
+                    _ => unreachable!("unknown native export {specifier}:{name}"),
+                };
+                let utf16: Vec<u16> = name.encode_utf16().collect();
+                writeln!(
+                    init_body,
+                    "bindings[{slot}].initialize(Value::function({func}).with_function_name(Value::static_text(&{utf16:?})));"
+                )
+                .unwrap();
+            }
+            writeln!(modules_out, "fn init{index}(bindings: &[runtime::Binding], _globals: &[runtime::Binding]) -> JsResult<()> {{\n{init_body}Ok(())\n}}").unwrap();
+            writeln!(modules_out, "fn eval{index}(_bindings: &[runtime::Binding], _globals: &[runtime::Binding]) -> JsResult<()> {{ Ok(()) }}").unwrap();
             continue;
         }
         let lowered = (|| {

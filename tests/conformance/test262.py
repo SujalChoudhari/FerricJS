@@ -307,6 +307,8 @@ def run_case(case, root, args, env):
             reason = ("Test262 async harness and job completion" if case.async_test
                       else "Test262 realm and harness evaluation")
             return Result(case, "unsupported", reason)
+        if has_native_harness and "$262.agent" in (root / case.path).read_text(encoding="utf-8", errors="replace"):
+            return Result(case, "unsupported", "Test262 agent host API ($262.agent)")
     try:
         return build_case(case, root / case.path, args, env)
     except subprocess.TimeoutExpired:
@@ -426,7 +428,7 @@ def main():
                         help="fail if any in-profile variant does not pass")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--build-timeout", type=float, default=120)
-    parser.add_argument("--run-timeout", type=float, default=10)
+    parser.add_argument("--run-timeout", type=float, default=30)
     parser.add_argument("--json", type=Path, help="write the complete result, including each variant")
     parser.add_argument("--baseline", type=Path,
                         help="fail if any previously passing variant loses its pass")

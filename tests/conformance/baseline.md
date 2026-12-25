@@ -361,3 +361,13 @@ with `--native-harness` (excluding `annexB` and `intl402`):
   `built-ins/Atomics/{wait,waitAsync,notify}`, legacy `new Function(...)` tests
   outside `built-ins/Function/constructor/`, and Stage 3/4 syntax (`decorators`,
   `import.defer`, `import.source`) rejected by `boa_parser 0.22.0`.
+
+## Stage 3 Proposal Audit (`#70`)
+
+Audit of the three feature families flagged in the `v0.1.1` baseline at pinned Test262 revision `d13898713a32f2078d86b3248e03c3dd5bd8fbcd`:
+
+| Feature tag | Files | Variants | Status vs ECMA-262 & Host Profile | Disposition |
+| --- | ---: | ---: | --- | --- |
+| `decorators` | 31 | 56 | TC39 Stage 3 proposal (not in published ECMA-262; rejected by `boa_parser 0.22.0`) | Out of ECMA-262 scope for pinned `0.22.0` frontend |
+| `import-defer` | 252 | 388 | TC39 Stage 3 proposal (not in published ECMA-262; deferred module evaluation) | Out of ECMA-262 scope for pinned `0.22.0` frontend |
+| `ShadowRealm` | 64 | 124 | TC39 Stage 3 proposal (not in published ECMA-262; multi-realm dynamic evaluation) | Out of ECMA-262 scope and outside single-realm static AOT profile |

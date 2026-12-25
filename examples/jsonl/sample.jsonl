@@ -1,0 +1,4 @@
+{"id":1,"level":"info","service":"auth"}
+{"id":2,"level":"error","service":"billing"}
+{"id":3,"level":"warn","service":"auth"}
+{"id":4,"level":"error","service":"api"}

@@ -34,6 +34,15 @@ enum Command {
         input: PathBuf,
         #[arg(long, value_enum)]
         source_type: Option<ParseGoal>,
+        /// Preflight direct AOT compilation without writing artifacts or invoking Cargo.
+        #[arg(long, conflicts_with = "embedded", conflicts_with = "vm")]
+        aot_only: bool,
+        /// Preflight hybrid direct AOT + FerricVM lowering without writing artifacts.
+        #[arg(long, conflicts_with = "embedded", conflicts_with = "aot_only")]
+        vm: bool,
+        /// Check embedded module graph and native crate config.
+        #[arg(long)]
+        embedded: bool,
     },
     /// Generate a Cargo project from a JavaScript entry.
     EmitRust {
@@ -115,7 +124,22 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Check { input, source_type } => {
+        Command::Check {
+            input,
+            source_type,
+            aot_only,
+            vm,
+            embedded: _,
+        } => {
+            if aot_only || vm {
+                let program = read_program(&input, false, aot_only, vm, true, &[])?;
+                println!(
+                    "Checked {} ({})",
+                    input.display(),
+                    program.execution_path()
+                );
+                return Ok(());
+            }
             let source_type = source_type.map_or_else(|| SourceType::from_path(&input), Into::into);
             let source = read_and_check(&input, source_type)?;
             if source_type == SourceType::Module {
@@ -134,6 +158,7 @@ fn run(command: Command) -> Result<()> {
                             direct_rust: None,
                             uses_ferric_vm: false,
                             vm_needs_parser: false,
+                            specialization_note: None,
                         },
                     )?;
                     project_writer::cargo_command()
@@ -217,17 +242,22 @@ pub(crate) struct Program {
     pub(crate) direct_rust: Option<String>,
     pub(crate) uses_ferric_vm: bool,
     pub(crate) vm_needs_parser: bool,
+    pub(crate) specialization_note: Option<&'static str>,
     pub(crate) config: native_config::Config,
 }
 
 impl Program {
-    fn execution_path(&self) -> &'static str {
-        if self.uses_ferric_vm {
+    fn execution_path(&self) -> String {
+        let base = if self.uses_ferric_vm {
             "direct Rust compilation + FerricVM"
         } else if self.direct_rust.is_some() {
             "direct Rust compilation"
         } else {
             "embedded Boa runtime"
+        };
+        match self.specialization_note {
+            Some(note) => format!("{base}; {note}"),
+            None => base.to_owned(),
         }
     }
 }
@@ -280,6 +310,21 @@ fn read_program(
     if entry.to_str().is_none() || modules.iter().any(|module| module.path.to_str().is_none()) {
         return Err("source paths must be valid UTF-8 to package an executable".into());
     }
+    let specialization_note = if embedded {
+        None
+    } else if source_type == SourceType::Module {
+        if !specialize {
+            eprintln!(
+                "note: {}: --no-type-specialization has no effect for ES module builds (modules use general Value lowering)",
+                input.display()
+            );
+        }
+        Some("general Value (module lowering)")
+    } else if specialize {
+        Some("type-specialized")
+    } else {
+        Some("general Value")
+    };
     let (direct_rust, uses_ferric_vm, vm_needs_parser) = if embedded {
         (None, false, false)
     } else {
@@ -292,6 +337,7 @@ fn read_program(
         direct_rust,
         uses_ferric_vm,
         vm_needs_parser,
+        specialization_note,
         config,
     })
 }
@@ -408,8 +454,24 @@ fn lower_direct_program(
             }),
         }
         .map_err(|reason| {
+            let advice = if reason.contains("FerricVM")
+                || reason.contains("eval")
+                || reason.contains("new Function")
+                || reason.contains("runtime-generated")
+                || reason.contains("runtime-created")
+            {
+                "Omit --aot-only (or pass --vm) to bundle FerricVM, or use --embedded for Boa."
+            } else if reason.contains("ferric:csv")
+                || reason.contains("rust:")
+                || reason.contains("unavailable standalone import")
+                || reason.contains("native modules require relative source imports")
+            {
+                "Use --embedded for ferric:csv / rust:* host bindings, or use relative ./ / ../ module paths."
+            } else {
+                "Use --embedded to package the program with a JavaScript engine."
+            };
             format!(
-                "{}: direct compilation unavailable: {reason}\n  Use --embedded to package the program with a JavaScript engine.",
+                "{}: direct compilation unavailable: {reason}\n  {advice}",
                 input.display()
             )
         })?;

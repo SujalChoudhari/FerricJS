@@ -139,6 +139,17 @@ fn checks_resource_declaration_placement() {
         ),
         ("block.js", "{ using resource = null; }", None),
         ("module.mjs", "using resource = null;", None),
+        (
+            "await_using_multiline.js",
+            "async function f() {\n  var o = { async m() {} };\n  {\n    await using resource = o;\n  }\n}\n",
+            None,
+        ),
+        ("await_using_module.mjs", "\nawait using resource = null;\n", None),
+        (
+            "await_using_non_async.js",
+            "function f() {\n  await using resource = null;\n}\n",
+            Some("await"),
+        ),
     ] {
         let path = directory.path().join(name);
         fs::write(&path, source).unwrap();
@@ -164,6 +175,171 @@ fn checks_resource_declaration_placement() {
         diagnostic.contains("inside a switch clause"),
         "{diagnostic}"
     );
+}
+
+#[test]
+fn emits_and_disposes_module_using_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep = directory.path().join("dep.mjs");
+    let entry = directory.path().join("entry.mjs");
+    let out = directory.path().join("out");
+    fs::write(
+        &dep,
+        "using r = { [Symbol.dispose]() { console.log('dep'); } };\n",
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        "import './dep.mjs';\nawait using m = { async [Symbol.asyncDispose]() { console.log('entry'); } };\n",
+    )
+    .unwrap();
+    let output = shipment()
+        .arg("emit-rust")
+        .arg("--aot-only")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main_rs.contains("let mut _using_scope = runtime::extras::UsingScope::new();"));
+    assert!(main_rs.contains("_using_scope.dispose()"));
+    assert!(main_rs.contains("_using_scope.dispose_async().await"));
+    assert!(main_rs.contains("runtime::extras::UsingScope::finish("));
+}
+
+#[test]
+fn emits_ferric_cli_and_fs_in_strict_aot_without_boa_or_vm() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().join("app.mjs");
+    let out = directory.path().join("out");
+    fs::write(
+        &entry,
+        "import { args, readStdin, writeStdout, writeStderr, exit } from 'ferric:cli';\n\
+         import { readText, writeText } from 'ferric:fs';\n\
+         const argv = args();\n\
+         writeStdout(readStdin());\n\
+         writeText(argv[0], readText(argv[0]));\n\
+         writeStderr('ok');\n\
+         exit(0);\n",
+    )
+    .unwrap();
+    let output = shipment()
+        .arg("emit-rust")
+        .arg("--aot-only")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cargo_toml = fs::read_to_string(out.join("Cargo.toml")).unwrap();
+    assert!(!cargo_toml.contains("boa_engine"), "{cargo_toml}");
+    assert!(!cargo_toml.contains("boa_parser"), "{cargo_toml}");
+    let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(!main_rs.contains("mod ferric_vm"), "{main_rs}");
+    assert!(main_rs.contains("runtime::host_modules::cli_args"), "{main_rs}");
+    assert!(main_rs.contains("runtime::host_modules::fs_read_text"), "{main_rs}");
+    assert!(main_rs.contains("runtime::host_modules::fs_write_text"), "{main_rs}");
+}
+
+#[test]
+fn preflight_check_distinguishes_aot_vm_and_embedded_and_surfaces_specialization() {
+    let directory = tempfile::tempdir().unwrap();
+    let eval_js = directory.path().join("eval.js");
+    fs::write(&eval_js, "console.log(eval('1 + 2'));\n").unwrap();
+
+    // Default check validates syntax only.
+    let ok_default = shipment().arg("check").arg(&eval_js).output().unwrap();
+    assert!(ok_default.status.success());
+
+    // Strict AOT preflight rejects eval with FerricVM advice.
+    let fail_aot = shipment()
+        .arg("check")
+        .arg("--aot-only")
+        .arg(&eval_js)
+        .output()
+        .unwrap();
+    assert!(!fail_aot.status.success());
+    let err_aot = String::from_utf8_lossy(&fail_aot.stderr);
+    assert!(err_aot.contains("--vm"), "{err_aot}");
+
+    // VM preflight accepts eval.
+    let ok_vm = shipment()
+        .arg("check")
+        .arg("--vm")
+        .arg(&eval_js)
+        .output()
+        .unwrap();
+    assert!(ok_vm.status.success(), "{}", String::from_utf8_lossy(&ok_vm.stderr));
+    assert!(String::from_utf8_lossy(&ok_vm.stdout).contains("FerricVM"));
+
+    // Unsupported host import (ferric:csv) in strict AOT advises --embedded.
+    let csv_mjs = directory.path().join("csv.mjs");
+    fs::write(&csv_mjs, "import { parse } from 'ferric:csv';\nconsole.log(parse('a,b'));\n").unwrap();
+    let fail_csv = shipment()
+        .arg("check")
+        .arg("--aot-only")
+        .arg(&csv_mjs)
+        .output()
+        .unwrap();
+    assert!(!fail_csv.status.success());
+    let err_csv = String::from_utf8_lossy(&fail_csv.stderr);
+    assert!(err_csv.contains("--embedded"), "{err_csv}");
+
+    // --no-type-specialization on an ES module reports that modules use general Value lowering.
+    let mod_mjs = directory.path().join("mod.mjs");
+    let out_dir = directory.path().join("out");
+    fs::write(&mod_mjs, "export const x = 1;\nconsole.log(x);\n").unwrap();
+    let emit_mod = shipment()
+        .arg("emit-rust")
+        .arg("--no-type-specialization")
+        .arg(&mod_mjs)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(emit_mod.status.success(), "{}", String::from_utf8_lossy(&emit_mod.stderr));
+    assert!(String::from_utf8_lossy(&emit_mod.stdout).contains("general Value (module lowering)"));
+    assert!(String::from_utf8_lossy(&emit_mod.stderr).contains("has no effect for ES module builds"));
+}
+
+#[test]
+fn bundles_fixture_targets_for_computed_dynamic_imports() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("mod_FIXTURE.mjs");
+    let entry = directory.path().join("entry.js");
+    let out = directory.path().join("out");
+    fs::write(&fixture, "export const value = 42;\n").unwrap();
+    fs::write(
+        &entry,
+        "const suffix = '_FIXTURE.mjs';\nasync function main() { return await import('./mod' + suffix); }\nmain();\n",
+    )
+    .unwrap();
+    let output = shipment()
+        .arg("emit-rust")
+        .arg("--aot-only")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main_rs.contains("mod_FIXTURE.mjs"), "{main_rs}");
 }
 
 #[test]

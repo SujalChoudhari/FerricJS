@@ -101,7 +101,10 @@ pub fn lower_module_body_with_vm(
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {
-        if symbol != Sym::DEFAULT_EXPORT && compiler.reserved(symbol) {
+        if symbol != Sym::DEFAULT_EXPORT
+            && compiler.reserved(symbol)
+            && compiler.name(symbol) != Some("readText")
+        {
             return Err("module binding shadows a native built-in".into());
         }
         locals.insert(symbol, mutable);
@@ -115,7 +118,22 @@ pub fn lower_module_body_with_vm(
             writeln!(initialize, "let v{} = globals[{index}].clone();", symbol.get()).unwrap();
         }
     }
+    let has_using = items.iter().any(|item| {
+        matches!(
+            item,
+            ModuleStatement::Item(StatementListItem::Declaration(d))
+                if matches!(d.as_ref(), Declaration::Lexical(LexicalDeclaration::Using(_) | LexicalDeclaration::AwaitUsing(_)))
+        )
+    });
     let mut evaluate = initialize.clone();
+    if has_using {
+        writeln!(evaluate, "let mut _using_scope = runtime::extras::UsingScope::new();").unwrap();
+        if has_await {
+            writeln!(evaluate, "let _using_body_res: JsResult<()> = (async {{").unwrap();
+        } else {
+            writeln!(evaluate, "let _using_body_res: JsResult<()> = (|| -> JsResult<()> {{").unwrap();
+        }
+    }
     for item in items {
         match item {
             ModuleStatement::Item(item) => {
@@ -139,6 +157,16 @@ pub fn lower_module_body_with_vm(
                 writeln!(evaluate, "v{}.initialize({value});", Sym::DEFAULT_EXPORT.get()).unwrap();
             }
         }
+    }
+    if has_using {
+        if has_await {
+            writeln!(evaluate, "Ok(()) }}).await;").unwrap();
+            writeln!(evaluate, "let _using_disp_res = _using_scope.dispose_async().await;").unwrap();
+        } else {
+            writeln!(evaluate, "Ok(()) }})();").unwrap();
+            writeln!(evaluate, "let _using_disp_res = _using_scope.dispose();").unwrap();
+        }
+        writeln!(evaluate, "runtime::extras::UsingScope::finish(_using_body_res, _using_disp_res)?;").unwrap();
     }
     Ok(LoweredModuleBody {
         initialize,
@@ -177,6 +205,8 @@ pub fn lower_script_with_graph(
     force_ferric_vm: bool,
     referrer: Option<usize>,
 ) -> Result<LoweredScript> {
+    let preprocessed = ferricjs::preprocess_await_using(source);
+    let source = preprocessed.as_ref();
     let mut interner = Interner::default();
     let script = Parser::new(Source::from_bytes(source))
         .parse_script(&Scope::new_global(), &mut interner)
@@ -253,7 +283,8 @@ pub fn lower_test_prelude(sources: &[String]) -> Result<TestPrelude> {
 fn lower_test_script_bodies<'s>(sources: impl Iterator<Item = &'s str>, referrer: Option<usize>) -> Result<(String, Vec<(Sym, Vec<u16>, bool)>)> {
     let mut interner = Interner::default();
     let scripts = sources.map(|source| {
-            Parser::new(Source::from_bytes(source))
+            let preprocessed = ferricjs::preprocess_await_using(source);
+            Parser::new(Source::from_bytes(preprocessed.as_ref()))
                 .parse_script(&Scope::new_global(), &mut interner)
                 .map_err(|error| error.to_string())
         })

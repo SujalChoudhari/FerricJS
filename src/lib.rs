@@ -7,6 +7,7 @@ use std::path::Path;
 use boa_engine::{JsResult, JsValue, Source, module::Module, script::Script};
 
 pub use boa_engine::Context;
+pub use early_errors::preprocess_await_using;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceType {
@@ -26,23 +27,27 @@ impl SourceType {
 
 pub fn check(source: &str, path: &Path, source_type: SourceType) -> JsResult<()> {
     let mut context = Context::default();
+    let preprocessed = early_errors::preprocess_await_using(source);
+    let effective = preprocessed.as_ref();
     match source_type {
         SourceType::Script => {
             Script::parse(
-                Source::from_bytes(source).with_path(path),
+                Source::from_bytes(effective).with_path(path),
                 None,
                 &mut context,
             )?;
-            early_errors::check(source, path, source_type)
+            early_errors::check(effective, path, source_type)
         }
-        SourceType::Module => parse_module(&mut context, source, path).map(|_| ()),
+        SourceType::Module => parse_module(&mut context, effective, path).map(|_| ()),
     }
 }
 
 /// Parse a module in the caller's context and apply FerricJS early errors.
 pub fn parse_module(context: &mut Context, source: &str, path: &Path) -> JsResult<Module> {
-    let module = Module::parse(Source::from_bytes(source).with_path(path), None, context)?;
-    early_errors::check(source, path, SourceType::Module)?;
+    let preprocessed = early_errors::preprocess_await_using(source);
+    let effective = preprocessed.as_ref();
+    let module = Module::parse(Source::from_bytes(effective).with_path(path), None, context)?;
+    early_errors::check(effective, path, SourceType::Module)?;
     Ok(module)
 }
 

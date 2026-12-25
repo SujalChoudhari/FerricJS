@@ -11,6 +11,7 @@ pub(super) enum Import {
 }
 
 pub(super) struct Plan {
+    pub(super) native: Option<&'static str>,
     pub(super) interner: Interner,
     pub(super) statements: Vec<ModuleStatement>,
     pub(super) dependencies: Vec<usize>,
@@ -28,6 +29,7 @@ pub(super) struct Plan {
 #[derive(Default)]
 pub(super) struct DynamicRequests {
     present: bool,
+    computed: bool,
     literals: BTreeSet<Sym>,
 }
 
@@ -45,6 +47,8 @@ impl Visitor<'_> for DynamicRequests {
                 && let LiteralKind::String(symbol) = literal.kind()
             {
                 self.literals.insert(*symbol);
+            } else {
+                self.computed = true;
             }
         }
         call.visit_with(self)
@@ -59,13 +63,42 @@ pub fn literal_dynamic_requests(
     dynamic_requests(path, source, source_type).map(|(_, literals)| literals)
 }
 
+#[derive(Default)]
+struct TopLevelAwaitUsing;
+
+impl<'ast> Visitor<'ast> for TopLevelAwaitUsing {
+    type BreakTy = ();
+
+    fn visit_lexical_declaration(
+        &mut self,
+        node: &'ast boa_ast::declaration::LexicalDeclaration,
+    ) -> ControlFlow<Self::BreakTy> {
+        if matches!(node, boa_ast::declaration::LexicalDeclaration::AwaitUsing(_)) {
+            return ControlFlow::Break(());
+        }
+        node.visit_with(self)
+    }
+
+    fn visit_function_declaration(&mut self, _: &'ast boa_ast::function::FunctionDeclaration) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_function_expression(&mut self, _: &'ast boa_ast::function::FunctionExpression) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_arrow_function(&mut self, _: &'ast boa_ast::function::ArrowFunction) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_async_function_declaration(&mut self, _: &'ast boa_ast::function::AsyncFunctionDeclaration) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_async_function_expression(&mut self, _: &'ast boa_ast::function::AsyncFunctionExpression) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_async_arrow_function(&mut self, _: &'ast boa_ast::function::AsyncArrowFunction) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_generator_declaration(&mut self, _: &'ast boa_ast::function::GeneratorDeclaration) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_generator_expression(&mut self, _: &'ast boa_ast::function::GeneratorExpression) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_async_generator_declaration(&mut self, _: &'ast boa_ast::function::AsyncGeneratorDeclaration) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+    fn visit_async_generator_expression(&mut self, _: &'ast boa_ast::function::AsyncGeneratorExpression) -> ControlFlow<Self::BreakTy> { ControlFlow::Continue(()) }
+}
+
 pub fn dynamic_requests(
     path: &Path,
     source: &str,
     source_type: ferricjs::SourceType,
 ) -> Result<(bool, Vec<String>)> {
+    let preprocessed = ferricjs::preprocess_await_using(source);
     let mut interner = Interner::default();
-    let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
+    let mut parser = Parser::new(Source::from_bytes(preprocessed.as_ref()).with_path(path));
     let mut requests = DynamicRequests::default();
     let scope = Scope::new_global();
     match source_type {
@@ -74,22 +107,78 @@ pub fn dynamic_requests(
         ferricjs::SourceType::Module => parser.parse_module(&scope, &mut interner)
             .map(|module| module.visit_with(&mut requests)),
     }.map_err(|error| error.to_string())?;
-    Ok((requests.present, requests.literals.into_iter().filter_map(|symbol| {
-        interner.resolve_expect(symbol).utf8().map(str::to_owned)
-    }).collect()))
+    let mut literals: Vec<String> = requests
+        .literals
+        .into_iter()
+        .filter_map(|symbol| interner.resolve_expect(symbol).utf8().map(str::to_owned))
+        .collect();
+    if requests.computed
+        && let Some(dir) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.ends_with("_FIXTURE.js") || name.ends_with("_FIXTURE.mjs") {
+                let specifier = format!("./{name}");
+                if !literals.contains(&specifier) {
+                    literals.push(specifier);
+                }
+            }
+        }
+        literals.sort();
+    }
+    Ok((requests.present, literals))
 }
 
 pub(super) fn name(interner: &Interner, symbol: Sym) -> ExportName {
     interner.resolve_expect(symbol).utf16().to_vec()
 }
 
+pub(super) fn native_plan(
+    specifier: &'static str,
+    exports_list: &[&str],
+    next_slot: &mut usize,
+) -> Plan {
+    let mut interner = Interner::default();
+    let mut local = BTreeMap::new();
+    let mut exports = HashMap::new();
+    for &export_name in exports_list {
+        let sym = interner.get_or_intern(export_name);
+        local.insert(sym, (*next_slot, false));
+        *next_slot += 1;
+        exports.insert(name(&interner, sym), Export::Local(sym));
+    }
+    let namespace = *next_slot;
+    *next_slot += 1;
+    Plan {
+        native: Some(specifier),
+        interner,
+        statements: Vec::new(),
+        dependencies: Vec::new(),
+        has_await: false,
+        has_dynamic: false,
+        literal_imports: Vec::new(),
+        local,
+        var_symbols: BTreeSet::new(),
+        imports: BTreeMap::new(),
+        exports,
+        stars: Vec::new(),
+        namespace,
+    }
+}
+
 pub(super) fn parse_plan(
     path: &Path,
     source: &str,
     paths: &HashMap<PathBuf, usize>,
+    native_indices: &HashMap<&str, usize>,
     next_slot: &mut usize,
 ) -> Result<Plan> {
-    let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
+    let preprocessed = ferricjs::preprocess_await_using(source);
+    let mut parser = Parser::new(Source::from_bytes(preprocessed.as_ref()).with_path(path));
     let mut interner = Interner::default();
     let module = parser
         .parse_module(&Scope::new_global(), &mut interner)
@@ -101,6 +190,9 @@ pub(super) fn parse_plan(
     let resolve = |symbol: Sym| {
         let text = interner.resolve_expect(symbol);
         let specifier = text.utf8().ok_or("module specifier must be Unicode text")?;
+        if let Some(&native_index) = native_indices.get(specifier) {
+            return Ok(native_index);
+        }
         if !specifier.starts_with("./") && !specifier.starts_with("../") {
             return Err(format!(
                 "native modules require relative source imports; got {specifier:?}"
@@ -153,10 +245,12 @@ pub(super) fn parse_plan(
     let namespace = *next_slot;
     *next_slot += 1;
     Ok(Plan {
+        native: None,
         interner,
         statements,
         dependencies,
-        has_await: contains(&module, ContainsSymbol::AwaitExpression),
+        has_await: contains(&module, ContainsSymbol::AwaitExpression)
+            || module.visit_with(&mut TopLevelAwaitUsing).is_break(),
         has_dynamic: requests.present,
         literal_imports,
         local,

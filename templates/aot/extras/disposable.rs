@@ -335,6 +335,29 @@ impl UsingScope {
             None => Ok(()),
         }
     }
+
+    pub fn finish(body_res: JsResult<()>, dispose_res: JsResult<()>) -> JsResult<()> {
+        match (body_res, dispose_res) {
+            (Ok(()), res) => res,
+            (Err(body_err), Ok(())) => Err(body_err),
+            (Err(body_err), Err(disp_err)) => {
+                let e_val = match disp_err {
+                    JsError::Thrown(v) => v,
+                    JsError::Runtime(s) => Value::error("Error", s),
+                };
+                let p_val = match body_err {
+                    JsError::Thrown(v) => v,
+                    JsError::Runtime(s) => Value::error("Error", s),
+                };
+                let sup = crate::runtime::date::suppressed_error_constructor().construct(&[
+                    e_val,
+                    p_val,
+                    Value::text_vec("An error was suppressed during disposal".encode_utf16().collect()),
+                ])?;
+                Err(JsError::Thrown(sup))
+            }
+        }
+    }
 }
 
 impl Drop for UsingScope {

@@ -1,8 +1,8 @@
 // Additional ECMAScript early errors accepted by Boa 0.22.
-use std::{ops::ControlFlow, path::Path};
+use std::{borrow::Cow, ops::ControlFlow, path::Path};
 
 use boa_ast::{
-    Declaration, Position, Punctuator, Spanned, StatementListItem,
+    Declaration, Keyword, Position, Punctuator, Spanned, StatementListItem,
     declaration::{Binding, LexicalDeclaration},
     pattern::{ObjectPattern, ObjectPatternElement},
     scope::Scope,
@@ -126,10 +126,120 @@ impl Visitor<'_> for EarlyChecks<'_> {
     }
 }
 
+fn position_to_byte(source: &str, target: Position) -> Option<usize> {
+    let mut line = 1;
+    let mut column = 1;
+    for (offset, character) in source.char_indices() {
+        if line == target.line_number() && column == target.column_number() {
+            return Some(offset);
+        }
+        if character == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    if line == target.line_number() && column == target.column_number() {
+        Some(source.len())
+    } else {
+        None
+    }
+}
+
+/// Work around a boa_parser 0.22 quirk where `await using` preceded by a line
+/// terminator fails statement/declaration lookahead (`peek_no_skip_line_term(1)`).
+pub fn preprocess_await_using(source: &str) -> Cow<'_, str> {
+    if !source.contains("await") || !source.contains("using") {
+        return Cow::Borrowed(source);
+    }
+    let mut lexer = Lexer::from(source.as_bytes());
+    let mut interner = Interner::default();
+    let mut tokens = Vec::new();
+    while let Ok(Some(tok)) = lexer.next(&mut interner) {
+        tokens.push(tok);
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if matches!(tokens[i].kind(), TokenKind::LineTerminator) {
+            let lt_start_pos = tokens[i].span().start();
+            let mut j = i + 1;
+            while j < tokens.len() && matches!(tokens[j].kind(), TokenKind::LineTerminator) {
+                j += 1;
+            }
+            if j + 2 < tokens.len()
+                && matches!(tokens[j].kind(), TokenKind::Keyword((Keyword::Await, false)))
+                && matches!(tokens[j + 1].kind(), TokenKind::Keyword((Keyword::Using, false)))
+                && matches!(
+                    tokens[j + 2].kind(),
+                    TokenKind::IdentifierName(_)
+                        | TokenKind::Keyword((
+                            Keyword::Await
+                                | Keyword::Yield
+                                | Keyword::Let
+                                | Keyword::Async
+                                | Keyword::Of,
+                            _
+                        ))
+                )
+            {
+                let prev_non_lt = (0..i)
+                    .rev()
+                    .find(|&k| !matches!(tokens[k].kind(), TokenKind::LineTerminator))
+                    .map(|k| tokens[k].kind());
+                let needs_semi = !matches!(
+                    prev_non_lt,
+                    None | Some(
+                        TokenKind::Punctuator(
+                            Punctuator::OpenBlock
+                                | Punctuator::Semicolon
+                                | Punctuator::OpenParen
+                                | Punctuator::Colon
+                        ) | TokenKind::Keyword((Keyword::Else | Keyword::Do, _))
+                    )
+                );
+                if let (Some(lt_byte), Some(await_byte), Some(using_end_byte)) = (
+                    position_to_byte(source, lt_start_pos),
+                    position_to_byte(source, tokens[j].span().start()),
+                    position_to_byte(source, tokens[j + 1].span().end()),
+                ) {
+                    let prefix = if needs_semi { "; " } else { " " };
+                    let moved_ws = &source[lt_byte..await_byte];
+                    edits.push((
+                        lt_byte,
+                        using_end_byte,
+                        format!("{prefix}await using{moved_ws}"),
+                    ));
+                    i = j + 2;
+                    continue;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len() + edits.len() * 2);
+    let mut last = 0;
+    for (start, end, repl) in edits {
+        out.push_str(&source[last..start]);
+        out.push_str(&repl);
+        last = end;
+    }
+    out.push_str(&source[last..]);
+    Cow::Owned(out)
+}
+
 pub(crate) fn check(source: &str, path: &Path, source_type: SourceType) -> JsResult<()> {
     if !source.contains("using") && !source.contains("...") {
         return Ok(());
     }
+    let preprocessed = preprocess_await_using(source);
+    let source = preprocessed.as_ref();
     let mut parser = Parser::new(Source::from_bytes(source).with_path(path));
     let scope = Scope::new_global();
     let mut interner = Interner::default();
