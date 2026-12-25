@@ -148,15 +148,15 @@ remaining language coverage gaps.
 
 Measured on Ubuntu 24.04 x86-64 comparing `shipment build --release --aot-only examples/jsonl/main.mjs` (`ferricjs 0.1.1`) against `node v24.21.0` running the same `args.mjs`, `records.mjs`, and `format.mjs` modules:
 
-- **FerricJS AOT compilation time (cold release target):** `57.42 s`
-- **FerricJS AOT binary size:** `4,786,728` bytes (`4.56 MiB`)
+- **FerricJS AOT compilation time (cold release target):** `44.61 s`
+- **FerricJS AOT binary size:** `4,398,552` bytes (`4.19 MiB`)
 
 | Workload | Executor | Median (ms) | Range (ms) | Peak RSS (KiB) |
 | --- | --- | ---: | ---: | ---: |
-| Tiny (4 lines, `--filter level=error`) | FerricJS AOT | 3.31 | 3.05 – 6.54 | 5,248 |
+| Tiny (4 lines, `--filter level=error`) | FerricJS AOT | 3.64 | 3.22 – 5.29 | 5,248 |
 | Tiny (4 lines, `--filter level=error`) | Node v24.21.0 | 46.27 | 42.98 – 121.59 | 48,316 |
-| Large (10,000 lines, `--filter level=error`) | FerricJS AOT | 432,549.30 | 421,038.26 – 441,089.15 | 12,324 |
+| Large (10,000 lines, `--filter level=error`) | FerricJS AOT | 66.64 | 60.99 – 72.73 | 11,272 |
 | Large (10,000 lines, `--filter level=error`) | Node v24.21.0 | 67.81 | 64.86 – 79.54 | 57,708 |
 
-- **Cold start & footprint:** The standalone AOT binary starts ~14× faster (`3.31 ms` vs `46.27 ms`) and uses ~9× less peak memory (`5.1 MiB` vs `47.2 MiB`) than Node on the 4-line input.
-- **Sustained throughput bottleneck:** On 10,000 lines, FerricJS AOT exhibits a major throughput bottleneck (`432.5 s` vs `67.8 ms`) in the `split(/\r?\n/)` + per-line `JSON.parse` / GC loop, which is the primary optimization target for future module-lowering and runtime work.
+- **Cold start & footprint:** The standalone AOT binary starts ~12.7× faster (`3.64 ms` vs `46.27 ms`) and uses ~9.2× less peak memory (`5.1 MiB` vs `47.2 MiB`) than Node on the 4-line input.
+- **Sustained throughput:** After adding a single-pass `RegExp.prototype[Symbol.split]` fast path (eliminating the per-character `regexp_exec` scan), FerricJS AOT processes 10,000 JSONL lines in `66.64 ms` (matching Node's `67.81 ms`) while using ~5.1× less peak RSS (`11.0 MiB` vs `56.4 MiB`).

@@ -371,3 +371,13 @@ Audit of the three feature families flagged in the `v0.1.1` baseline at pinned T
 | `decorators` | 31 | 56 | TC39 Stage 3 proposal (not in published ECMA-262; rejected by `boa_parser 0.22.0`) | Out of ECMA-262 scope for pinned `0.22.0` frontend |
 | `import-defer` | 252 | 388 | TC39 Stage 3 proposal (not in published ECMA-262; deferred module evaluation) | Out of ECMA-262 scope for pinned `0.22.0` frontend |
 | `ShadowRealm` | 64 | 124 | TC39 Stage 3 proposal (not in published ECMA-262; multi-realm dynamic evaluation) | Out of ECMA-262 scope and outside single-realm static AOT profile |
+
+## Targeted Recheck (`#65`–`#72`)
+
+Verified with `tests/conformance/test262.py --native-harness` at pinned Test262 revision `d13898713a32f2078d86b3248e03c3dd5bd8fbcd`:
+
+- `built-ins/decodeURI/S15.1.3.1_A2.5_T1.js` (2/2 passed, 0 timeouts)
+- `built-ins/decodeURIComponent/S15.1.3.2_A2.5_T1.js` (2/2 passed, 0 timeouts)
+- `language/expressions/dynamic-import/assignment-expression/additive-expr.js` (2/2 passed)
+- `built-ins/Atomics/wait/symbol-for-index-throws-agent.js` & `value-not-equal.js` (4/4 classified as `unsupported: Test262 agent host API ($262.agent)`, 0 failures)
+- `language/statements/await-using/*.js`: 57/64 pass `shipment check` (`0` `unexpected token 'using'` diagnostics, including `for (await using ...)` loop heads).

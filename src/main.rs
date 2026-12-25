@@ -313,13 +313,11 @@ fn read_program(
     let specialization_note = if embedded {
         None
     } else if source_type == SourceType::Module {
-        if !specialize {
-            eprintln!(
-                "note: {}: --no-type-specialization has no effect for ES module builds (modules use general Value lowering)",
-                input.display()
-            );
+        if specialize {
+            Some("type-specialized (module lowering)")
+        } else {
+            Some("general Value (module lowering)")
         }
-        Some("general Value (module lowering)")
     } else if specialize {
         Some("type-specialized")
     } else {
@@ -446,6 +444,7 @@ fn lower_direct_program(
                 &preludes,
                 !aot_only && preludes.is_empty(),
                 vm,
+                specialize,
             )
             .map(|lowered| {
                 uses_ferric_vm = lowered.uses_ferric_vm;

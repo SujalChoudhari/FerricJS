@@ -283,23 +283,45 @@ fn preflight_check_distinguishes_aot_vm_and_embedded_and_surfaces_specialization
     assert!(ok_vm.status.success(), "{}", String::from_utf8_lossy(&ok_vm.stderr));
     assert!(String::from_utf8_lossy(&ok_vm.stdout).contains("FerricVM"));
 
-    // Unsupported host import (ferric:csv) in strict AOT advises --embedded.
+    // Unsupported host/bare import in strict AOT advises --embedded / relative paths.
+    let bare_mjs = directory.path().join("bare.mjs");
+    fs::write(&bare_mjs, "import 'lodash';\n").unwrap();
+    let fail_bare = shipment()
+        .arg("check")
+        .arg("--aot-only")
+        .arg(&bare_mjs)
+        .output()
+        .unwrap();
+    assert!(!fail_bare.status.success());
+    let err_bare = String::from_utf8_lossy(&fail_bare.stderr);
+    assert!(err_bare.contains("relative"), "{err_bare}");
+
+    // ferric:csv is accepted in strict AOT preflight.
     let csv_mjs = directory.path().join("csv.mjs");
     fs::write(&csv_mjs, "import { parse } from 'ferric:csv';\nconsole.log(parse('a,b'));\n").unwrap();
-    let fail_csv = shipment()
+    let ok_csv = shipment()
         .arg("check")
         .arg("--aot-only")
         .arg(&csv_mjs)
         .output()
         .unwrap();
-    assert!(!fail_csv.status.success());
-    let err_csv = String::from_utf8_lossy(&fail_csv.stderr);
-    assert!(err_csv.contains("--embedded"), "{err_csv}");
+    assert!(ok_csv.status.success(), "{}", String::from_utf8_lossy(&ok_csv.stderr));
 
-    // --no-type-specialization on an ES module reports that modules use general Value lowering.
+    // --no-type-specialization on an ES module switches between specialized and general module lowering.
     let mod_mjs = directory.path().join("mod.mjs");
     let out_dir = directory.path().join("out");
-    fs::write(&mod_mjs, "export const x = 1;\nconsole.log(x);\n").unwrap();
+    let out_dir_spec = directory.path().join("out_spec");
+    fs::write(&mod_mjs, "export const x = 1 + 2;\nconsole.log(x);\n").unwrap();
+    let emit_spec = shipment()
+        .arg("emit-rust")
+        .arg(&mod_mjs)
+        .arg("-o")
+        .arg(&out_dir_spec)
+        .output()
+        .unwrap();
+    assert!(emit_spec.status.success(), "{}", String::from_utf8_lossy(&emit_spec.stderr));
+    assert!(String::from_utf8_lossy(&emit_spec.stdout).contains("type-specialized (module lowering)"));
+
     let emit_mod = shipment()
         .arg("emit-rust")
         .arg("--no-type-specialization")
@@ -310,7 +332,6 @@ fn preflight_check_distinguishes_aot_vm_and_embedded_and_surfaces_specialization
         .unwrap();
     assert!(emit_mod.status.success(), "{}", String::from_utf8_lossy(&emit_mod.stderr));
     assert!(String::from_utf8_lossy(&emit_mod.stdout).contains("general Value (module lowering)"));
-    assert!(String::from_utf8_lossy(&emit_mod.stderr).contains("has no effect for ES module builds"));
 }
 
 #[test]

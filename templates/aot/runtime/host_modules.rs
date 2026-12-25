@@ -121,3 +121,95 @@ pub fn fs_write_text(args: &[Value]) -> JsResult<Value> {
     fs::write(&path, text).map_err(|error| io_err(format!("{path}: {error}")))?;
     Ok(Value::Undefined)
 }
+
+fn validate_csv_quotes(text: &str) -> JsResult<()> {
+    #[derive(Clone, Copy)]
+    enum Field {
+        Start,
+        Unquoted,
+        Quoted,
+        Closed,
+    }
+
+    let mut state = Field::Start;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (index, byte) in text.bytes().enumerate() {
+        state = match (state, byte) {
+            (Field::Start | Field::Closed, b'"') => Field::Quoted,
+            (Field::Quoted, b'"') => Field::Closed,
+            (Field::Quoted, _) => Field::Quoted,
+            (_, b',' | b'\r' | b'\n') => Field::Start,
+            (Field::Closed, _) | (Field::Unquoted, b'"') => {
+                return Err(io_err(format!("invalid CSV quote at byte {}", index + 1)));
+            }
+            _ => Field::Unquoted,
+        };
+    }
+    if matches!(state, Field::Quoted) {
+        return Err(io_err("unterminated quoted CSV field"));
+    }
+    Ok(())
+}
+
+pub fn csv_parse(args: &[Value]) -> JsResult<Value> {
+    check_arity(args, 1)?;
+    let text = require_utf8_string(args, 0)?;
+    validate_csv_quotes(&text)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut rows = Vec::new();
+    let mut row: Vec<Value> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else {
+            match ch {
+                '"' if at_field_start => {
+                    in_quotes = true;
+                    at_field_start = false;
+                }
+                ',' => {
+                    row.push(Value::text_vec(field.encode_utf16().collect()));
+                    field.clear();
+                    at_field_start = true;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(Value::text_vec(field.encode_utf16().collect()));
+                    field.clear();
+                    rows.push(Value::array(std::mem::take(&mut row)));
+                    at_field_start = true;
+                }
+                '\n' => {
+                    row.push(Value::text_vec(field.encode_utf16().collect()));
+                    field.clear();
+                    rows.push(Value::array(std::mem::take(&mut row)));
+                    at_field_start = true;
+                }
+                _ => {
+                    field.push(ch);
+                    at_field_start = false;
+                }
+            }
+        }
+    }
+    if !at_field_start || !row.is_empty() || !field.is_empty() {
+        row.push(Value::text_vec(field.encode_utf16().collect()));
+        rows.push(Value::array(row));
+    }
+    Ok(Value::array(rows))
+}

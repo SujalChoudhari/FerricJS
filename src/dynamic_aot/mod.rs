@@ -75,6 +75,7 @@ pub fn lower_module_body(
         referrer,
         false,
         false,
+        false,
     )?;
     Ok((lowered.initialize, lowered.evaluate))
 }
@@ -88,8 +89,9 @@ pub fn lower_module_body_with_vm(
     referrer: usize,
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
+    specialize: bool,
 ) -> Result<LoweredModuleBody> {
-    let mut compiler = Compiler::new(interner, false, true);
+    let mut compiler = Compiler::new(interner, specialize, true);
     compiler.strict = true;
     compiler.module_referrer = Some(referrer);
     compiler.asynchronous = has_await;
@@ -98,6 +100,17 @@ pub fn lower_module_body_with_vm(
     compiler.allow_ferric_vm = allow_ferric_vm;
     compiler.uses_ferric_vm.set(force_ferric_vm);
     compiler.vm_needs_parser.set(force_ferric_vm);
+    if specialize {
+        let stmt_items: Vec<StatementListItem> = items
+            .iter()
+            .filter_map(|item| match item {
+                ModuleStatement::Item(stmt) => Some(stmt.clone()),
+                ModuleStatement::Default(_) => None,
+            })
+            .collect();
+        let intrinsics = compiler.intrinsics;
+        compiler.facts = Facts::infer(&stmt_items, std::iter::empty(), &compiler.signatures, intrinsics);
+    }
     let mut locals = Locals::new();
     let mut initialize = String::new();
     for &(symbol, slot, mutable) in bindings {

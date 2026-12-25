@@ -315,7 +315,6 @@ fn install_regexp_proto_3(proto: &mut ObjectStorage) {
             if !flags.contains(&u16::from(b'y')) {
                 flags.push(u16::from(b'y'));
             }
-            let splitter = constructor.construct(&[r, Value::text_vec(flags)])?;
             let limit = match argument(args, 1) {
                 Value::Undefined => u32::MAX,
                 limit => crate::runtime::to_u32(to_number(&limit)?),
@@ -323,6 +322,56 @@ fn install_regexp_proto_3(proto: &mut ObjectStorage) {
             if limit == 0 {
                 return Ok(Value::array(Vec::new()));
             }
+            if !units.is_empty()
+                && let Value::RegExp(re) = &r
+                && crate::runtime::same_value(&constructor, &regexp_function())
+                && !re.properties.borrow().values.contains_key(&text_value("exec").key_rc()?)
+            {
+                let regex = if unicode {
+                    &re.regex
+                } else {
+                    re.code_unit_regex.as_ref().unwrap_or(&re.regex)
+                };
+                let mut parts = Vec::new();
+                let mut end = 0usize;
+                let mut cursor = 0usize;
+                while cursor < units.len() {
+                    let found = if unicode {
+                        regex.find_from_utf16(&units, cursor).next()
+                    } else {
+                        regex.find_from_ucs2(&units, cursor).next()
+                    };
+                    let Some(m) = found else {
+                        break;
+                    };
+                    if m.end() == end {
+                        cursor = advance_string_index(&units, cursor, unicode);
+                        continue;
+                    }
+                    parts.push(Value::text(&units[end..m.start()]));
+                    if parts.len() == limit {
+                        return Ok(Value::array(parts));
+                    }
+                    for group in &m.captures {
+                        parts.push(match group {
+                            Some(range) => Value::text(&units[range.clone()]),
+                            None => Value::Undefined,
+                        });
+                        if parts.len() == limit {
+                            return Ok(Value::array(parts));
+                        }
+                    }
+                    end = m.end();
+                    cursor = if m.end() == m.start() {
+                        advance_string_index(&units, end, unicode)
+                    } else {
+                        end
+                    };
+                }
+                parts.push(Value::text(&units[end..]));
+                return Ok(Value::array(parts));
+            }
+            let splitter = constructor.construct(&[r, Value::text_vec(flags)])?;
             if units.is_empty() {
                 let result = regexp_exec(&splitter, &input)?;
                 return Ok(Value::array(if matches!(result, Value::Null) { vec![input] } else { Vec::new() }));

@@ -240,7 +240,7 @@ def build_case(case, source_path, args, env):
             return Result(case, "infrastructure_error", "build failed",
                           build.stderr.strip()[-1500:])
         if use_fast_compile:
-            if f"({DIRECT})" not in build.stdout:
+            if f"({DIRECT}" not in build.stdout:
                 return Result(case, "infrastructure_error", "missing direct build artifact",
                               build.stdout.strip()[-1500:])
             main_rs = emit_dir / "src" / "main.rs"
@@ -267,7 +267,7 @@ def build_case(case, source_path, args, env):
             if rustc.returncode or not output.exists():
                 return Result(case, "infrastructure_error", "build failed",
                               rustc.stderr.strip()[-1500:])
-        elif f"({DIRECT})" not in build.stdout or not output.exists():
+        elif f"({DIRECT}" not in build.stdout or not output.exists():
             return Result(case, "infrastructure_error", "missing direct build artifact",
                           build.stdout.strip()[-1500:])
         if frontend_only:

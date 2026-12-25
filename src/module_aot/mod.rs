@@ -34,7 +34,7 @@ use resolve::{Resolution, evaluation_order, export_names, resolve_export, resolv
 
 #[allow(dead_code)]
 pub fn lower(entry: &Path, sources: &[ModuleSource], test_scripts: &[String]) -> Result<String> {
-    Ok(lower_with_vm(entry, sources, test_scripts, false, false)?.rust)
+    Ok(lower_with_vm(entry, sources, test_scripts, false, false, false)?.rust)
 }
 
 pub fn lower_with_vm(
@@ -43,9 +43,10 @@ pub fn lower_with_vm(
     test_scripts: &[String],
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
+    specialize: bool,
 ) -> Result<dynamic_aot::LoweredScript> {
     let graph = lower_graph(
-        entry, sources, test_scripts, allow_ferric_vm, force_ferric_vm, None,
+        entry, sources, test_scripts, allow_ferric_vm, force_ferric_vm, specialize, None,
     )?;
     let mut rust = String::from(dynamic_aot::RUST_PREAMBLE);
     if graph.uses_ferric_vm {
@@ -63,7 +64,7 @@ pub fn lower_script_graph(
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
 ) -> Result<dynamic_aot::LoweredScript> {
-    lower_graph(entry, sources, &[], allow_ferric_vm, force_ferric_vm, Some(requests))
+    lower_graph(entry, sources, &[], allow_ferric_vm, force_ferric_vm, false, Some(requests))
 }
 
 fn lower_graph(
@@ -72,6 +73,7 @@ fn lower_graph(
     test_scripts: &[String],
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
+    specialize: bool,
     script_requests: Option<&[String]>,
 ) -> Result<dynamic_aot::LoweredScript> {
     let (plans, mut failures, mut next_slot, entry_index, script_index) =
@@ -94,7 +96,7 @@ fn lower_graph(
     let globals = prelude.as_ref().map(|prelude| prelude.bindings.as_slice());
     let body_out = emit_graph_bodies(
         entry, sources, &plans, &mut failures, &required, script_index, globals,
-        allow_ferric_vm, force_ferric_vm, &mut uses_ferric_vm, &mut vm_needs_parser,
+        allow_ferric_vm, force_ferric_vm, specialize, &mut uses_ferric_vm, &mut vm_needs_parser,
     )?;
     modules_out.push_str(&body_out);
     emit_graph_evaluation(
@@ -131,6 +133,7 @@ fn parse_graph_plans(
     let native_specs: &[(&str, &[&str])] = &[
         ("ferric:cli", &["args", "readStdin", "writeStdout", "writeStderr", "exit"]),
         ("ferric:fs", &["readText", "writeText"]),
+        ("ferric:csv", &["parse"]),
     ];
     let native_base = sources.len();
     let native_indices: HashMap<&str, usize> = native_specs
@@ -178,6 +181,7 @@ fn emit_graph_bodies(
     globals: Option<&[(Vec<u16>, bool)]>,
     allow_ferric_vm: bool,
     force_ferric_vm: bool,
+    specialize: bool,
     uses_ferric_vm: &mut bool,
     vm_needs_parser: &mut bool,
 ) -> Result<String> {
@@ -198,6 +202,7 @@ fn emit_graph_bodies(
                     ("ferric:cli", "exit") => "runtime::host_modules::cli_exit",
                     ("ferric:fs", "readText") => "runtime::host_modules::fs_read_text",
                     ("ferric:fs", "writeText") => "runtime::host_modules::fs_write_text",
+                    ("ferric:csv", "parse") => "runtime::host_modules::csv_parse",
                     _ => unreachable!("unknown native export {specifier}:{name}"),
                 };
                 let utf16: Vec<u16> = name.encode_utf16().collect();
@@ -246,6 +251,7 @@ fn emit_graph_bodies(
                 index,
                 allow_ferric_vm,
                 force_ferric_vm,
+                specialize,
             )
         })();
         let lowered = match lowered {

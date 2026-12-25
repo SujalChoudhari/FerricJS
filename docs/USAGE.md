@@ -24,7 +24,7 @@ cargo build --locked --bin shipment
   shipment build input.js
   ./input
   ```
-- **Build without type specialization (general native `Value` lowering; applies to scripts—ES modules always use general `Value` lowering)**:
+- **Build without type specialization (general native `Value` lowering across scripts and ES modules)**:
   ```sh
   ./target/debug/shipment build --release --no-type-specialization input.js -o my-app-general
   ```
@@ -69,10 +69,10 @@ ES modules (`.mjs`) can import the following standalone modules in **both** dire
 
 - `ferric:cli` (`args`, `readStdin`, `writeStdout`, `writeStderr`, `exit`)
 - `ferric:fs` (`readText`, `writeText`)
+- `ferric:csv` (`parse`)
 
 When built with `--embedded`, ES modules can additionally import:
 
-- `ferric:csv` (`parse`)
 - `rust:<crate>` configured in `ferric.json` next to the entry module (supports synchronous `Result<T, E>` functions over `f64`, `bool`, `String`, and `Vec<u8>` / `Uint8Array`).
 
 ## 4. Browser / Host Embedding (`ferricjs` Library)
@@ -93,3 +93,9 @@ event_loop.run_until_idle(&mut context)?;
 ```
 
 See [examples/browser_embed.rs](../examples/browser_embed.rs) and [tests/browser_host.rs](../tests/browser_host.rs) (including a headless timer-driven Game of Life test).
+
+## 5. Stability Contract
+
+- **CLI (`shipment`):** `check`, `emit-rust`, and `build` subcommands with `--source-type`, `--aot-only`, `--vm`, `--embedded`, `--no-type-specialization`, `--release`, and `-o/--output`.
+- **Library (`ferricjs`):** `SourceType`, `Context`, `check`, `parse_module`, `evaluate_script`, `evaluate_module`, `evaluate_loaded_module`, `register_callback`, `run_jobs`, `host::HostModuleLoader`, `host::HostEventLoop`, and `host::NativeValue`.
+- **Native FFI (`rust:<crate>`):** Configured via `ferric.json` next to the entry module, marshaling synchronous `Result<T, E>` functions over `f64`, `bool`, `String`, and `Vec<u8>` (`Uint8Array`).

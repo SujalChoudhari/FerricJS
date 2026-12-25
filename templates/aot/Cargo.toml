@@ -13,4 +13,5 @@ temporal_rs = { version = "=0.2.6", default-features = false, features = ["std",
 timezone_provider = { version = "=0.2.6", default-features = false }
 
 [profile.release]
-codegen-units = 1
+lto = "thin"
+strip = "symbols"
