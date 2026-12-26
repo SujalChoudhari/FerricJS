@@ -78,9 +78,9 @@ cargo run --locked --bin shipment -- build examples/aot/numbers.js --aot-only -o
 
 The example logs `2`, `3`, `7`, `NaN`, `Infinity`, and `-0` on separate lines. It demonstrates left-to-right argument evaluation and Boolean short-circuiting. The skipped branch would have logged `9999`.
 
-Direct compilation supports lexical bindings, `var`, `with`, closures, default and rest parameters, classes (including private fields, methods, accessors, and static blocks), generators and async generators, `for-of` / `for-await-of`, ordinary object prototypes, accessors, `Proxy`/`Reflect`, sparse arrays, and cycle-collecting GC (`templates/aot/gc.rs`) with `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`. Built-ins cover `Temporal`, `Math`, `JSON`, `Date`, `RegExp`, `Promise`, `Map`/`Set`, `Iterator` helpers, `DisposableStack`/`AsyncDisposableStack`, `ArrayBuffer`/`SharedArrayBuffer`/`DataView`/`TypedArray`/`Atomics`, `Error`, `String`, `Number`, and `BigInt`. ES modules support relative imports, `import.meta`, top-level `await`, and bundled dynamic `import()` within the compiled module graph. The standalone `readText()` host call reads the first file argument or stdin when the argument is absent or is `-`. See the [usage guide](docs/USAGE.md) for the supported operations and the [Test262 baseline](tests/conformance/baseline.md) for measured conformance.
+Direct compilation supports lexical bindings, `var`, `with`, closures, default and rest parameters, classes (including private fields, methods, accessors, and static blocks), generators and async generators, `for-of` / `for-await-of`, `using` / `await using` (including module top-level and `for` loop heads), ordinary object prototypes, accessors, `Proxy`/`Reflect`, sparse arrays, and cycle-collecting GC (`templates/aot/gc.rs`) with `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`. Built-ins cover `Temporal`, `Math`, `JSON`, `Date`, `RegExp`, `Promise`, `Map`/`Set`, `Iterator` helpers, `DisposableStack`/`AsyncDisposableStack`, `ArrayBuffer`/`SharedArrayBuffer`/`DataView`/`TypedArray`/`Atomics`, `Error`, `String`, `Number`, and `BigInt`. ES modules support relative imports, `import.meta`, top-level `await`, bundled dynamic `import()`, and the standalone `ferric:cli`, `ferric:fs`, and `ferric:csv` host modules. The standalone `readText()` host call reads the first file argument or stdin when the argument is absent or is `-`. See the [usage guide](docs/USAGE.md) for the supported operations and the [Test262 baseline](tests/conformance/baseline.md) for measured conformance.
 
-Both `build` and `emit-rust` report the selected execution path. Direct compilation (`--aot-only`) handles static build-time JavaScript, while dynamic `eval()` / `new Function()` source automatically bundles FerricVM unless `--aot-only` is passed. Unsupported syntax is diagnosed before publication, leaving any previous output intact. Use `--embedded` for full Boa runtime embedding and the `ferric:` and `rust:` module APIs.
+Both `build` and `emit-rust` report the selected execution path and specialization mode. `shipment check --aot-only` (or `--vm`) preflights lowering without writing artifacts or invoking Cargo. Direct compilation (`--aot-only`) handles static build-time JavaScript, while dynamic `eval()` / `new Function()` source automatically bundles FerricVM unless `--aot-only` is passed. Unsupported syntax is diagnosed before publication, leaving any previous output intact. Use `--embedded` for full Boa runtime embedding and `rust:<crate>` FFI.
 
 For an embedded host, keep live Boa object handles in Rust while the host still needs them. Store captured JavaScript values in Boa's trace-aware callback captures. A host chooses the context, module loader, and job checkpoints. The heap fixtures verify that live handles and queued captures survive collection and that unreachable cycles are reclaimed.
 
@@ -98,21 +98,28 @@ bash tests/preview.sh
 
 The reference check uses Node 24.21.0. The deployment check uses Docker. It copies only the two executables into an Ubuntu 24.04 container with networking disabled, checks that the language toolchains are absent, and verifies output. The runtime needs compatible Linux system libraries. The preview establishes Ubuntu 24.04 as the deployment baseline; other platforms and older glibc releases have no verified baseline yet.
 
-## Build a standalone CSV tool
+## Build standalone CLI tools (`ferric:cli`, `ferric:fs`, `ferric:csv`)
+
+Direct AOT builds (`--aot-only`) and `--embedded` builds both support `ferric:cli`, `ferric:fs`, and `ferric:csv`:
 
 ```sh
-cargo run --locked --bin shipment -- build --embedded examples/cli/summary.mjs -o csv-summary
+# JSON Lines filter/summary CLI (direct AOT showcase)
+cargo run --locked --bin shipment -- build --release --aot-only examples/jsonl/main.mjs -o jsonl
+./jsonl --filter level=error examples/jsonl/sample.jsonl
+
+# CSV summary CLI (also works with --aot-only or --embedded)
+cargo run --locked --bin shipment -- build --aot-only examples/cli/summary.mjs -o csv-summary
 ./csv-summary examples/cli/people.csv
 ./csv-summary < examples/cli/people.csv
 ```
 
-Both invocations print `{"columns":["name","age"],"rows":2}`. Missing files and malformed CSV produce a message on stderr and status 1. The example also accepts `-` for stdin.
+The CSV tool prints `{"columns":["name","age"],"rows":2}` (and accepts `-` for stdin). Missing files and malformed CSV/JSON produce a diagnostic on stderr and exit with status 1.
 
 | Import | Exports |
 | --- | --- |
 | `ferric:cli` | `args(): string[]` omits the executable name. `readStdin(): string` reads UTF-8 until EOF. `writeStdout(text)` and `writeStderr(text)` write UTF-8 as given, including any newline you pass. `exit(code)` flushes output and terminates the process with an integer status from 0 to 255. |
 | `ferric:fs` | `readText(path): string` and `writeText(path, text): void` use UTF-8 and the process's filesystem permissions. Relative paths are relative to the working directory. |
-| `ferric:csv` | `parse(text): string[][]` parses comma-separated records, including quoted fields, through Rust's `csv` crate. It returns all rows, including the header when present, and rejects malformed quoting or inconsistent record lengths. |
+| `ferric:csv` | `parse(text): string[][]` parses RFC 4180 comma-separated records, including quoted fields. It returns all rows, including the header when present, and rejects malformed quoting or inconsistent record lengths. |
 
 Each module is imported explicitly in a standalone ES module. I/O and parsing failures throw JavaScript errors.
 
@@ -175,7 +182,8 @@ Run `bash tests/inference.sh` to compare emitted types and runtime behavior agai
 
 ## Documentation
 
-- [Usage Guide](docs/USAGE.md) — `shipment` CLI, direct AOT JavaScript subset, embedded modules, and browser/host embedding (`HostEventLoop`).
+- [Usage Guide](docs/USAGE.md) — `shipment` CLI, direct AOT JavaScript subset, embedded modules, v1.0 stability contract, and browser/host embedding (`HostEventLoop`).
+- [JSON Lines CLI Showcase](examples/jsonl/README.md) — multi-module direct AOT CLI using `ferric:cli` and `ferric:fs`.
 - [Development & Performance](docs/DEVELOPMENT.md) — compiler architecture, runtime design and benchmark summaries.
 - [Direct ECMAScript Conformance](tests/conformance/README.md) — pinned Test262 baseline, opt-in native Script and Module assertion harness, and regression checks.
 - [AoC & 30-Problem Benchmarks](benchmarks/AOC-BENCHMARK.md) — detailed 15-problem AoC and 30-problem algorithmic/DP results vs Node.js.
